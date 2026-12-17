@@ -239,7 +239,14 @@ impl Workbench {
         });
         // debugCommands.ts CONFIGURE / ADD_CONFIGURATION: launch.json of the selected folder, created when missing.
         self.commands.register("workbench.action.debug.configure", |workbench, _, window, cx| workbench.open_launch_json(false, None, window, cx));
-        self.commands.register("debug.addConfiguration", |workbench, args, window, cx| workbench.open_launch_json(true, args.first(), window, cx));
+        self.commands.register("debug.addConfiguration", |workbench, args, window, cx| {
+            // run_menu_command passes its origin instead of a launch URI.
+            let uri = match args.as_slice() {
+                [origin] if origin.as_object().is_some_and(|origin| origin.len() == 1 && origin.get("from").and_then(Value::as_str) == Some("menu")) => None,
+                args => args.first(),
+            };
+            workbench.open_launch_json(true, uri, window, cx)
+        });
         self.commands.register("workbench.action.debug.selectandstart", |workbench, _, window, cx| {
             workbench.show_quick_access(super::quick_access::start_debug::PREFIX, false, false, window, cx);
             Outcome::done()
@@ -635,18 +642,23 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| {
             let add = "debug.addConfiguration";
             let uri = |path: &Path| json!(crate::editor::uri_string("file", path));
-            for target in [uri(&dir.join("test.code-workspace")), uri(&dir.join("User/settings.json")), json!(42)] {
+            let menu = || vec![json!({ "from": "menu" })];
+            for target in [uri(&dir.join("test.code-workspace")), uri(&dir.join("User/settings.json")), json!({ "from": "menu", "uri": "file:///other/launch.json" })] {
                 assert!(matches!(workbench.execute_command(add, vec![target], window, cx), Outcome::Ready(Err(_))));
             }
             assert!(!file.exists(), "an explicit unsupported target must not create the folder launch");
             drop(workbench.execute_command(add, vec![], window, cx));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_launch_json());
             assert!(!workbench.editors.active().unwrap().is_dirty() && workbench.suggest.session.is_none());
-            for text in ["[]", "null", r#"{ /* é [ */ "configurations": [{"name":"keep"}]}"#, r#"{"version":"0.2.0"}"#] {
+            for (text, args) in [
+                ("[]", menu()), ("null", vec![]),
+                (r#"{ /* é [ */ "configurations": [{"name":"keep"}]}"#, menu()),
+                (r#"{"version":"0.2.0"}"#, vec![uri(&file)]),
+            ] {
                 workbench.run_on_active_editor(|editor| { editor.select_all(); editor.type_text(text) }, cx);
                 drop(workbench.execute_command("workbench.action.debug.configure", vec![], window, cx));
                 assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), text);
-                drop(workbench.execute_command(add, vec![uri(&file)], window, cx));
+                assert!(matches!(workbench.execute_command(add, args, window, cx), Outcome::Ready(Ok(_))));
                 let editor = workbench.editors.active().unwrap();
                 let document = editor.document();
                 if !text.starts_with('{') {
