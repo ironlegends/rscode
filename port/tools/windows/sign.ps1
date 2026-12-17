@@ -1,8 +1,9 @@
-param([Parameter(Mandatory)][ValidateSet('app', 'setup')][string]$Stage)
+param([Parameter(Mandatory)][ValidateSet('app', 'setup', 'system-setup')][string]$Stage)
 $ErrorActionPreference = 'Stop'
 if (!$env:CERTUM_EMAIL -or !$env:CERTUM_OTP) { throw 'Missing Certum environment secrets' }
 
 $pattern = if ($Stage -eq 'app') { 'native/target/RSCode-win32-x64/rscode.exe' }
+           elseif ($Stage -eq 'system-setup') { 'release/x64/RSCodeSystemSetup-x64-*.exe' }
            else { 'release/x64/RSCodeUserSetup-x64-*.exe' }
 $match = @(Get-Item $pattern)
 if ($match.Count -ne 1) { throw "Expected one x64 $Stage" }
