@@ -239,7 +239,7 @@ impl Workbench {
         });
         // debugCommands.ts CONFIGURE / ADD_CONFIGURATION: launch.json of the selected folder, created when missing.
         self.commands.register("workbench.action.debug.configure", |workbench, _, window, cx| workbench.open_launch_json(false, None, window, cx));
-        self.commands.register("debug.addConfiguration", |workbench, args, window, cx| workbench.open_launch_json(true, args.first().and_then(Value::as_str), window, cx));
+        self.commands.register("debug.addConfiguration", |workbench, args, window, cx| workbench.open_launch_json(true, args.first(), window, cx));
         self.commands.register("workbench.action.debug.selectandstart", |workbench, _, window, cx| {
             workbench.show_quick_access(super::quick_access::start_debug::PREFIX, false, false, window, cx);
             Outcome::done()
@@ -482,10 +482,14 @@ impl Workbench {
 
     /// debugCommands.ts CONFIGURE: the launch.json of the selected folder (`.rscode/` when the folder has one),
     /// created with the empty configuration list upstream writes without initial configurations.
-    fn open_launch_json(&mut self, add: bool, uri: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let folder = uri.and_then(|uri| self.workspace_folders().into_iter().find(|folder| crate::editor::uri_string("file", &launch_file(folder)) == uri))
-            .or_else(|| self.selected_launch().0);
-        let Some(folder) = folder else { return Outcome::error("Open a folder or workspace to configure debugging.") };
+    fn open_launch_json(&mut self, add: bool, uri: Option<&Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let folder = match uri {
+            Some(uri) => uri.as_str().and_then(|uri| self.workspace_folders().into_iter().find(|folder| crate::editor::uri_string("file", &launch_file(folder)) == uri)),
+            None => self.selected_launch().0,
+        };
+        let Some(folder) = folder else {
+            return Outcome::error(if uri.is_some() { "The target is not a workspace folder's launch.json." } else { "Open a folder or workspace to configure debugging." });
+        };
         self.open_folder_launch_json(&folder, add, window, cx)
     }
 
@@ -517,12 +521,16 @@ impl Workbench {
         let array_start = |this: &Self| {
             let doc = this.editors.active()?.document();
             let tree = parse_tree(&doc.lines.join("\n"), &mut Vec::new(), Default::default());
-            let node = tree.node(tree.find(tree.root, &path)?);
-            (node.kind == NodeType::Array).then(|| crate::smart_snippet_inserter::offset_to_position(&doc.lines, "\n", node.offset + 1))
+            if tree.root.is_some_and(|root| tree.node(root).kind != NodeType::Object) {
+                return None; // A named property can only be added to an object (or a new one).
+            }
+            Some(tree.find(tree.root, &path).map(|index| tree.node(index)).filter(|node| node.kind == NodeType::Array)
+                .map(|node| crate::smart_snippet_inserter::offset_to_position(&doc.lines, "\n", node.offset + 1)))
         };
-        let Some(position) = array_start(self).or_else(|| {
+        let Some(position) = array_start(self) else { return };
+        let Some(position) = position.or_else(|| {
             self.edit_active_json_property(&path, &json!([]), cx);
-            array_start(self)
+            array_start(self).flatten()
         }) else { return };
         self.set_active_position(position);
         if self.editors.active().expect("the launch editor").document().lines[position.line].trim_end().chars().count() > position.column {
@@ -626,16 +634,26 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         workbench.update_in(cx, |workbench, window, cx| {
             let add = "debug.addConfiguration";
+            let uri = |path: &Path| json!(crate::editor::uri_string("file", path));
+            for target in [uri(&dir.join("test.code-workspace")), uri(&dir.join("User/settings.json")), json!(42)] {
+                assert!(matches!(workbench.execute_command(add, vec![target], window, cx), Outcome::Ready(Err(_))));
+            }
+            assert!(!file.exists(), "an explicit unsupported target must not create the folder launch");
             drop(workbench.execute_command(add, vec![], window, cx));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_launch_json());
             assert!(!workbench.editors.active().unwrap().is_dirty() && workbench.suggest.session.is_none());
-            for text in [r#"{ /* é [ */ "configurations": [{"name":"keep"}]}"#, r#"{"version":"0.2.0"}"#] {
+            for text in ["[]", "null", r#"{ /* é [ */ "configurations": [{"name":"keep"}]}"#, r#"{"version":"0.2.0"}"#] {
                 workbench.run_on_active_editor(|editor| { editor.select_all(); editor.type_text(text) }, cx);
                 drop(workbench.execute_command("workbench.action.debug.configure", vec![], window, cx));
                 assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), text);
-                drop(workbench.execute_command(add, vec![], window, cx));
+                drop(workbench.execute_command(add, vec![uri(&file)], window, cx));
                 let editor = workbench.editors.active().unwrap();
                 let document = editor.document();
+                if !text.starts_with('{') {
+                    assert_eq!(document.lines.join("\n"), text);
+                    assert!(workbench.suggest.session.is_none());
+                    continue;
+                }
                 let line = editor.selection().head.line;
                 assert!(line > 0 && document.lines[line - 1].trim_end().ends_with('[') && document.lines[line].trim().is_empty());
                 assert_eq!(document.lines.join("\n").contains(r#""keep""#), text.contains(r#""keep""#));
