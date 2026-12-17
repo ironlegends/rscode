@@ -650,6 +650,13 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 workbench.register_window_log(window_logs.join("renderer.log"));
                 let home = home_dir().unwrap_or_default();
                 workbench.start_logs(output::log_levels::argv_file(&home), window_logs.parent().expect("a session folder").to_path_buf(), cx);
+                static LOG_ADAPTER: std::sync::Once = std::sync::Once::new();
+                LOG_ADAPTER.call_once(|| {
+                    let (level, entry) = gpu_log_entry(window.gpu_specs().as_ref());
+                    if let Some(log) = workbench.output.window_log_file(level) {
+                        cx.background_executor().spawn(async move { log.append(level, &entry) }).detach();
+                    }
+                });
                 workbench.skip_dialogs = development.as_ref().is_some_and(|development| development.tests_path.is_some());
                 workbench.refresh_keyboard_mapper();
                 workbench.extensions_viewlet.disabled_in_env = disabled_in_env.clone();
@@ -790,6 +797,29 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
 
 /// package.json `version`, with `-<quality>` on a build that is not stable (`insider`), as gulpfile.vscode.ts writes it.
 static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| version_for_quality(product::quality()));
+
+fn gpu_log_entry(specs: Option<&gpui::GpuSpecs>) -> (u8, String) {
+    let (level, emulation) = match specs.map(|specs| specs.is_software_emulated) {
+        Some(true) => (4, "yes (CPU)"),
+        Some(false) => (3, "no"),
+        None => (3, "unknown"),
+    };
+    let name = specs.map(|specs| specs.device_name.trim()).filter(|name| !name.is_empty()).unwrap_or("unknown");
+    (level, format!("Graphics adapter: {name:?}; software emulation: {emulation}"))
+}
+
+#[test]
+fn gpu_log_distinguishes_software_from_missing_specs() {
+    let specs = |name: &str, is_software_emulated| gpui::GpuSpecs { device_name: name.into(), is_software_emulated, ..Default::default() };
+    for (adapter, level, detail) in [
+        (Some(specs("virgl", false)), 3, r#""virgl"; software emulation: no"#),
+        (Some(specs("llvmpipe", true)), 4, r#""llvmpipe"; software emulation: yes (CPU)"#),
+        (Some(specs(" ", true)), 4, r#""unknown"; software emulation: yes (CPU)"#),
+        (None, 3, r#""unknown"; software emulation: unknown"#),
+    ] {
+        assert_eq!(gpu_log_entry(adapter.as_ref()), (level, format!("Graphics adapter: {detail}")));
+    }
+}
 
 /// A panic in an AppKit or Win32 callback cannot unwind and aborts the app, and the crash report has no message
 /// (rscode#539): the message and its backtrace go to the session's main.log too, as Electron's main process logs there.
