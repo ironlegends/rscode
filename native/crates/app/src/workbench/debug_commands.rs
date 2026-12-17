@@ -238,8 +238,8 @@ impl Workbench {
             Outcome::done()
         });
         // debugCommands.ts CONFIGURE / ADD_CONFIGURATION: launch.json of the selected folder, created when missing.
-        self.commands.register("workbench.action.debug.configure", |workbench, _, window, cx| workbench.open_launch_json(window, cx));
-        self.commands.register("debug.addConfiguration", |workbench, _, window, cx| workbench.open_launch_json(window, cx));
+        self.commands.register("workbench.action.debug.configure", |workbench, _, window, cx| workbench.open_launch_json(false, None, window, cx));
+        self.commands.register("debug.addConfiguration", |workbench, args, window, cx| workbench.open_launch_json(true, args.first().and_then(Value::as_str), window, cx));
         self.commands.register("workbench.action.debug.selectandstart", |workbench, _, window, cx| {
             workbench.show_quick_access(super::quick_access::start_debug::PREFIX, false, false, window, cx);
             Outcome::done()
@@ -482,24 +482,55 @@ impl Workbench {
 
     /// debugCommands.ts CONFIGURE: the launch.json of the selected folder (`.rscode/` when the folder has one),
     /// created with the empty configuration list upstream writes without initial configurations.
-    fn open_launch_json(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let (folder, _) = self.selected_launch();
+    fn open_launch_json(&mut self, add: bool, uri: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let folder = uri.and_then(|uri| self.workspace_folders().into_iter().find(|folder| crate::editor::uri_string("file", &launch_file(folder)) == uri))
+            .or_else(|| self.selected_launch().0);
         let Some(folder) = folder else { return Outcome::error("Open a folder or workspace to configure debugging.") };
-        self.open_folder_launch_json(&folder, window, cx)
+        self.open_folder_launch_json(&folder, add, window, cx)
     }
 
     /// launch.ts `openConfigFile` of a folder's launch.json, created when missing.
-    pub(super) fn open_folder_launch_json(&mut self, folder: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let file = config::service::folder_config_dir(&folder).join("launch.json");
-        if !file.exists() {
+    pub(super) fn open_folder_launch_json(&mut self, folder: &std::path::Path, add: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let file = launch_file(folder);
+        let created = !file.exists();
+        if created {
             let content = initial_launch_json();
             let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&file, content));
             if let Err(error) = written {
                 return Outcome::error(format!("writing {}: {error}", file.display()));
             }
         }
-        self.open_file(file, true, window, cx);
+        self.open_file(file.clone(), true, window, cx);
+        if add && !created && self.editors.active().is_some_and(|editor| {
+            let doc = editor.document();
+            doc.is_on_disk("file", &file) && doc.open_error.is_none()
+        }) && !self.edit_blocked(false, cx) {
+            self.add_launch_configuration(cx);
+        }
         Outcome::done()
+    }
+
+    /// debugEditorContribution.ts `addLaunchConfiguration`: make room after the array opener, then suggest.
+    fn add_launch_configuration(&mut self, cx: &mut Context<Self>) {
+        use config::json::{NodeType, Segment, parse_tree};
+        let path = [Segment::Key("configurations".into())];
+        let array_start = |this: &Self| {
+            let doc = this.editors.active()?.document();
+            let tree = parse_tree(&doc.lines.join("\n"), &mut Vec::new(), Default::default());
+            let node = tree.node(tree.find(tree.root, &path)?);
+            (node.kind == NodeType::Array).then(|| crate::smart_snippet_inserter::offset_to_position(&doc.lines, "\n", node.offset + 1))
+        };
+        let Some(position) = array_start(self).or_else(|| {
+            self.edit_active_json_property(&path, &json!([]), cx);
+            array_start(self)
+        }) else { return };
+        self.set_active_position(position);
+        if self.editors.active().expect("the launch editor").document().lines[position.line].trim_end().chars().count() > position.column {
+            self.run_indenting(|editor, auto| editor.line_break_insert(auto).into_iter().collect(), cx);
+            self.set_active_position(position);
+        }
+        self.run_indenting(|editor, auto| editor.insert_line_after(auto).into_iter().collect(), cx);
+        self.trigger_suggest(super::suggest_controller::TriggerOptions::new(false), cx);
     }
 
     /// debug.ts context keys.
@@ -555,6 +586,10 @@ impl Workbench {
     }
 }
 
+fn launch_file(folder: &std::path::Path) -> PathBuf {
+    config::service::folder_config_dir(folder).join("launch.json")
+}
+
 /// debugger.ts `getInitialConfigurationContent` with no initial configurations.
 fn initial_launch_json() -> String {
     let attributes = crate::nls::localize_key(Some("vs/workbench/contrib/debug/common/debugger#launch.config.comment1"), "Use IntelliSense to learn about possible attributes.");
@@ -582,6 +617,32 @@ mod tests {
         let content = super::initial_launch_json();
         assert!(content.contains("// Więcej informacji: https://go.microsoft.com/fwlink/?linkid=830387"));
         assert!(content.contains("\"configurations\": []"));
+    }
+
+    #[gpui::test]
+    fn add_configuration_edits_existing_launch_at_the_array_and_requests_suggestions(cx: &mut TestAppContext) {
+        let (workbench, cx, _host, dir) = crate::workbench::goto_symbol::tests::open(cx, "add-launch-configuration", "");
+        let file = config::service::folder_config_dir(&dir).join("launch.json");
+        let _ = std::fs::remove_file(&file);
+        workbench.update_in(cx, |workbench, window, cx| {
+            let add = "debug.addConfiguration";
+            drop(workbench.execute_command(add, vec![], window, cx));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_launch_json());
+            assert!(!workbench.editors.active().unwrap().is_dirty() && workbench.suggest.session.is_none());
+            for text in [r#"{ /* é [ */ "configurations": [{"name":"keep"}]}"#, r#"{"version":"0.2.0"}"#] {
+                workbench.run_on_active_editor(|editor| { editor.select_all(); editor.type_text(text) }, cx);
+                drop(workbench.execute_command("workbench.action.debug.configure", vec![], window, cx));
+                assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), text);
+                drop(workbench.execute_command(add, vec![], window, cx));
+                let editor = workbench.editors.active().unwrap();
+                let document = editor.document();
+                let line = editor.selection().head.line;
+                assert!(line > 0 && document.lines[line - 1].trim_end().ends_with('[') && document.lines[line].trim().is_empty());
+                assert_eq!(document.lines.join("\n").contains(r#""keep""#), text.contains(r#""keep""#));
+                assert!(workbench.suggest.session.as_ref().is_some_and(|session| !session.options.auto));
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_launch_json(), "edits stay in the buffer");
+        });
     }
 
     #[gpui::test]
