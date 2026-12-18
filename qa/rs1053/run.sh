@@ -6,12 +6,28 @@ if [[ "${4:-}" != session ]]; then
 fi
 export XDG_RUNTIME_DIR="$d/runtime" XDG_CONFIG_HOME="$d/cfg" XDG_CACHE_HOME="$d/cache" XDG_DATA_HOME="$d/data" XDG_STATE_HOME="$d/state"
 export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1
-export XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2 SHELL=/bin/bash
+export XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2 SHELL="$d/rsprobe-shell"
 unset DISPLAY WAYLAND_DISPLAY SWAYSOCK
 mkdir -m 700 -p "$XDG_RUNTIME_DIR" "$d/work" "$d/user/User" "$d/ext"
 printf 'xwayland disable\noutput HEADLESS-1 resolution 1366x900\nseat seat0 fallback true\ndefault_border none\n' >"$d/sway.conf"
 printf '%s' EDITORCONTROL > "$d/work/Control.txt"
 printf '%s' '{"workbench.startupEditor":"none","terminal.integrated.fontFamily":"DejaVu Sans Mono","terminal.integrated.fontSize":22,"editor.fontFamily":"DejaVu Sans Mono","editor.fontSize":22,"terminal.integrated.copyOnSelection":false,"terminal.integrated.rightClickBehavior":"default","telemetry.telemetryLevel":"off","update.mode":"none","extensions.autoUpdate":false}' >"$d/user/User/settings.json"
+# A normal interactive bash inside RSCode emits both markers itself. No wtype input into an unproven PTY.
+cat > "$SHELL" <<'SH'
+#!/bin/sh
+if [ "$#" -gt 0 ]; then exec /bin/bash "$@"; fi
+exec /bin/bash --noprofile --rcfile "$HOME/.bashrc" -i
+SH
+chmod 700 "$SHELL"
+cat > "$d/.bashrc" <<'SH'
+if [[ -t 0 && -t 1 && ${TERM_PROGRAM-} == vscode ]]; then
+  printf 'ALPHACOPY\nBETACOPY\n'
+  printf 'rs-terminal-tty' > "$HOME/pty-ready"
+  PS1='$ '
+fi
+SH
+# Explicit command fallback if the normal new-terminal binding is unavailable.
+printf '%s' '[{"key":"f8","command":"workbench.action.terminal.new"}]' > "$d/user/User/keybindings.json"
 sway -c "$d/sway.conf" >"$d/sway.log" 2>&1 & sp=$!
 ap='' pp=''
 cleanup(){ for p in "$ap" "$pp" "$sp"; do if [[ -n "$p" ]]; then kill "$p" 2>/dev/null || :; wait "$p" 2>/dev/null || :; fi; done; }

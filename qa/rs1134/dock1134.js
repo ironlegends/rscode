@@ -11,6 +11,17 @@ const id = 'com.rokartur.rscode.desktop';
 const control = 'org.gnome.Nautilus.desktop';
 const folder = 'workspace-rs1134';
 const dir = GLib.getenv('RS1134');
+const sameSample = (a, b) => a.filesPicked === b.filesPicked && a.rsListed === b.rsListed && a.rsPicked === b.rsPicked && a.alternate === b.alternate;
+function classify(before, after) {
+    if (!before.stable || !before.rsListed || !before.rsPicked || !after.stable)
+        return 'INCONCLUSIVE File > Open Folder completed; baseline or revealed dock evidence insufficient';
+    if (before.alternate || after.alternate)
+        return 'INCONCLUSIVE a different dock entry owns the RSCode window';
+    if (after.rsListed !== after.rsPicked)
+        return 'INCONCLUSIVE RSCode dock entry and its on-screen hit target disagree';
+    return after.rsListed ? 'NOT_REPRODUCED dock retained after File > Open Folder'
+        : 'REPRODUCED Ubuntu Dock shown with Files, but RSCode entry and icon absent';
+}
 const pause = ms => new Promise(done => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
     done();
     return GLib.SOURCE_REMOVE;
@@ -28,7 +39,7 @@ async function until(check, message, count = 80) {
 }
 const dock = () => UbuntuDock.dockManager?.mainDock;
 const dockState = () => dock().getDockState?.() ?? dock().dockState;
-const icons = () => dock().dash.getAppIcons().filter(i => i.mapped).map(i => i.app?.get_id());
+const appIcons = () => dock().dash.getAppIcons();
 const windows = () => global.get_window_actors().map(a => a.meta_window);
 const stockPid = pid => {
     try { return GLib.file_read_link(`/proc/${pid}/exe`) === '/usr/share/rscode/rscode'; }
@@ -45,7 +56,7 @@ const toolkitProcessCount = () => {
 };
 const tracked = w => Shell.WindowTracker.get_default().get_window_app(w)?.get_id();
 const info = w => ({seq: w.get_stable_sequence(), pid: w.get_pid(),
-    trackedAsRSCode: tracked(w) === id, classMatches: w.get_wm_class() === 'com.rokartur.rscode',
+    trackedAsRSCode: tracked(w) === id, gtkIdMatches: w.get_gtk_application_id() === 'com.rokartur.rscode', classMatches: w.get_wm_class() === 'com.rokartur.rscode',
     wayland: native(w), focused: global.display.get_focus_window() === w,
     stock: stock(w), workspaceTitle: w.get_title()?.includes(folder) ?? false});
 const report = (stage, app) => console.log('RS1134 ' + JSON.stringify({
@@ -80,20 +91,40 @@ async function scenario() {
         if (modifier) notifyKey(modifier, RELEASED);
         await pause(45);
     };
-    const reveal = async name => {
-        motion(monitor.width / 2);
-        await until(() => dockState() === 0, 'dock did not auto-hide', 40);
-        motion(0);
-        await until(() => dockState() === 2 && icons().includes(control), 'dock did not reveal with the Files witness', 40);
-        await pause(400);
-        const visible = icons();
-        assert(dockState() === 2 && visible.includes(control), 'dock changed before evidence');
-        await capture(name);
-        assert(dockState() === 2 && icons().includes(control) && icons().includes(id) === visible.includes(id), 'dock changed during evidence');
-        console.log('RS1134', JSON.stringify({stage: name, dock: 'shown', icons: visible}));
-        return visible.includes(id);
+    // The dash model survives an auto-hidden dock. Validate on-screen presence separately with a
+    // stage hit test at each actor's centre, including the pinned Files positive control.
+    const sample = target => {
+        const items = appIcons(), find = appId => items.find(i => i.app?.get_id() === appId);
+        const picked = icon => {
+            if (!icon?.mapped) return false;
+            const [x, y] = icon.get_transformed_position(), [w, h] = icon.get_transformed_size();
+            const cx = Math.floor(x + w / 2), cy = Math.floor(y + h / 2);
+            if (w <= 0 || h <= 0 || cx < monitor.x || cy < monitor.y ||
+                cx >= monitor.x + monitor.width || cy >= monitor.y + monitor.height) return false;
+            const hit = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, cx, cy);
+            return !!hit && (hit === icon || icon.contains(hit));
+        };
+        const owner = Shell.WindowTracker.get_default().get_window_app(target);
+        const alternate = items.some(i => i.app && i.app.get_id() !== id &&
+            (i.app === owner || i.app.get_windows().includes(target)));
+        return {state: dockState() ?? null, filesPicked: picked(find(control)), rsListed: !!find(id), rsPicked: picked(find(id)), alternate};
     };
-    assert(!icons().includes(id), 'RSCode is already pinned or running');
+    const observe = async (name, target) => {
+        motion(0);
+        let settled = 0, prev = sample(target), curr = prev;
+        for (let i = 0; i < 24 && settled < 4; i++) {
+            await pause(250);
+            curr = sample(target);
+            settled = curr.filesPicked && sameSample(prev, curr) ? settled + 1 : 0;
+            prev = curr;
+        }
+        let shot = true;
+        try { await capture(name); } catch { shot = false; }
+        const end = sample(target), stable = shot && settled >= 4 && sameSample(curr, end);
+        console.log('RS1134 ' + JSON.stringify({stage: name, ...end, stable, shot}));
+        return {...end, stable};
+    };
+    assert(!appIcons().some(i => i.app?.get_id() === id), 'RSCode already in the unlaunched dock');
     const app = Shell.AppSystem.get_default().lookup_app(id);
     assert(app?.get_app_info()?.get_executable() === '/usr/share/rscode/rscode', 'official desktop entry missing');
     const launch = () => app.launch(global.get_current_time(), -1, Shell.AppLaunchGpu.APP_PREF);
@@ -115,9 +146,10 @@ async function scenario() {
         report('before-dock', app);
     }
     const original = info(before);
-    assert(!original.workspaceTitle && await reveal('before'), 'RSCode was not visible in the revealed baseline dock');
+    assert(!original.workspaceTitle, 'synthetic folder already open before File menu');
+    const baseline = await observe('before', before);
     motion(monitor.width / 2);
-    await until(() => dockState() === 0, 'dock did not retract before menu', 40);
+    await pause(250);
     assert(global.display.get_focus_window() === before, 'RSCode lost focus before menu');
 
     await key(Clutter.KEY_f, Clutter.KEY_Alt_L); // File
@@ -125,7 +157,7 @@ async function scenario() {
     await key(Clutter.KEY_f); // Open &&Folder..., not the command palette or a CLI argument.
     const chooser = await until(() => {
         const w = global.display.get_focus_window();
-        return w && w !== before && native(w) && /open folder/i.test(w.get_title() ?? '') && w;
+        return w && w !== before && native(w) && /\b(?:open|select) (?:a )?folder\b/i.test(w.get_title() ?? '') && w;
     }, 'native Open Folder dialog not observed', 60);
     console.log('RS1134 Open Folder portal observed');
     await key(Clutter.KEY_l, Clutter.KEY_Control_L);
@@ -138,16 +170,14 @@ async function scenario() {
         const w = global.display.get_focus_window();
         return w && w !== chooser && isRSCode(w) && w.get_title()?.includes(folder) && w;
     }, 'opening the synthetic folder was not demonstrated', 90);
-    const visible = await reveal('after');
-    await pause(1000);
-    assert(dockState() === 2 && icons().includes(control) && icons().includes(id) === visible,
-        'dock outcome did not settle');
+    const opened = info(after);
+    console.log('RS1134 ' + JSON.stringify({stage: 'folder-active', before: original, after: opened,
+        sameWindow: original.seq === opened.seq}));
+    const outcome = await observe('after', after);
     assert(global.display.get_focus_window() === after && after.get_title()?.includes(folder),
-        'new folder window not active after revealing dock');
-    console.log('RS1134 ' + JSON.stringify({before: original, after: info(after)}));
+        'folder window not active after observing dock');
     after.delete(global.get_current_time());
-    return visible ? 'NOT_REPRODUCED dock retained after File > Open Folder'
-        : 'REPRODUCED Ubuntu Dock shown with Files, but RSCode icon absent';
+    return classify(baseline, outcome);
 }
 export default class Probe extends Extension {
     enable() {

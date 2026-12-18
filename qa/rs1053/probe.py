@@ -1,5 +1,5 @@
 """All I/O is against the private compositor and a new, synthetic workspace."""
-import csv, io, json, shlex, subprocess as sp, sys, time
+import csv, io, json, subprocess as sp, sys, time
 from pathlib import Path
 from PIL import Image, ImageChops
 
@@ -53,21 +53,42 @@ def nodes(n):
     yield n
     for child in n.get("nodes", []) + n.get("floating_nodes", []):
         yield from nodes(child)
+def tty_ready():
+    ready=d/"pty-ready"
+    return ready.is_file() and ready.read_text()=="rs-terminal-tty"
+def launch_terminal():
+    def stock(): keys("-M","ctrl","-M","shift","-k","grave","-m","shift","-m","ctrl")
+    def fixture(): keys("-k","F8")
+    def menu():
+        # Prefer the visible menubar title, not the panel tab.
+        row=[w for w in words() if w[0].casefold()=="terminal" and w[2]<120]
+        if len(row)!=1: return
+        point(*midpoint(row[0][1:])); mouse(1)
+        for _ in range(3):
+            labels=words()
+            for a in labels:
+                if a[0].casefold()!="new": continue
+                if any(b[0].casefold()=="terminal" and abs(a[2]-b[2])<8 and 0<=b[1]-a[1]-a[3]<18 for b in labels):
+                    point(*midpoint(a[1:])); mouse(1); return
+    for name,action in (("stock-chord",stock),("fixture-f8",fixture),("menubar",menu)):
+        if not tty_ready():
+            action()
+            end=time.monotonic()+6
+            while not tty_ready() and time.monotonic()<end: time.sleep(.10)
+        report(case="terminal-start",method=name,pty=tty_ready())
+        if tty_ready():
+            box("ALPHACOPY",limit=12); box("BETACOPY",limit=12)
+            report(case="terminal-pty",witness="RSCode child interactive bash + two visible markers")
+            return
+    raise RuntimeError("integrated PTY receipt absent; no terminal copy action tested")
 def terminal(label,marker):
     s="OLD"+marker; seed(s)
-    # The shell writes a receipt and renders a marker never typed through wtype.
-    helper=d/("emit-"+label); receipt=d/("pty-"+label)
-    helper.write_text(f"printf '%s' {marker} > \"$1\"\nprintf '\\033[2J\\033[H%s\\n' {marker}\n")
-    keys("--",shlex.join(("/bin/sh",str(helper),str(receipt)))); keys("-k","Return")
-    end=time.monotonic()+8
-    while time.monotonic()<end:
-        if receipt.exists() and receipt.read_text()==marker: break
-        time.sleep(.08)
-    else: raise RuntimeError("synthetic command not executed in integrated terminal: "+label)
-    report(case="terminal-pty",action=label,witness="shell-command-executed")
-    b=box(marker); x,y=midpoint(b); point(x,y)
-    before=snap()
-    mouse(1); time.sleep(.06); mouse(1)
+    b=box(marker); x,y,w,h=b; cy=y+h//2
+    point(x,cy); before=snap()
+    sm("seat seat0 cursor press button1")
+    try:
+        for n in range(1,6): point(x+(w-1)*n//5,cy)
+    finally: sm("seat seat0 cursor release button1")
     time.sleep(.2); changed=marked(before,snap(),b)
     if read()!=s: raise RuntimeError("copy happened before invoking the requested action")
     if label=="shortcut":
@@ -87,10 +108,7 @@ try:
     keys("-M","ctrl","-k","a","-k","c","-m","ctrl")
     if oracle("EDITORCONTROL","OLDEDITOR")!="copied": raise RuntimeError("editor external clipboard control failed")
     report(case="editor",clipboard="copied")
-    # Invoke the explicit upstream command instead of the layout-sensitive grave shortcut.
-    keys("-k","F1","-s","300","--","Terminal: Create New Terminal")
-    keys("-s","350","-k","Return")
-    time.sleep(.8)  # allow the new PTY to acquire focus before the synthetic command
+    launch_terminal()
     a=terminal("shortcut","ALPHACOPY")
     b=terminal("menu","BETACOPY")
     if "unexpected" in (a,b): raise RuntimeError("unexpected content, not sufficient to diagnose")
