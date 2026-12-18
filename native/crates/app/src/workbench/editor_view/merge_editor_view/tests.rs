@@ -240,6 +240,7 @@ fn open_contents_json_asks_for_the_json_and_the_result(cx: &mut TestAppContext) 
 fn toggle_between_inputs_moves_the_keyboard_focus(cx: &mut TestAppContext) {
     let (dir, workbench, _receiver, cx) = workbench_in("merge-toggle-inputs", cx);
     open_with_keybindings(&workbench, &dir, cx);
+    cx.update(|window, _| window.activate_window());
     let focus = |cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, _| (workbench.editors.active_merge().unwrap().focused_input, workbench.key_context(window)["isMergeResultEditor"].clone()));
     assert_eq!(focus(cx), (None, json!(true)));
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-t"));
@@ -268,7 +269,8 @@ fn toggle_between_inputs_moves_the_keyboard_focus(cx: &mut TestAppContext) {
         let item = workbench.keybindings.resolver.lookup_primary_keybinding("mergeEditor.toggleBetweenInputs", &context).unwrap();
         crate::keybindings::aria_label(&item.keybinding)
     });
-    cx.simulate_keystrokes("alt-f1 cmd-a cmd-c escape");
+    workbench.update(cx, |workbench, _| workbench.commands.register("mergeEditor.acceptMerge", |_, _, _, _| panic!("merge help is read-only")));
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("alt-f1 secondary-enter cmd-a cmd-c escape"));
     let help = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
     assert!(help.contains(&format!("Basculer les sources ({binding}).")), "{help}");
     assert_eq!(focus(cx), (None, json!(true)), "Escape focuses the result editor");
@@ -297,7 +299,8 @@ fn toggle_between_inputs_moves_the_keyboard_focus(cx: &mut TestAppContext) {
     workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.accessibility.view.focus, cx));
     cx.simulate_keystrokes("escape");
     assert!(help_provider(cx).is_null());
-    assert_eq!(focus(cx).0, Some(Input::One), "closing stale help leaves the other merge tab alone");
+    workbench.update_in(cx, |workbench, window, _| assert!(workbench.editor_focus.is_focused(window)));
+    assert_eq!(focus(cx).0, Some(Input::One), "closing stale help focuses the other merge tab without switching its pane");
     assert_eq!(texts(cx), before);
     assert_eq!(std::fs::read(file).unwrap(), bytes);
     std::fs::remove_dir_all(dir).unwrap();

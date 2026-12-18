@@ -645,11 +645,19 @@ impl Workbench {
             }
             Provider::Editor => window.focus(&self.editor_focus, cx),
             Provider::MergeEditor { group, tab } => {
+                let view = &self.accessibility.view;
+                if !window.is_window_active() || !(view.focus.is_focused(window) || view.toolbar_focus.is_focused(window)) {
+                    return;
+                }
                 if self.editors.id == group && self.editors.active_merge().is_some()
                     && self.editors.active_tab().is_some_and(|active| active.model_id == tab)
                     && let Some(result) = self.active_text_editor_control()
                 {
                     self.focus_code_editor(result.model_id, window, cx);
+                } else if self.editors.active_tab().is_some() {
+                    self.focus_group(self.editors.id, window, cx);
+                } else {
+                    window.blur(cx);
                 }
             }
             // `BaseHoverAccessibleViewProvider.onClose`: the focus back on the part, or on the hover.
@@ -833,6 +841,8 @@ impl Workbench {
                 return true;
             }
             ("enter", false, false) => return true,
+            // The help describes Complete Merge; do not dispatch it from the help text.
+            ("enter", _, _) if matches!(shown.provider, Provider::MergeEditor { .. }) && modifiers == gpui::Modifiers::secondary_key(cx) => return true,
             ("tab", false, false) if modifiers.shift => {
                 shown.toolbar_index = 0;
                 window.focus(&self.accessibility.view.toolbar_focus, cx);
