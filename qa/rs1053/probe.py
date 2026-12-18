@@ -1,5 +1,5 @@
 """All I/O is against the private compositor and a new, synthetic workspace."""
-import csv, io, json, subprocess as sp, sys, time
+import csv, io, json, shlex, subprocess as sp, sys, time
 from pathlib import Path
 from PIL import Image, ImageChops
 
@@ -55,9 +55,16 @@ def nodes(n):
         yield from nodes(child)
 def terminal(label,marker):
     s="OLD"+marker; seed(s)
-    # Clear the echoed shell command, leaving one unique visible token plus a prompt.
-    helper=d/("emit-"+label); helper.write_text("printf '\\033[2J\\033[H%s\\n' "+marker+"\n")
-    keys("--",f"/bin/sh {helper}"); keys("-k","Return")
+    # The shell writes a receipt and renders a marker never typed through wtype.
+    helper=d/("emit-"+label); receipt=d/("pty-"+label)
+    helper.write_text(f"printf '%s' {marker} > \"$1\"\nprintf '\\033[2J\\033[H%s\\n' {marker}\n")
+    keys("--",shlex.join(("/bin/sh",str(helper),str(receipt)))); keys("-k","Return")
+    end=time.monotonic()+8
+    while time.monotonic()<end:
+        if receipt.exists() and receipt.read_text()==marker: break
+        time.sleep(.08)
+    else: raise RuntimeError("synthetic command not executed in integrated terminal: "+label)
+    report(case="terminal-pty",action=label,witness="shell-command-executed")
     b=box(marker); x,y=midpoint(b); point(x,y)
     before=snap()
     mouse(1); time.sleep(.06); mouse(1)
@@ -80,9 +87,10 @@ try:
     keys("-M","ctrl","-k","a","-k","c","-m","ctrl")
     if oracle("EDITORCONTROL","OLDEDITOR")!="copied": raise RuntimeError("editor external clipboard control failed")
     report(case="editor",clipboard="copied")
-    keys("-M","ctrl","-k","grave","-m","ctrl")
-    # Let the shell become ready without typing into an editor when toggling failed.
-    box("TERMINAL",limit=15,min_y=200); time.sleep(.4)
+    # Invoke the explicit upstream command instead of the layout-sensitive grave shortcut.
+    keys("-k","F1","-s","300","--","Terminal: Create New Terminal")
+    keys("-s","350","-k","Return")
+    time.sleep(.8)  # allow the new PTY to acquire focus before the synthetic command
     a=terminal("shortcut","ALPHACOPY")
     b=terminal("menu","BETACOPY")
     if "unexpected" in (a,b): raise RuntimeError("unexpected content, not sufficient to diagnose")

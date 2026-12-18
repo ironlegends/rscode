@@ -13,19 +13,26 @@ trap 'rm -rf -- "$tmp"' EXIT
 deb="$tmp/RSCode.deb"
 curl -fsSL --retry 3 --max-time 120 -o "$deb" \
   https://github.com/rokartur/rscode/releases/download/v1.151.0.3/RSCode-1.151.0.3-linux-x64.deb
-echo "f5e8ed5820e4a38a71c312bcd6e4f19f34a8fe83ec68e380bbd1f7999633d620  $deb" | sha256sum --check
+(cd "$tmp"; echo "f5e8ed5820e4a38a71c312bcd6e4f19f34a8fe83ec68e380bbd1f7999633d620  RSCode.deb" | sha256sum --check)
 chmod 755 "$tmp"
 sudo apt-get -qq update
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends \
   gnome-shell gnome-shell-ubuntu-extensions ubuntu-session nautilus \
   xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk mesa-vulkan-drivers libgl1-mesa-dri \
-  dbus-x11 fonts-dejavu-core "$deb" >"$tmp/apt.log" || { tail -n 24 "$tmp/apt.log"; exit 2; }
+  dbus-x11 fonts-dejavu-core libvulkan1 "$deb" >"$tmp/apt.log" || { echo 'INCONCLUSIVE: packages could not be installed'; exit 2; }
 chmod 700 "$tmp"
-printf 'Studio: %s\nUbuntu Dock bundle: %s\nGNOME Shell: %s\n' \
+printf 'RSCode: %s\nUbuntu Dock bundle: %s\nGNOME Shell: %s\n' \
   "$(dpkg-query -W -f='${Version}' rscode)" \
   "$(dpkg-query -W -f='${Version}' gnome-shell-ubuntu-extensions)" "$(gnome-shell --version)"
 [[ $(gnome-shell --version) == 'GNOME Shell 50.1' ]] || exit 2
 [[ -x /usr/share/rscode/rscode ]] || exit 2
+printf 'Vulkan loader: %s\n' "$(dpkg-query -W -f='${Version}' libvulkan1)"
+ldconfig -p | grep -F 'libvulkan.so.1 ' >/dev/null
+deps=$(ldd /usr/share/rscode/rscode)
+if grep -F 'not found' <<<"$deps"; then exit 2; fi
+command -v pgrep >/dev/null
+icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -type f -print -quit)
+[[ -n $icd ]] || { echo 'INCONCLUSIVE: software Vulkan manifest missing'; exit 2; }
 if ! grep -Fx 'Exec=/usr/share/rscode/rscode %F' /usr/share/applications/com.rokartur.rscode.desktop ||
    ! grep -Fx 'StartupWMClass=com.rokartur.rscode' /usr/share/applications/com.rokartur.rscode.desktop; then
   echo 'Missing release launcher entry.'; exit 2
@@ -40,13 +47,14 @@ mkdir -p "$extension" "$home/workspace-rs1134"
 cp "$src/dock1134.js" "$extension/extension.js"
 printf '{"uuid":"%s","name":"RSCode dock QA","description":"Disposable VM fixture","shell-version":["50"]}\n' "$uuid" >"$extension/metadata.json"
 
+started=$(date +%s)
 status=0
 # After fetching packages, run the synthetic desktop without external networking or CI credentials.
 timeout --kill-after=10s 160s sudo /usr/bin/unshare --net -- \
   /usr/bin/setpriv --reuid "$UID" --regid "$(id -g)" --clear-groups \
   /usr/bin/env -i PATH=/usr/bin:/bin HOME="$home" XDG_RUNTIME_DIR="$runtime" RS1134="$tmp" \
   XDG_CURRENT_DESKTOP=ubuntu:GNOME GNOME_SHELL_SESSION_MODE=ubuntu XDG_SESSION_TYPE=wayland \
-  GDK_BACKEND=wayland LIBGL_ALWAYS_SOFTWARE=1 LC_ALL=C.UTF-8 \
+  GDK_BACKEND=wayland LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2 VK_DRIVER_FILES="$icd" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
   /usr/bin/dbus-run-session -- /bin/bash -eu -c '
   [[ $EUID != 0 ]]
   gsettings set org.gnome.shell favorite-apps "$1"
@@ -68,11 +76,19 @@ timeout --kill-after=10s 160s sudo /usr/bin/unshare --net -- \
   while [[ ! -s "$RS1134/result" ]] && kill -0 "$shell_pid" 2>/dev/null; do sleep .25; done
 ' rs1134 "['org.gnome.Nautilus.desktop']" "['ubuntu-dock@ubuntu.com','$uuid']" || status=$?
 if [[ -f "$tmp/shell.log" ]]; then
-  sed -n 's/.*RS1134 /RS1134 /p' "$tmp/shell.log" | head -n 8 || :
+  sed -n 's/.*RS1134 /RS1134 /p' "$tmp/shell.log" | head -n 12 || :
+fi
+if [[ ! -s "$tmp/result" ]] || grep -q '^INCONCLUSIVE ' "$tmp/result"; then
+  # Reduce private run diagnostics to fixed categories; never publish raw journal lines.
+  {
+    cat "$tmp/shell.log" 2>/dev/null || :
+    sudo journalctl --no-pager -q -t com.rokartur.rscode.desktop --since "@$started" -n 35 -o cat
+  } >"$tmp/diagnostic.log" 2>/dev/null || :
+  if grep -Eqi 'Vulkan|NoAdapter|no (device|renderer)' "$tmp/diagnostic.log"; then echo 'GNOME diagnostic: graphics initialization'; fi
+  if grep -Eqi 'panic|JS ERROR|failed to (open|initialize|create|launch)' "$tmp/diagnostic.log"; then echo 'GNOME diagnostic: app or shell startup error'; fi
 fi
 if [[ ! -s "$tmp/result" ]]; then
   echo "INCONCLUSIVE: no GNOME Wayland result (status $status)."
-  grep -Ei 'failed to (open|initialize|create)|no (device|renderer)|JS ERROR' "$tmp/shell.log" 2>/dev/null | tail -n 8 | sed 's@/tmp/tmp\.[A-Za-z0-9]\+@[qa-tmp]@g' || :
   exit 2
 fi
 sed 's@/tmp/tmp\.[A-Za-z0-9]\+@[qa-tmp]@g' "$tmp/result"

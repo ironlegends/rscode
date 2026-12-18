@@ -30,18 +30,28 @@ const dock = () => UbuntuDock.dockManager?.mainDock;
 const dockState = () => dock().getDockState?.() ?? dock().dockState;
 const icons = () => dock().dash.getAppIcons().filter(i => i.mapped).map(i => i.app?.get_id());
 const windows = () => global.get_window_actors().map(a => a.meta_window);
-const stock = w => {
-    try { return GLib.file_read_link(`/proc/${w.get_pid()}/exe`) === '/usr/share/rscode/rscode'; }
-    catch (_) { return false; }
-};
-const native = w => w.get_client_type() === Meta.WindowClientType.WAYLAND;
-const isRSCode = w => {
-    try { return native(w) && GLib.file_read_link(`/proc/${w.get_pid()}/exe`) === '/usr/share/rscode/rscode'; }
+const stockPid = pid => {
+    try { return GLib.file_read_link(`/proc/${pid}/exe`) === '/usr/share/rscode/rscode'; }
     catch { return false; }
 };
+const stock = w => stockPid(w.get_pid());
+const native = w => w.get_client_type() === Meta.WindowClientType.WAYLAND;
+const isRSCode = w => native(w) && stock(w);
+const toolkitProcessCount = () => {
+    // This is a disposable single job; never report command lines, env or window titles.
+    const child = Gio.Subprocess.new(['pgrep', '-x', 'rscode'], Gio.SubprocessFlags.STDOUT_PIPE);
+    const [, output] = child.communicate_utf8(null, null);
+    return (output ?? '').trim().split(/\s+/).filter(pid => /^\d+$/.test(pid) && stockPid(pid)).length;
+};
 const tracked = w => Shell.WindowTracker.get_default().get_window_app(w)?.get_id();
-const info = w => ({seq: w.get_stable_sequence(), pid: w.get_pid(), app: tracked(w),
-    wmClass: w.get_wm_class(), wayland: native(w), workspaceTitle: w.get_title()?.includes(folder) ?? false});
+const info = w => ({seq: w.get_stable_sequence(), pid: w.get_pid(),
+    trackedAsRSCode: tracked(w) === id, classMatches: w.get_wm_class() === 'com.rokartur.rscode',
+    wayland: native(w), focused: global.display.get_focus_window() === w,
+    stock: stock(w), workspaceTitle: w.get_title()?.includes(folder) ?? false});
+const report = (stage, app) => console.log('RS1134 ' + JSON.stringify({
+    stage, shellAppState: app.state, processCount: toolkitProcessCount(),
+    windowCount: windows().length, windows: windows().slice(0, 4).map(info),
+}));
 async function capture(name) {
     const file = Gio.File.new_for_path(`${dir}/${name}.png`);
     const stream = file.replace(null, false, Gio.FileCreateFlags.NONE, null);
@@ -86,9 +96,24 @@ async function scenario() {
     assert(!icons().includes(id), 'RSCode is already pinned or running');
     const app = Shell.AppSystem.get_default().lookup_app(id);
     assert(app?.get_app_info()?.get_executable() === '/usr/share/rscode/rscode', 'official desktop entry missing');
-    app.activate(); // Same installed desktop application activation used by Shell's app launcher.
-    const before = await until(() => windows().find(w => tracked(w) === id && isRSCode(w) &&
-        global.display.get_focus_window() === w), 'no focused native Wayland RSCode window');
+    const launch = () => app.launch(global.get_current_time(), -1, Shell.AppLaunchGpu.APP_PREF);
+    assert(launch(), 'GNOME launcher could not start the official desktop entry');
+    await pause(4000);
+    report('launcher+4s', app);
+    if (!windows().find(stock) && toolkitProcessCount() === 0) {
+        assert(launch(), 'GNOME launcher retry failed');
+        await pause(4000);
+        report('launcher-retry+4s', app);
+    }
+    let before;
+    try {
+        before = await until(() => windows().find(isRSCode), 'no native RSCode Wayland toplevel');
+        if (global.display.get_focus_window() !== before)
+            before.activate(global.get_current_time());
+        await until(() => global.display.get_focus_window() === before, 'RSCode Wayland toplevel not focused', 25);
+    } finally {
+        report('before-dock', app);
+    }
     const original = info(before);
     assert(!original.workspaceTitle && await reveal('before'), 'RSCode was not visible in the revealed baseline dock');
     motion(monitor.width / 2);

@@ -27,5 +27,7 @@ sway --version
 "$app" --version
 swaymsg -t get_outputs | jq -c '[.[]|{name,active,rect}]'
 "$app" "$d/work/Control.txt" --user-data-dir "$d/user" --extensions-dir "$d/ext" --skip-welcome --disable-workspace-trust --locale en >"$d/app.log" 2>&1 & ap=$!
-python3 "$probe" "$d"
+rc=0
+python3 "$probe" "$d" || rc=$?
 kill -0 "$pp" || { echo "INCONCLUSIVE: Wayland pointer exited during test"; exit 2; }
+exit "$rc"
