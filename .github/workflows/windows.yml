@@ -83,26 +83,38 @@ jobs:
         shell: pwsh
         run: |
           $flags = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!runcode'
-          foreach ($scope in 'User', 'System') {
-            $setup = Get-Item "native/target/RSCode$($scope)Setup-x64-*.exe"
-            if ((Start-Process $setup.FullName -ArgumentList $flags -PassThru -Wait).ExitCode) { throw "$scope setup failed" }
-          }
+          $user = "$env:LOCALAPPDATA\Programs\RSCode"
           $system = "$env:ProgramFiles\RSCode"
           $appKey = 'Software\Microsoft\Windows\CurrentVersion\App Paths\rscode.exe'
-          $machinePath = { ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') -contains "$system\bin" }
-          if ((Get-Content "$system\resources\app\product.json" -Raw | ConvertFrom-Json).target -ne 'system' -or
-              (Get-Item "HKLM:\$appKey").GetValue('') -ne "$system\rscode.exe" -or !(& $machinePath)) { throw 'Missing system registration' }
-          if ((Start-Process "$system\unins000.exe" -ArgumentList '/VERYSILENT', '/NORESTART' -PassThru -Wait).ExitCode -or
-              (Test-Path "$system\rscode.exe") -or (Test-Path "HKLM:\$appKey") -or (& $machinePath)) { throw 'System uninstall failed' }
-          if ((Get-Item "HKCU:\$appKey").GetValue('') -ne "$env:LOCALAPPDATA\Programs\RSCode\rscode.exe") { throw 'Lost user registration' }
+          $machinePath = { (Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').GetValue('Path', $null, 'DoNotExpandEnvironmentNames') }
+          $before = & $machinePath
+          function Install-Setup($scope, $directory = '') {
+            $setup = Get-Item "native/target/RSCode$($scope)Setup-x64-*.exe"
+            $options = if ($directory) { $flags + ('/DIR="{0}"' -f $directory) } else { $flags }
+            (Start-Process $setup.FullName -ArgumentList $options -PassThru -Wait).ExitCode
+          }
+          function Remove-Setup($directory) {
+            if ((Start-Process "$directory\unins000.exe" -ArgumentList $flags[0..2] -PassThru -Wait).ExitCode -or
+                (Test-Path "$directory\rscode.exe")) { throw "Uninstall failed in $directory" }
+          }
+          # Inno's exit code 7 means PrepareToInstall rejected the destination, before copying files.
+          if (Install-Setup User) { throw 'User setup failed' }
+          if ((Install-Setup System $user) -ne 7) { throw 'System setup did not reject the user installation folder' }
+          if (Install-Setup System) { throw 'System setup failed' }
+          $installed = & $machinePath
+          if ((Get-Item "HKLM:\$appKey").GetValue('') -ne "$system\rscode.exe" -or
+              ($installed -split ';') -notcontains "$system\bin") { throw 'Missing system registration' }
+          Remove-Setup $user
+          if ((Install-Setup User $system) -ne 7 -or (& $machinePath) -cne $installed) { throw 'User setup touched the system installation' }
+          if (Install-Setup User) { throw 'User setup failed beside SystemSetup' }
+          Remove-Setup $system
+          if ((& $machinePath) -cne $before -or (Test-Path "HKLM:\$appKey") -or
+              (Get-Item "HKCU:\$appKey").GetValue('') -ne "$user\rscode.exe") { throw 'System uninstall changed the original PATH or user registration' }
           $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
           $version = rscode --version
-          $version
           if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'rscode --version failed' }
-          $uninstaller = "$env:LOCALAPPDATA\Programs\RSCode\unins000.exe"
-          Start-Process $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
-          if (Test-Path "$env:LOCALAPPDATA\Programs\RSCode\rscode.exe") { throw 'the uninstall left rscode.exe' }
-          if ([Environment]::GetEnvironmentVariable('Path', 'User') -like '*RSCode\bin*') { throw 'the uninstall left the PATH entry' }
+          Remove-Setup $user
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -like '*RSCode\bin*') { throw 'the uninstall left the user PATH entry' }
       # updateService.win32.ts on the runner: the same build one release lower, installed and reading a local feed
       # that names the setup above, checks, downloads, restarts to update and comes back as the setup's release.
       - name: update the user setup in place

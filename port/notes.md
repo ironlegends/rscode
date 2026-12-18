@@ -1124,7 +1124,7 @@ Findings of the files, workspace and SCM rows (ui-pairs in `port/fixtures/ui-pai
 
 ## Milestone 24: Windows build (branch worktree-m24-windows)
 
-- Windows system setup (rscode#567): both scopes use upstream `build/win32/code.iss` semantics with distinct RSCode AppIds. System setup registers in HKLM, does not launch the editor from an elevated installer, and opens the normal download page for updates, like the ZIP; only user setup writes an installer feed. The current signing workflow builds x64; arm64 needs its own packaged inputs and signing run.
+- Windows system setup (rscode#567): both scopes use upstream `build/win32/code.iss` semantics with distinct RSCode AppIds. System setup registers in HKLM, does not launch the editor from an elevated installer, and opens the normal download page for updates, like the ZIP; only user setup writes an installer feed. Both installers reject a destination that already contains a different scope or unrecognized RSCode build. The current signing workflow builds x64; arm64 needs its own packaged inputs and signing run.
 
 - Layout: as milestone 23, with `cfg(target_os = "windows")` beside the macOS and Linux code and a `windows.rs` beside `macos.rs` and `linux.rs` where the split is large; Windows gaps are the "M24 Windows" rows of the Work table in port/ledger.md, sized `[windows S|M|L]`.
 - Cross build: the Studio has the `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` Rust targets, cargo-xwin (it downloads the MSVC CRT and Windows SDK headers on first use) and Homebrew `llvm` and `lld` (clang-cl, lld-link). It checks that the Windows build compiles; tests that need Windows run on the `windows.yml` runners.

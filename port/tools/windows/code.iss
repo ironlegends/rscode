@@ -28,6 +28,9 @@ Compression=lzma2
 SolidCompression=yes
 SetupIconFile={#RepoDir}\port\AppIcon.ico
 UninstallDisplayIcon={app}\{#ApplicationName}.exe
+#if InstallTarget == "system"
+UninstallDisplayName={#NameLong} {#Version} (All Users)
+#endif
 ChangesEnvironment=true
 MinVersion=10.0
 SourceDir={#SourceDir}
@@ -90,14 +93,47 @@ Root: HKA; Subkey: "Software\Classes\Drive\shell\{#RegValueName}"; ValueType: ex
 Root: HKA; Subkey: "Software\Classes\Drive\shell\{#RegValueName}"; ValueType: expandsz; ValueName: "Icon"; ValueData: "{app}\{#ApplicationName}.exe"; Tasks: addcontextmenufolders
 Root: HKA; Subkey: "Software\Classes\Drive\shell\{#RegValueName}\command"; ValueType: expandsz; ValueName: ""; ValueData: """{app}\{#ApplicationName}.exe"" ""%V"""; Tasks: addcontextmenufolders
 #if InstallTarget == "system"
-; Only remove a machine PATH entry this installation added, including after an upgrade.
-Root: HKA; Subkey: "{#OwnershipKey}"; ValueType: dword; ValueName: "AddedToPath"; ValueData: "1"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: addtopath; Check: NeedsAddToPath(ExpandConstant('{app}\bin'))
+; Remember the appended text, including whether we added its separator.
+Root: HKA; Subkey: "{#OwnershipKey}"; ValueType: string; ValueName: "PathSuffix"; ValueData: "{code:RecordedSuffix|{app}\bin}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: addtopath; Check: NeedsAddToPath(ExpandConstant('{app}\bin'))
 #endif
 Root: HKA; Subkey: "{#EnvKey}"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:AddToPath|{app}\bin}"; Tasks: addtopath; Check: NeedsAddToPath(ExpandConstant('{app}\bin'))
 ; App Paths: the Run dialog and Explorer's address bar find the app by name.
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#ApplicationName}.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\{#ApplicationName}.exe"; Flags: uninsdeletekey
 
 [Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Manifest: String;
+  Product: AnsiString;
+  Size: Integer;
+begin
+  Result := '';
+  // Read the chosen destination so aliases of an occupied folder see the same manifest.
+  Manifest := ExpandConstant('{app}\resources\app\product.json');
+  if not FileExists(Manifest) and not FileExists(ExpandConstant('{app}\{#ApplicationName}.exe')) and
+    not FileExists(ExpandConstant('{app}\unins000.dat')) then exit;
+  // Both setup versions write the target as a top-level field, including legacy UserSetup.
+  if FileSize(Manifest, Size) and (Size <= 65536) then
+    if LoadStringFromFile(Manifest, Product) and
+      (Pos(#10#9 + '"target": "{#InstallTarget}"', Product) > 0) then exit;
+  Result := 'Choose a separate folder. This folder already contains a different or unrecognized RSCode installation.';
+end;
+
+#if InstallTarget == "system"
+function PathSuffix(Existing, Entry: String): String;
+begin
+  Result := Entry;
+  if (Existing <> '') and (Existing[Length(Existing)] <> ';') then Result := ';' + Entry;
+end;
+
+function RecordedSuffix(Entry: String): String;
+var
+  Existing: String;
+begin
+  RegQueryStringValue(HKA, '{#EnvKey}', 'Path', Existing);
+  Result := PathSuffix(Existing, Entry);
+end;
+#else
 // https://stackoverflow.com/a/23838239/261019
 procedure Explode(var Dest: TArrayOfString; Text: String; Separator: String);
 var
@@ -117,6 +153,7 @@ begin
     end;
   until Length(Text)=0;
 end;
+#endif
 
 function NeedsAddToPath(VSCode: string): boolean;
 var
@@ -128,6 +165,7 @@ begin
     exit;
   end;
 #if InstallTarget == "system"
+  if Pos(';', VSCode) > 0 then begin Result := False; exit; end;
   VSCode := Lowercase(VSCode);
   OrigPath := Lowercase(OrigPath);
 #endif
@@ -141,20 +179,25 @@ begin
   RegQueryStringValue(HKA, '{#EnvKey}', 'Path', OrigPath);
 
 #if InstallTarget == "system"
-  if OrigPath = '' then begin Result := VSCode; exit; end;
-#endif
+  Result := OrigPath + PathSuffix(OrigPath, VSCode);
+#else
   if (Length(OrigPath) > 0) and (OrigPath[Length(OrigPath)] = ';') then
     Result := OrigPath + VSCode
   else
     Result := OrigPath + ';' + VSCode
+#endif
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Path: string;
   VSCodePath: string;
+#if InstallTarget == "system"
+  Suffix: String;
+#else
   Parts: TArrayOfString;
-  NewPath: string;
+  NewPath: String;
+#endif
   i: Integer;
 begin
   if CurUninstallStep <> usUninstall then begin
@@ -164,11 +207,20 @@ begin
   then begin
     exit;
   end;
-#if InstallTarget == "system"
-  if not RegValueExists(HKA, '{#OwnershipKey}', 'AddedToPath') then exit;
-#endif
-  NewPath := '';
   VSCodePath := ExpandConstant('{app}\bin');
+#if InstallTarget == "system"
+  if not RegQueryStringValue(HKA, '{#OwnershipKey}', 'PathSuffix', Suffix) then exit;
+  if (Suffix <> VSCodePath) and (Suffix <> ';' + VSCodePath) then exit;
+  Path := ';' + Path + ';';
+  i := Pos(';' + Lowercase(VSCodePath) + ';', Lowercase(Path));
+  if i = 0 then exit;
+  if i + Length(VSCodePath) + 1 < Length(Path) then
+    Delete(Path, i + 1, Length(VSCodePath) + 1)
+  else // The final component can be removed without losing any original separators.
+    Delete(Path, i + 1 - (Length(Suffix) - Length(VSCodePath)), Length(Suffix));
+  RegWriteExpandStringValue(HKA, '{#EnvKey}', 'Path', Copy(Path, 2, Length(Path) - 2));
+#else
+  NewPath := '';
   Explode(Parts, Path, ';');
   for i:=0 to GetArrayLength(Parts)-1 do begin
     if CompareText(Parts[i], VSCodePath) <> 0 then begin
@@ -180,4 +232,5 @@ begin
     end;
   end;
   RegWriteExpandStringValue(HKA, '{#EnvKey}', 'Path', NewPath);
+#endif
 end;
