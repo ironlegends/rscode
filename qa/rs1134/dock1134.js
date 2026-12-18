@@ -1,0 +1,137 @@
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as UbuntuDock from 'file:///usr/share/gnome-shell/extensions/ubuntu-dock@ubuntu.com/extension.js';
+
+const id = 'com.rokartur.rscode.desktop';
+const control = 'org.gnome.Nautilus.desktop';
+const folder = 'workspace-rs1134';
+const dir = GLib.getenv('RS1134');
+const pause = ms => new Promise(done => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+    done();
+    return GLib.SOURCE_REMOVE;
+}));
+function assert(ok, message) {
+    if (!ok) throw new Error(message);
+}
+async function until(check, message, count = 80) {
+    for (let i = 0; i < count; i++) {
+        const match = check();
+        if (match) return match;
+        await pause(250);
+    }
+    throw new Error(message);
+}
+const dock = () => UbuntuDock.dockManager?.mainDock;
+const dockState = () => dock().getDockState?.() ?? dock().dockState;
+const icons = () => dock().dash.getAppIcons().filter(i => i.mapped).map(i => i.app?.get_id());
+const windows = () => global.get_window_actors().map(a => a.meta_window);
+const stock = w => {
+    try { return GLib.file_read_link(`/proc/${w.get_pid()}/exe`) === '/usr/share/rscode/rscode'; }
+    catch (_) { return false; }
+};
+const native = w => w.get_client_type() === Meta.WindowClientType.WAYLAND;
+const isRSCode = w => {
+    try { return native(w) && GLib.file_read_link(`/proc/${w.get_pid()}/exe`) === '/usr/share/rscode/rscode'; }
+    catch { return false; }
+};
+const tracked = w => Shell.WindowTracker.get_default().get_window_app(w)?.get_id();
+const info = w => ({seq: w.get_stable_sequence(), pid: w.get_pid(), app: tracked(w),
+    wmClass: w.get_wm_class(), wayland: native(w), workspaceTitle: w.get_title()?.includes(folder) ?? false});
+async function capture(name) {
+    const file = Gio.File.new_for_path(`${dir}/${name}.png`);
+    const stream = file.replace(null, false, Gio.FileCreateFlags.NONE, null);
+    const grab = new Shell.Screenshot();
+    await new Promise((ok, fail) => grab.screenshot(false, stream, (_object, res) => {
+        try { const [success] = grab.screenshot_finish(res); assert(success, 'screenshot failed'); ok(); }
+        catch (error) { fail(error); }
+    }));
+    stream.close(null);
+    assert(file.query_info('standard::size', 0, null).get_size() > 1024, 'empty screenshot');
+}
+async function scenario() {
+    await until(() => dock() && Main.layoutManager.primaryMonitor, 'real Ubuntu Dock or monitor missing');
+    const monitor = Main.layoutManager.primaryMonitor;
+    const seat = Clutter.get_default_backend().get_default_seat();
+    const pointer = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+    const keyboard = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+    const motion = x => pointer.notify_absolute_motion(GLib.get_monotonic_time(), monitor.x + x, monitor.y + monitor.height / 2);
+    const notifyKey = (key, state) => keyboard.notify_keyval(GLib.get_monotonic_time(), key, state);
+    const key = async (value, modifier) => {
+        const {PRESSED, RELEASED} = Clutter.KeyState;
+        if (modifier) notifyKey(modifier, PRESSED);
+        notifyKey(value, PRESSED);
+        await pause(30);
+        notifyKey(value, RELEASED);
+        if (modifier) notifyKey(modifier, RELEASED);
+        await pause(45);
+    };
+    const reveal = async name => {
+        motion(monitor.width / 2);
+        await until(() => dockState() === 0, 'dock did not auto-hide', 40);
+        motion(0);
+        await until(() => dockState() === 2 && icons().includes(control), 'dock did not reveal with the Files witness', 40);
+        await pause(400);
+        const visible = icons();
+        assert(dockState() === 2 && visible.includes(control), 'dock changed before evidence');
+        await capture(name);
+        assert(dockState() === 2 && icons().includes(control) && icons().includes(id) === visible.includes(id), 'dock changed during evidence');
+        console.log('RS1134', JSON.stringify({stage: name, dock: 'shown', icons: visible}));
+        return visible.includes(id);
+    };
+    assert(!icons().includes(id), 'RSCode is already pinned or running');
+    const app = Shell.AppSystem.get_default().lookup_app(id);
+    assert(app?.get_app_info()?.get_executable() === '/usr/share/rscode/rscode', 'official desktop entry missing');
+    app.activate(); // Same installed desktop application activation used by Shell's app launcher.
+    const before = await until(() => windows().find(w => tracked(w) === id && isRSCode(w) &&
+        global.display.get_focus_window() === w), 'no focused native Wayland RSCode window');
+    const original = info(before);
+    assert(!original.workspaceTitle && await reveal('before'), 'RSCode was not visible in the revealed baseline dock');
+    motion(monitor.width / 2);
+    await until(() => dockState() === 0, 'dock did not retract before menu', 40);
+    assert(global.display.get_focus_window() === before, 'RSCode lost focus before menu');
+
+    await key(Clutter.KEY_f, Clutter.KEY_Alt_L); // File
+    await pause(350);
+    await key(Clutter.KEY_f); // Open &&Folder..., not the command palette or a CLI argument.
+    const chooser = await until(() => {
+        const w = global.display.get_focus_window();
+        return w && w !== before && native(w) && /open folder/i.test(w.get_title() ?? '') && w;
+    }, 'native Open Folder dialog not observed', 60);
+    console.log('RS1134 Open Folder portal observed');
+    await key(Clutter.KEY_l, Clutter.KEY_Control_L);
+    const fixturePath = `${GLib.get_home_dir()}/${folder}`;
+    for (const char of fixturePath) await key(char.codePointAt(0));
+    await key(Clutter.KEY_Return);
+    await pause(750);
+    if (global.display.get_focus_window() === chooser) await key(Clutter.KEY_Return);
+    const after = await until(() => {
+        const w = global.display.get_focus_window();
+        return w && w !== chooser && isRSCode(w) && w.get_title()?.includes(folder) && w;
+    }, 'opening the synthetic folder was not demonstrated', 90);
+    const visible = await reveal('after');
+    await pause(1000);
+    assert(dockState() === 2 && icons().includes(control) && icons().includes(id) === visible,
+        'dock outcome did not settle');
+    assert(global.display.get_focus_window() === after && after.get_title()?.includes(folder),
+        'new folder window not active after revealing dock');
+    console.log('RS1134 ' + JSON.stringify({before: original, after: info(after)}));
+    after.delete(global.get_current_time());
+    return visible ? 'NOT_REPRODUCED dock retained after File > Open Folder'
+        : 'REPRODUCED Ubuntu Dock shown with Files, but RSCode icon absent';
+}
+export default class Probe extends Extension {
+    enable() {
+        this.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+            this.source = 0;
+            scenario().then(result => GLib.file_set_contents(`${dir}/result`, result + '\n')).catch(error =>
+                GLib.file_set_contents(`${dir}/result`, 'INCONCLUSIVE ' + error.message + '\n'));
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+    disable() { if (this.source) GLib.Source.remove(this.source); }
+}

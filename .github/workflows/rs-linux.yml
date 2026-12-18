@@ -1,0 +1,45 @@
+name: RSCode disposable Linux validation
+on:
+  push:
+    branches: [validation/rscode-linux-gui]
+permissions: {}
+concurrency:
+  group: disposable-rscode-linux-gui
+  cancel-in-progress: false
+jobs:
+  terminal-clipboard:
+    if: github.repository == 'ironlegends/rscode' && github.ref == 'refs/heads/validation/rscode-linux-gui'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Prepare exact public stock and pinned recipe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"; mkdir rs1053; cd rs1053
+          base="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/qa/rs1053"
+          for f in run.sh probe.py pointer.c; do curl -fsSL --max-time 40 "$base/$f" -o "$f"; done
+          curl -fsSL --max-time 150 https://github.com/rokartur/rscode/releases/download/v1.151.0.3/RSCode-1.151.0.3-linux-x64.deb -o stock.deb
+          echo 'f5e8ed5820e4a38a71c312bcd6e4f19f34a8fe83ec68e380bbd1f7999633d620  stock.deb' | sha256sum -c -
+          sudo apt-get -qq update
+          sudo apt-get -y -qq install --no-install-recommends ./stock.deb dbus-daemon sway grim wtype wl-clipboard mesa-vulkan-drivers libvulkan1 libwayland-dev tesseract-ocr tesseract-ocr-eng jq iproute2 util-linux python3-pil fonts-dejavu
+      - name: Run isolated GUI and report synthetic markers only
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/rs1053"
+          u=$(id -u); g=$(id -g); out=$(mktemp -d)
+          # New network namespace for the GUI, loopback only; root drops to runner before starting D-Bus.
+          sudo unshare --net -- bash -ceu 'ip link set lo up; exec setpriv --reuid "$1" --regid "$2" --init-groups -- env -i HOME="$3" PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash "$4/run.sh" "$3" "$4/probe.py" /usr/share/rscode/rscode' -- "$u" "$g" "$out" "$PWD"
+  gnome-dock:
+    if: github.repository == 'ironlegends/rscode' && github.ref == 'refs/heads/validation/rscode-linux-gui'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - name: Verify the stock Ubuntu dock with Wayland
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"; mkdir rs1134; cd rs1134
+          base="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/qa/rs1134"
+          for f in dock1134.sh dock1134.js; do curl -fsSL --max-time 40 "$base/$f" -o "$f"; done
+          bash dock1134.sh
