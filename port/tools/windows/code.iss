@@ -2,11 +2,13 @@
 ; Built by port/tools/windows/user-setup for one packaged architecture.
 #if InstallTarget == "system"
   #define SetupName "SystemSetup"
+  #define PathFlags "; Flags: preservestringtype"
   #define AppId Arch == "arm64" ? "{{96309A7C-9550-4B14-A754-BD1BA9B82DC8}" : "{{CD9DBE94-3332-47DC-BB79-B1254C595EE0}"
   #define EnvKey "System\CurrentControlSet\Control\Session Manager\Environment"
   #define OwnershipKey "Software\" + NameShort + "\SystemSetup"
 #else
   #define SetupName "UserSetup"
+  #define PathFlags ""
   #define AppId Arch == "arm64" ? "{{F8F0DCDE-7FF8-4EA7-ACCD-EC89BD74389B}" : "{{E0BD6F48-F8CA-41CD-B30A-442D302CE819}"
   #define EnvKey "Environment"
 #endif
@@ -96,7 +98,7 @@ Root: HKA; Subkey: "Software\Classes\Drive\shell\{#RegValueName}\command"; Value
 ; Remember the appended text, including whether we added its separator.
 Root: HKA; Subkey: "{#OwnershipKey}"; ValueType: string; ValueName: "PathSuffix"; ValueData: "{code:RecordedSuffix|{app}\bin}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: addtopath; Check: NeedsAddToPath(ExpandConstant('{app}\bin'))
 #endif
-Root: HKA; Subkey: "{#EnvKey}"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:AddToPath|{app}\bin}"; Tasks: addtopath; Check: NeedsAddToPath(ExpandConstant('{app}\bin'))
+Root: HKA; Subkey: "{#EnvKey}"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:AddToPath|{app}\bin}"; Tasks: addtopath; Check: NeedsAddToPath(ExpandConstant('{app}\bin')){#PathFlags}
 ; App Paths: the Run dialog and Explorer's address bar find the app by name.
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#ApplicationName}.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\{#ApplicationName}.exe"; Flags: uninsdeletekey
 
@@ -218,7 +220,8 @@ begin
     Delete(Path, i + 1, Length(VSCodePath) + 1)
   else // The final component can be removed without losing any original separators.
     Delete(Path, i + 1 - (Length(Suffix) - Length(VSCodePath)), Length(Suffix));
-  RegWriteExpandStringValue(HKA, '{#EnvKey}', 'Path', Copy(Path, 2, Length(Path) - 2));
+  // RegWriteStringValue keeps REG_EXPAND_SZ when it already exists.
+  RegWriteStringValue(HKA, '{#EnvKey}', 'Path', Copy(Path, 2, Length(Path) - 2));
 #else
   NewPath := '';
   Explode(Parts, Path, ';');

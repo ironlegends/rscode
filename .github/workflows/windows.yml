@@ -86,7 +86,9 @@ jobs:
           $user = "$env:LOCALAPPDATA\Programs\RSCode"
           $system = "$env:ProgramFiles\RSCode"
           $appKey = 'Software\Microsoft\Windows\CurrentVersion\App Paths\rscode.exe'
-          $machinePath = { (Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').GetValue('Path', $null, 'DoNotExpandEnvironmentNames') }
+          $machineEnv = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+          $machinePath = { $machineEnv.GetValue('Path', $null, 'DoNotExpandEnvironmentNames') }
+          $type = $machineEnv.GetValueKind('Path')
           $before = & $machinePath
           function Install-Setup($scope, $directory = '') {
             $setup = Get-Item "native/target/RSCode$($scope)Setup-x64-*.exe"
@@ -103,12 +105,13 @@ jobs:
           if (Install-Setup System) { throw 'System setup failed' }
           $installed = & $machinePath
           if ((Get-Item "HKLM:\$appKey").GetValue('') -ne "$system\rscode.exe" -or
-              ($installed -split ';') -notcontains "$system\bin") { throw 'Missing system registration' }
+              ($installed -split ';') -notcontains "$system\bin" -or
+              $machineEnv.GetValueKind('Path') -ne $type) { throw 'Missing system registration or PATH type changed' }
           Remove-Setup $user
           if ((Install-Setup User $system) -ne 7 -or (& $machinePath) -cne $installed) { throw 'User setup touched the system installation' }
           if (Install-Setup User) { throw 'User setup failed beside SystemSetup' }
           Remove-Setup $system
-          if ((& $machinePath) -cne $before -or (Test-Path "HKLM:\$appKey") -or
+          if ((& $machinePath) -cne $before -or $machineEnv.GetValueKind('Path') -ne $type -or (Test-Path "HKLM:\$appKey") -or
               (Get-Item "HKCU:\$appKey").GetValue('') -ne "$user\rscode.exe") { throw 'System uninstall changed the original PATH or user registration' }
           $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
           $version = rscode --version
@@ -224,9 +227,7 @@ jobs:
         run: bun port/tools/windows/release.ts package
       - name: Sign the installers
         shell: pwsh
-        run: |
-          ./port/tools/windows/sign.ps1 setup
-          ./port/tools/windows/sign.ps1 system-setup
+        run: ./port/tools/windows/sign.ps1 setup
         env: *certum
       - name: Generate feeds from signed packages
         run: bun port/tools/windows/release.ts feeds
