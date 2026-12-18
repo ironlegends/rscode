@@ -523,20 +523,29 @@ impl Workbench {
 
     /// debugEditorContribution.ts `addLaunchConfiguration`: make room after the array opener, then suggest.
     fn add_launch_configuration(&mut self, cx: &mut Context<Self>) {
-        use config::json::{NodeType, Segment, parse_tree};
-        let path = [Segment::Key("configurations".into())];
+        use config::json::{NodeType, ParseOptions, Segment, parse_tree};
+        const CONFIGURATIONS: &str = "configurations";
         let array_start = |this: &Self| {
             let doc = this.editors.active()?.document();
-            let tree = parse_tree(&doc.lines.join("\n"), &mut Vec::new(), Default::default());
-            if tree.root.is_some_and(|root| tree.node(root).kind != NodeType::Object) {
-                return None; // A named property can only be added to an object (or a new one).
+            let mut errors = Vec::new();
+            let tree = parse_tree(&doc.lines.join("\n"), &mut errors, ParseOptions { allow_empty_content: true, ..Default::default() });
+            let root = tree.root.map(|root| tree.node(root));
+            if !errors.is_empty() || root.is_some_and(|root| root.kind != NodeType::Object) {
+                return None;
             }
-            Some(tree.find(tree.root, &path).map(|index| tree.node(index)).filter(|node| node.kind == NodeType::Array)
-                .map(|node| crate::smart_snippet_inserter::offset_to_position(&doc.lines, "\n", node.offset + 1)))
+            let mut properties = root.into_iter().flat_map(|root| &root.children).map(|&index| tree.node(index))
+                .filter(|property| property.children.first().is_some_and(|&key| tree.node(key).value == CONFIGURATIONS));
+            let Some(property) = properties.next() else { return Some(None) };
+            let array = tree.node(*property.children.get(1)?);
+            if array.kind != NodeType::Array || properties.next().is_some() {
+                return None;
+            }
+            Some(Some(crate::smart_snippet_inserter::offset_to_position(&doc.lines, "\n", array.offset + 1)))
         };
         let Some(position) = array_start(self) else { return };
         let Some(position) = position.or_else(|| {
-            self.edit_active_json_property(&path, &json!([]), cx);
+            self.editors.active_mut().expect("the launch editor").push_undo_stop();
+            self.edit_active_json_property(&[Segment::Key(CONFIGURATIONS.into())], &json!([]), cx);
             array_start(self).flatten()
         }) else { return };
         self.set_active_position(position);
@@ -643,33 +652,42 @@ mod tests {
             let add = "debug.addConfiguration";
             let uri = |path: &Path| json!(crate::editor::uri_string("file", path));
             let menu = || vec![json!({ "from": "menu" })];
+            let buffer = |w: &Workbench| w.editors.active().unwrap().document().lines.join("\n");
             for target in [uri(&dir.join("test.code-workspace")), uri(&dir.join("User/settings.json")), json!({ "from": "menu", "uri": "file:///other/launch.json" })] {
                 assert!(matches!(workbench.execute_command(add, vec![target], window, cx), Outcome::Ready(Err(_))));
             }
             assert!(!file.exists(), "an explicit unsupported target must not create the folder launch");
             drop(workbench.execute_command(add, vec![], window, cx));
+            drop(workbench.execute_command("workbench.action.debug.configure", vec![], window, cx));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_launch_json());
             assert!(!workbench.editors.active().unwrap().is_dirty() && workbench.suggest.session.is_none());
-            for (text, args) in [
-                ("[]", menu()), ("null", vec![]),
-                (r#"{ /* é [ */ "configurations": [{"name":"keep"}]}"#, menu()),
-                (r#"{"version":"0.2.0"}"#, vec![uri(&file)]),
+            for (text, args, edits) in [
+                ("[]", menu(), false),
+                (r#"{"configurations": }"#, menu(), false),
+                (r#"{"configurations":"keep"}"#, menu(), false),
+                (r#"{"configurations":[],"configurations":[]}"#, menu(), false),
+                (r#"{ /* é [ */ "configurations": [{"name":"keep"}]}"#, menu(), true),
+                (r#"{"version":"0.2.0"}"#, vec![uri(&file)], true),
             ] {
                 workbench.run_on_active_editor(|editor| { editor.select_all(); editor.type_text(text) }, cx);
-                drop(workbench.execute_command("workbench.action.debug.configure", vec![], window, cx));
-                assert_eq!(workbench.editors.active().unwrap().document().lines.join("\n"), text);
                 assert!(matches!(workbench.execute_command(add, args, window, cx), Outcome::Ready(Ok(_))));
-                let editor = workbench.editors.active().unwrap();
-                let document = editor.document();
-                if !text.starts_with('{') {
-                    assert_eq!(document.lines.join("\n"), text);
+                if !edits {
+                    assert_eq!(buffer(workbench), text);
                     assert!(workbench.suggest.session.is_none());
                     continue;
                 }
+                let editor = workbench.editors.active().unwrap();
+                let document = editor.document();
                 let line = editor.selection().head.line;
                 assert!(line > 0 && document.lines[line - 1].trim_end().ends_with('[') && document.lines[line].trim().is_empty());
                 assert_eq!(document.lines.join("\n").contains(r#""keep""#), text.contains(r#""keep""#));
                 assert!(workbench.suggest.session.as_ref().is_some_and(|session| !session.options.auto));
+                drop(document);
+                for _ in 0..3 {
+                    if buffer(workbench) == text { break; }
+                    workbench.run_on_active_editor(crate::editor::OpenEditor::undo, cx);
+                }
+                assert_eq!(buffer(workbench), text, "undo must stop at the untouched unsaved draft");
             }
             assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_launch_json(), "edits stay in the buffer");
         });
