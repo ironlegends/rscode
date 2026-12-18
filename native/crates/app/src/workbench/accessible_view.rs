@@ -146,12 +146,13 @@ impl Workbench {
     pub(super) fn register_accessible_view_actions(&mut self) {
         // accessibleViewActions.ts `AccessibilityHelpAction`: the implementations by priority, the first whose `when` holds.
         self.commands.register("editor.action.accessibilityHelp", |workbench, _, window, cx| {
-            if workbench.accessibility.view.shown.as_ref().is_some_and(|shown| !shown.help) {
+            // mergeEditorAccessibilityHelp.ts (priority 125): the merge editor's scope includes its Find widget.
+            if workbench.editors.active_merge().is_some() && workbench.editor_focus.contains_focused(window, cx) && let Some(result) = workbench.active_text_editor_control() {
+                workbench.show_accessible_view(Provider::MergeEditor(result.model_id), true, window, cx);
+            } else if workbench.accessibility.view.shown.as_ref().is_some_and(|shown| !shown.help) {
                 workbench.show_accessible_view_help(window, cx);
             } else if workbench.comment_editor_focused(window) {
                 workbench.show_accessible_view(Provider::Comments, true, window, cx);
-            } else if workbench.editor_focus.is_focused(window) && workbench.editors.active_merge().is_some() && let Some(editor) = workbench.editors.pane_editor() {
-                workbench.show_accessible_view(Provider::MergeEditor(editor.model_id), true, window, cx);
             } else if workbench.content_hover_visible() {
                 let index = workbench.focused_hover_part_index(window);
                 workbench.show_accessible_view(Provider::Hover(index), true, window, cx);
@@ -637,7 +638,11 @@ impl Workbench {
                 window.focus(&self.notifications.focus, cx);
             }
             Provider::Editor => window.focus(&self.editor_focus, cx),
-            Provider::MergeEditor(model_id) => self.focus_code_editor(model_id, window, cx),
+            Provider::MergeEditor(model_id) => {
+                if self.editors.active_merge().is_some() && self.active_text_editor_control().is_some_and(|result| result.model_id == model_id) {
+                    self.focus_code_editor(model_id, window, cx);
+                }
+            }
             // `BaseHoverAccessibleViewProvider.onClose`: the focus back on the part, or on the hover.
             Provider::Hover(Some(index)) if index < self.content_hover.part_focus.len() => window.focus(&self.content_hover.part_focus[index], cx),
             Provider::Hover(_) => self.focus_content_hover(window, cx),

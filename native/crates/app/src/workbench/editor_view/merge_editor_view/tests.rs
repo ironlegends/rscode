@@ -241,34 +241,39 @@ fn toggle_between_inputs_moves_the_keyboard_focus(cx: &mut TestAppContext) {
     let (dir, workbench, _receiver, cx) = workbench_in("merge-toggle-inputs", cx);
     open_with_keybindings(&workbench, &dir, cx);
     let focus = |cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, _| (workbench.editors.active_merge().unwrap().focused_input, workbench.key_context(window)["isMergeResultEditor"].clone()));
-    let file = dir.join("result.txt");
-    let before = std::fs::read(&file).unwrap();
-    let check_help = |cx: &mut VisualTestContext| {
-        let pane = focus(cx);
-        cx.simulate_keystrokes("alt-f1");
-        workbench.update_in(cx, |workbench, window, _| assert_eq!(workbench.key_context(window)["accessibleViewCurrentProviderId"], "mergeEditor"));
-        cx.simulate_keystrokes("escape");
-        workbench.update_in(cx, |workbench, window, _| assert!(workbench.editor_focus.is_focused(window)));
-        assert_eq!(focus(cx), pane, "Escape restores the same merge pane");
-    };
     assert_eq!(focus(cx), (None, json!(true)));
-    check_help(cx);
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-t"));
     assert_eq!(focus(cx), (Some(Input::One), json!(false)));
-    check_help(cx);
     cx.simulate_keystrokes("x");
-    let texts = workbench.read_with(cx, |workbench, _| {
+    let texts = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| {
         let merge = workbench.editors.active_merge().unwrap();
         let text = |side: &crate::diff_editor::Side| workbench.editors.model(&side.scheme, &side.path).unwrap().document().lines.join("\n");
         (text(&merge.input1.side), text(&merge.result))
     });
-    assert_eq!(texts, ("one\nTWO incoming\nthree".to_string(), "one\ntwo\nthree".to_string()), "a focused input takes no typing");
+    let before = texts(cx);
+    assert_eq!(before, ("one\nTWO incoming\nthree".to_string(), "one\ntwo\nthree".to_string()), "a focused input takes no typing");
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-t"));
     assert_eq!(focus(cx), (Some(Input::Two), json!(false)));
-    check_help(cx);
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-t"));
     assert_eq!(focus(cx), (Some(Input::One), json!(false)));
-    assert_eq!(std::fs::read(file).unwrap(), before);
+    let file = dir.join("result.txt");
+    let bytes = std::fs::read(&file).unwrap();
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/contrib/mergeEditor/browser/mergeEditorAccessibilityHelp": { "msg5": "Basculer les sources{0}." }
+    }));
+    run(&workbench, cx, "actions.find", Vec::new());
+    let binding = workbench.update_in(cx, |workbench, window, _| {
+        let context = workbench.key_context(window);
+        assert_eq!(context["findInputFocussed"], true);
+        let item = workbench.keybindings.resolver.lookup_primary_keybinding("mergeEditor.toggleBetweenInputs", &context).unwrap();
+        crate::keybindings::aria_label(&item.keybinding)
+    });
+    cx.simulate_keystrokes("alt-f1 cmd-a cmd-c escape");
+    let help = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
+    assert!(help.contains(&format!("Basculer les sources ({binding}).")), "{help}");
+    assert_eq!(focus(cx), (None, json!(true)), "Escape focuses the result editor");
+    assert_eq!(texts(cx), before);
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
