@@ -60,6 +60,7 @@ pub struct KeybindingPick {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Provider {
     Editor,
+    MergeEditor(u32),
     /// hoverAccessibleViews.ts: the content hover, with the part focused when the view opened.
     Hover(Option<usize>),
     /// `ExtHoverAccessibleView`: the workbench hover shown when the view opened.
@@ -83,6 +84,7 @@ impl Provider {
     fn id(self) -> &'static str {
         match self {
             Provider::Editor => "editor",
+            Provider::MergeEditor(_) => "mergeEditor",
             Provider::Hover(_) | Provider::ExtensionHover => "hover",
             Provider::Notification(_) => "notification",
             Provider::Comments => "comments",
@@ -97,6 +99,7 @@ impl Provider {
     fn verbosity_key(self) -> Option<&'static str> {
         match self {
             Provider::Editor => Some("accessibility.verbosity.editor"),
+            Provider::MergeEditor(_) => Some("accessibility.verbosity.mergeEditor"),
             Provider::Hover(_) | Provider::ExtensionHover => Some("accessibility.verbosity.hover"),
             Provider::Notification(_) => Some("accessibility.verbosity.notification"),
             Provider::Comments => Some("accessibility.verbosity.comments"),
@@ -147,6 +150,8 @@ impl Workbench {
                 workbench.show_accessible_view_help(window, cx);
             } else if workbench.comment_editor_focused(window) {
                 workbench.show_accessible_view(Provider::Comments, true, window, cx);
+            } else if workbench.editor_focus.is_focused(window) && workbench.editors.active_merge().is_some() && let Some(editor) = workbench.editors.pane_editor() {
+                workbench.show_accessible_view(Provider::MergeEditor(editor.model_id), true, window, cx);
             } else if workbench.content_hover_visible() {
                 let index = workbench.focused_hover_part_index(window);
                 workbench.show_accessible_view(Provider::Hover(index), true, window, cx);
@@ -315,6 +320,7 @@ impl Workbench {
             (Provider::Terminal(id), _) => self.terminal_view.instance(id)?.accessible_buffer().lines.join("\n"),
             (Provider::TerminalHelp(id), _) => self.terminal_accessibility_help(id),
             (Provider::Editor, _) => self.editor_accessibility_help(),
+            (Provider::MergeEditor(_), _) => merge_editor_help(),
             (Provider::Hover(index), _) if help => self.hover_accessibility_help(index, window),
             (Provider::Hover(index), _) => self.hover_accessible_content(index, window),
             (Provider::ExtensionHover, _) => self.last_hover_text(window)?,
@@ -631,6 +637,7 @@ impl Workbench {
                 window.focus(&self.notifications.focus, cx);
             }
             Provider::Editor => window.focus(&self.editor_focus, cx),
+            Provider::MergeEditor(model_id) => self.focus_code_editor(model_id, window, cx),
             // `BaseHoverAccessibleViewProvider.onClose`: the focus back on the part, or on the hover.
             Provider::Hover(Some(index)) if index < self.content_hover.part_focus.len() => window.focus(&self.content_hover.part_focus[index], cx),
             Provider::Hover(_) => self.focus_content_hover(window, cx),
@@ -1069,6 +1076,17 @@ impl Workbench {
                 .into_any_element(),
         )
     }
+}
+
+/// mergeEditorAccessibilityHelp.ts `MergeEditorAccessibilityHelpProvider`.
+fn merge_editor_help() -> String {
+    [
+        localize_key(Some("vs/workbench/contrib/mergeEditor/browser/mergeEditorAccessibilityHelp#msg1"), "You are in a merge editor.").into_owned(),
+        localize_args("vs/workbench/contrib/mergeEditor/browser/mergeEditorAccessibilityHelp#msg2", "Navigate between merge conflicts using the commands Go to Next Unhandled Conflict{0} and Go to Previous Unhandled Conflict{1}.", &["<keybinding:merge.goToNextUnhandledConflict>", "<keybinding:merge.goToPreviousUnhandledConflict>"]),
+        localize_args("vs/workbench/contrib/mergeEditor/browser/mergeEditorAccessibilityHelp#msg3", "Run the command Merge Editor: Accept All Incoming Changes from the Left{0} and Merge Editor: Accept All Current Changes from the Right{1}", &["<keybinding:merge.acceptAllInput1>", "<keybinding:merge.acceptAllInput2>"]),
+        localize_args("vs/workbench/contrib/mergeEditor/browser/mergeEditorAccessibilityHelp#msg4", "Complete the Merge{0}.", &["<keybinding:mergeEditor.acceptMerge>"]),
+        localize_args("vs/workbench/contrib/mergeEditor/browser/mergeEditorAccessibilityHelp#msg5", "Toggle between merge editor inputs, incoming and current changes {0}.", &["<keybinding:mergeEditor.toggleBetweenInputs>"]),
+    ].join("\n")
 }
 
 fn comments_accessibility_help() -> String {

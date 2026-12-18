@@ -241,9 +241,21 @@ fn toggle_between_inputs_moves_the_keyboard_focus(cx: &mut TestAppContext) {
     let (dir, workbench, _receiver, cx) = workbench_in("merge-toggle-inputs", cx);
     open_with_keybindings(&workbench, &dir, cx);
     let focus = |cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, _| (workbench.editors.active_merge().unwrap().focused_input, workbench.key_context(window)["isMergeResultEditor"].clone()));
+    let file = dir.join("result.txt");
+    let before = std::fs::read(&file).unwrap();
+    let check_help = |cx: &mut VisualTestContext| {
+        let pane = focus(cx);
+        cx.simulate_keystrokes("alt-f1");
+        workbench.update_in(cx, |workbench, window, _| assert_eq!(workbench.key_context(window)["accessibleViewCurrentProviderId"], "mergeEditor"));
+        cx.simulate_keystrokes("escape");
+        workbench.update_in(cx, |workbench, window, _| assert!(workbench.editor_focus.is_focused(window)));
+        assert_eq!(focus(cx), pane, "Escape restores the same merge pane");
+    };
     assert_eq!(focus(cx), (None, json!(true)));
+    check_help(cx);
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-t"));
     assert_eq!(focus(cx), (Some(Input::One), json!(false)));
+    check_help(cx);
     cx.simulate_keystrokes("x");
     let texts = workbench.read_with(cx, |workbench, _| {
         let merge = workbench.editors.active_merge().unwrap();
@@ -253,8 +265,10 @@ fn toggle_between_inputs_moves_the_keyboard_focus(cx: &mut TestAppContext) {
     assert_eq!(texts, ("one\nTWO incoming\nthree".to_string(), "one\ntwo\nthree".to_string()), "a focused input takes no typing");
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-t"));
     assert_eq!(focus(cx), (Some(Input::Two), json!(false)));
+    check_help(cx);
     cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-t"));
     assert_eq!(focus(cx), (Some(Input::One), json!(false)));
+    assert_eq!(std::fs::read(file).unwrap(), before);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
