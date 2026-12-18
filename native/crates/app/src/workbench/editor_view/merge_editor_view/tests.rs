@@ -272,6 +272,32 @@ fn toggle_between_inputs_moves_the_keyboard_focus(cx: &mut TestAppContext) {
     let help = cx.read_from_clipboard().and_then(|item| item.text()).unwrap();
     assert!(help.contains(&format!("Basculer les sources ({binding}).")), "{help}");
     assert_eq!(focus(cx), (None, json!(true)), "Escape focuses the result editor");
+    let help_provider = |cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, _| workbench.key_context(window).get("accessibleViewCurrentProviderId").cloned().unwrap_or_default());
+    for (command, provider) in [("breadcrumbs.focusAndSelect", "editor"), ("breadcrumbs.focus", "mergeEditor")] {
+        run(&workbench, cx, command, Vec::new());
+        workbench.update_in(cx, |workbench, window, _| assert_eq!(workbench.breadcrumbs.picker.as_ref().is_some_and(|picker| picker.focus.is_focused(window)), provider == "editor"));
+        cx.simulate_keystrokes("alt-f1");
+        assert_eq!(help_provider(cx), provider);
+        cx.simulate_keystrokes("escape");
+    }
+
+    // The same result code model can serve two different merge tabs.
+    let ids = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.editors.active_tab().unwrap().model_id, workbench.active_text_editor_control().unwrap().model_id));
+    let (origin, result) = ids(cx);
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.editor_tab_focus, cx));
+    cx.simulate_keystrokes("alt-f1");
+    assert_eq!(help_provider(cx), "mergeEditor");
+    run(&workbench, cx, "workbench.action.focusSecondEditorGroup", Vec::new());
+    open_with_keybindings(&workbench, &dir, cx);
+    let (other, shared) = ids(cx);
+    assert_ne!(origin, other);
+    assert_eq!(result, shared);
+    run(&workbench, cx, "mergeEditor.toggleBetweenInputs", Vec::new());
+    assert_eq!(help_provider(cx), "mergeEditor");
+    workbench.update_in(cx, |workbench, window, cx| window.focus(&workbench.accessibility.view.focus, cx));
+    cx.simulate_keystrokes("escape");
+    assert!(help_provider(cx).is_null());
+    assert_eq!(focus(cx).0, Some(Input::One), "closing stale help leaves the other merge tab alone");
     assert_eq!(texts(cx), before);
     assert_eq!(std::fs::read(file).unwrap(), bytes);
     std::fs::remove_dir_all(dir).unwrap();
