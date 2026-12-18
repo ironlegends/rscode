@@ -106,7 +106,8 @@ impl Workbench {
         });
         // accessibility.ts `AnnounceCursorPosition`: use the focused code editor, not just an open tab.
         self.commands.register("editor.action.announceCursorPosition", |workbench, _, window, cx| {
-            let Some(editor) = workbench.editors.active().filter(|_| workbench.editor_focus.contains_focused(window, cx)) else { return Outcome::done() };
+            let focused = workbench.editor_focus.contains_focused(window, cx) || workbench.action_widget_in_editor_focused(window);
+            let Some(editor) = workbench.editors.active().filter(|_| focused) else { return Outcome::done() };
             let message = {
                 let Position { line, column } = editor.selection().head;
                 let document = editor.document();
