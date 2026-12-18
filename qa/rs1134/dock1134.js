@@ -11,16 +11,25 @@ const id = 'com.rokartur.rscode.desktop';
 const control = 'org.gnome.Nautilus.desktop';
 const folder = 'workspace-rs1134';
 const dir = GLib.getenv('RS1134');
-const sameSample = (a, b) => a.filesPicked === b.filesPicked && a.rsListed === b.rsListed && a.rsPicked === b.rsPicked && a.alternate === b.alternate;
-function classify(before, after) {
-    if (!before.stable || !before.rsListed || !before.rsPicked || !after.stable)
-        return 'INCONCLUSIVE File > Open Folder completed; baseline or revealed dock evidence insufficient';
-    if (before.alternate || after.alternate)
+const method = GLib.getenv('RS1134_MODE');
+const sameSample = (a, b) => a.filesPicked === b.filesPicked && a.rsListed === b.rsListed && a.rsPicked === b.rsPicked &&
+    a.rsOwnsTarget === b.rsOwnsTarget && a.originalRetired === b.originalRetired && a.alternate === b.alternate;
+function classify(before, early, after) {
+    if (!before.stable || !before.rsListed || !before.rsPicked || !before.rsOwnsTarget || !early.stable || !after.stable)
+        return 'INCONCLUSIVE baseline or revealed dock observations insufficient';
+    if (before.alternate || early.alternate || after.alternate)
         return 'INCONCLUSIVE a different dock entry owns the RSCode window';
-    if (after.rsListed !== after.rsPicked)
+    if (early.rsListed !== early.rsPicked || after.rsListed !== after.rsPicked)
         return 'INCONCLUSIVE RSCode dock entry and its on-screen hit target disagree';
-    return after.rsListed ? 'NOT_REPRODUCED dock retained after File > Open Folder'
-        : 'REPRODUCED Ubuntu Dock shown with Files, but RSCode entry and icon absent';
+    if ([early, after].some(s => s.rsListed && !s.rsOwnsTarget))
+        return 'INCONCLUSIVE visible RSCode tile does not represent the target folder window';
+    if ([early, after].some(s => !s.rsListed && !s.originalRetired))
+        return 'INCONCLUSIVE dock tile absent while the original and target windows coexist';
+    if (!after.rsListed && early.rsListed)
+        return 'INCONCLUSIVE dock entry present early but missing at the final observation';
+    return after.rsListed ? (early.rsListed ? 'NOT_REPRODUCED dock icon present at both settled observations'
+        : 'NOT_REPRODUCED dock entry temporarily absent, then recovered')
+        : 'REPRODUCED Files visible but RSCode entry and icon absent in both settled observations';
 }
 const pause = ms => new Promise(done => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
     done();
@@ -47,37 +56,11 @@ const stockPid = pid => {
 };
 const stock = w => stockPid(w.get_pid());
 const native = w => w.get_client_type() === Meta.WindowClientType.WAYLAND;
-const portalCall = (path, iface, method, args = null) => new Promise((resolve, reject) => {
-    Gio.DBus.session.call('org.freedesktop.portal.Desktop', path, iface, method, args, null,
-        Gio.DBusCallFlags.NONE, 5000, null, (bus, result) => {
-            try { resolve(bus.call_finish(result).deepUnpack()); }
-            catch { reject(new Error(`private session FileChooser ${method} failed`)); }
-        });
-});
 async function focusWindow(w, message) {
     const alreadyFocused = global.display.get_focus_window() === w;
     if (!alreadyFocused) w.activate(global.get_current_time());
     await until(() => global.display.get_focus_window() === w, message, 20);
     return alreadyFocused;
-}
-async function preflightPortal() {
-    const label = 'RS1134 Synthetic Chooser';
-    const previous = new Set(windows());
-    const [handle] = await portalCall('/org/freedesktop/portal/desktop',
-        'org.freedesktop.portal.FileChooser', 'OpenFile', new GLib.Variant('(ssa{sv})',
-            ['', label, {directory: new GLib.Variant('b', true)}]));
-    let dialog;
-    try {
-        dialog = await until(() => windows().find(w => !previous.has(w) && native(w) &&
-            w.get_title() === label && w.get_compositor_private()?.mapped),
-        'synthetic FileChooser did not draw a native Wayland window', 32);
-    } finally {
-        await portalCall(handle, 'org.freedesktop.portal.Request', 'Close').catch(error => {
-            if (dialog) throw error;
-        });
-    }
-    await until(() => !windows().includes(dialog), 'synthetic FileChooser remained open after Close', 20);
-    console.log('RS1134 preflight: private FileChooser drew and closed a Wayland folder dialog');
 }
 const isRSCode = w => native(w) && stock(w);
 const toolkitProcessCount = () => {
@@ -131,7 +114,7 @@ async function scenario() {
     };
     // The dash model survives an auto-hidden dock. Validate on-screen presence separately with a
     // stage hit test at each actor's centre, including the pinned Files positive control.
-    const sample = target => {
+    const sample = (target, original) => {
         const items = appIcons(), find = appId => items.find(i => i.app?.get_id() === appId);
         const picked = icon => {
             if (!icon?.mapped) return false;
@@ -142,27 +125,34 @@ async function scenario() {
             const hit = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, cx, cy);
             return !!hit && (hit === icon || icon.contains(hit));
         };
+        const tile = find(id);
         const owner = Shell.WindowTracker.get_default().get_window_app(target);
         const alternate = items.some(i => i.app && i.app.get_id() !== id &&
-            (i.app === owner || i.app.get_windows().includes(target)));
-        return {state: dockState() ?? null, filesPicked: picked(find(control)), rsListed: !!find(id), rsPicked: picked(find(id)), alternate};
+            (i.app === owner || i.app.get_windows()?.includes(target)));
+        return {state: dockState() ?? null, filesPicked: picked(find(control)), rsListed: !!tile, rsPicked: picked(tile),
+            rsOwnsTarget: !!tile?.app.get_windows()?.includes(target),
+            originalRetired: original === target || !windows().includes(original), alternate};
     };
-    const observe = async (name, target) => {
+    const observe = async (name, target, original = target) => {
         motion(0);
-        let settled = 0, prev = sample(target), curr = prev;
+        let settled = 0, prev = sample(target, original), curr = prev;
         for (let i = 0; i < 24 && settled < 4; i++) {
             await pause(250);
-            curr = sample(target);
+            curr = sample(target, original);
             settled = curr.filesPicked && sameSample(prev, curr) ? settled + 1 : 0;
             prev = curr;
         }
         let shot = true;
         try { await capture(name); } catch { shot = false; }
-        const end = sample(target), stable = shot && settled >= 4 && sameSample(curr, end);
+        const end = sample(target, original), stable = shot && settled >= 4 && sameSample(curr, end);
         console.log('RS1134 ' + JSON.stringify({stage: name, ...end, stable, shot}));
         return {...end, stable};
     };
-    await preflightPortal();
+    // In GNOME 50 Overview contains window clones and hides the real actor group.
+    await until(() => !Main.layoutManager._startingUp, 'GNOME desktop startup never finished');
+    console.log('RS1134 ' + JSON.stringify({stage: 'desktop', method, overview: Main.overview.visible}));
+    Main.overview.hide();
+    await until(() => !Main.overview.visible && global.window_group.visible, 'GNOME desktop stayed in Overview');
     assert(!appIcons().some(i => i.app?.get_id() === id), 'RSCode already in the unlaunched dock');
     const app = Shell.AppSystem.get_default().lookup_app(id);
     assert(app?.get_app_info()?.get_executable() === '/usr/share/rscode/rscode', 'official desktop entry missing');
@@ -185,42 +175,55 @@ async function scenario() {
     const original = info(before);
     assert(!original.workspaceTitle, 'synthetic folder already open before File menu');
     const baseline = await observe('before', before);
+    assert(baseline.stable && baseline.rsListed && baseline.rsPicked && baseline.rsOwnsTarget && !baseline.alternate,
+        'initial dock observation is not a usable positive control');
     motion(monitor.width / 2);
     await pause(250);
     assert(global.display.get_focus_window() === before, 'RSCode lost focus before menu');
 
-    const prior = new Set(windows());
-    await key(Clutter.KEY_f, Clutter.KEY_Alt_L); // File
-    await pause(350);
-    await key(Clutter.KEY_f); // Open &&Folder..., not the command palette or a CLI argument.
-    let chooser;
-    try {
-        chooser = await until(() => windows().find(w => !prior.has(w) && native(w) && !stock(w) &&
-            /\b(?:open|select) (?:a )?folder\b/i.test(w.get_title() ?? '')),
-        'native Open Folder dialog not observed after the File menu; portal preflight passed', 60);
-    } finally {
-        report('after-file-menu', app);
-    }
-    const originallyFocused = await focusWindow(chooser, 'Open Folder dialog did not acquire focus');
-    console.log('RS1134 ' + JSON.stringify({stage: 'stock-open-folder', wayland: true, originallyFocused}));
-    await key(Clutter.KEY_l, Clutter.KEY_Control_L);
     const fixturePath = `${GLib.get_home_dir()}/${folder}`;
-    for (const char of fixturePath) await key(char.codePointAt(0));
-    await key(Clutter.KEY_Return);
-    await pause(750);
-    if (global.display.get_focus_window() === chooser) await key(Clutter.KEY_Return);
+    let chooser = null;
+    if (method === 'cli') {
+        // Distinct lower-fidelity path; never counts as a successful File > Open Folder test.
+        Gio.Subprocess.new(['/usr/share/rscode/rscode', '-r', fixturePath], Gio.SubprocessFlags.NONE);
+    } else {
+        const prior = new Set(windows());
+        await key(Clutter.KEY_f, Clutter.KEY_Alt_L);
+        await pause(350);
+        await key(Clutter.KEY_f);
+        const candidate = w => !prior.has(w) && native(w) && !stock(w);
+        const titleMatches = w => /\b(?:open|select) (?:a )?folder\b/i.test(w.get_title() ?? '');
+        try {
+            chooser = await until(() => windows().find(w => candidate(w) && titleMatches(w)),
+                'File menu: no matching Wayland folder dialog', 60);
+        } finally {
+            const fresh = windows().filter(candidate);
+            console.log('RS1134 ' + JSON.stringify({stage: 'after-file-menu', candidates: fresh.length,
+                titleMatches: fresh.some(titleMatches), actorMapped: fresh.some(w => w.get_compositor_private()?.mapped),
+                overview: Main.overview.visible}));
+        }
+        const originallyFocused = await focusWindow(chooser, 'Open Folder dialog did not acquire focus');
+        console.log('RS1134 ' + JSON.stringify({stage: 'stock-open-folder', wayland: true, originallyFocused}));
+        await key(Clutter.KEY_l, Clutter.KEY_Control_L);
+        for (const char of fixturePath) await key(char.codePointAt(0));
+        await key(Clutter.KEY_Return);
+        await pause(750);
+        if (global.display.get_focus_window() === chooser) await key(Clutter.KEY_Return);
+    }
     const after = await until(() => {
         const w = global.display.get_focus_window();
-        return w && w !== chooser && isRSCode(w) && w.get_title()?.includes(folder) && w;
+        return w && w !== chooser && isRSCode(w) && w.get_pid() === original.pid && w.get_title()?.includes(folder) && w;
     }, 'opening the synthetic folder was not demonstrated', 90);
     const opened = info(after);
     console.log('RS1134 ' + JSON.stringify({stage: 'folder-active', before: original, after: opened,
         sameWindow: original.seq === opened.seq}));
-    const outcome = await observe('after', after);
+    const early = await observe('after-early', after, before);
+    await pause(4000);
+    const outcome = await observe('after-late', after, before);
     assert(global.display.get_focus_window() === after && after.get_title()?.includes(folder),
         'folder window not active after observing dock');
     after.delete(global.get_current_time());
-    return classify(baseline, outcome);
+    return classify(baseline, early, outcome);
 }
 export default class Probe extends Extension {
     enable() {

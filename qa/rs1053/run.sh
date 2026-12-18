@@ -21,13 +21,13 @@ SH
 chmod 700 "$SHELL"
 cat > "$d/.bashrc" <<'SH'
 if [[ -t 0 && -t 1 && ${TERM_PROGRAM-} == vscode ]]; then
-  printf 'ALPHACOPY\nBETACOPY\n'
+  printf 'ALPHACOPY\nBETACOPY\nALPHAWORD\nBETAWORD\n'
   printf 'rs-terminal-tty' > "$HOME/pty-ready"
   PS1='$ '
 fi
 SH
 # Explicit command fallback if the normal new-terminal binding is unavailable.
-printf '%s' '[{"key":"f8","command":"workbench.action.terminal.new"}]' > "$d/user/User/keybindings.json"
+printf '%s' '[{"key":"f7","command":"workbench.action.toggleKeybindingsLog"},{"key":"f8","command":"workbench.action.terminal.new"}]' > "$d/user/User/keybindings.json"
 sway -c "$d/sway.conf" >"$d/sway.log" 2>&1 & sp=$!
 ap='' pp=''
 cleanup(){ for p in "$ap" "$pp" "$sp"; do if [[ -n "$p" ]]; then kill "$p" 2>/dev/null || :; wait "$p" 2>/dev/null || :; fi; done; }

@@ -38,21 +38,21 @@ if ! grep -Fx 'Exec=/usr/share/rscode/rscode %F' /usr/share/applications/com.rok
   echo 'Missing release launcher entry.'; exit 2
 fi
 
-home="$tmp/home"
-runtime="$tmp/runtime"
+run_case() {
+local mode=$1 base="$tmp/$1" status=0
+mkdir -m 700 "$base" || return 2
+local home="$base/home" runtime="$base/runtime"
 uuid=rscode-dock-observer@qa.invalid
 extension="$home/.local/share/gnome-shell/extensions/$uuid"
-mkdir -m 700 "$home" "$runtime"
-mkdir -p "$extension" "$home/workspace-rs1134"
-cp "$src/dock1134.js" "$extension/extension.js"
-printf '{"uuid":"%s","name":"RSCode dock QA","description":"Disposable VM fixture","shell-version":["50"]}\n' "$uuid" >"$extension/metadata.json"
+mkdir -m 700 "$home" "$runtime" || return 2
+mkdir -p "$extension" "$home/workspace-rs1134" || return 2
+cp "$src/dock1134.js" "$extension/extension.js" || return 2
+printf '{"uuid":"%s","name":"RSCode dock QA","description":"Disposable VM fixture","shell-version":["50"]}\n' "$uuid" >"$extension/metadata.json" || return 2
 
-started=$(date +%s)
-status=0
 # After fetching packages, run the synthetic desktop without external networking or CI credentials.
 timeout --kill-after=10s 160s sudo /usr/bin/unshare --net -- \
   /usr/bin/setpriv --reuid "$UID" --regid "$(id -g)" --clear-groups \
-  /usr/bin/env -i PATH=/usr/bin:/bin HOME="$home" XDG_RUNTIME_DIR="$runtime" RS1134="$tmp" \
+  /usr/bin/env -i PATH=/usr/bin:/bin HOME="$home" XDG_RUNTIME_DIR="$runtime" RS1134="$base" RS1134_MODE="$mode" \
   XDG_CURRENT_DESKTOP=ubuntu:GNOME GNOME_SHELL_SESSION_MODE=ubuntu XDG_SESSION_TYPE=wayland \
   GDK_BACKEND=wayland LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2 VK_DRIVER_FILES="$icd" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
   /usr/bin/dbus-run-session -- /bin/bash -eu -c '
@@ -70,26 +70,32 @@ timeout --kill-after=10s 160s sudo /usr/bin/unshare --net -- \
   gsettings set "$dock" dock-position LEFT
   export WAYLAND_DISPLAY=wayland-rs1134
   dbus-update-activation-environment HOME XDG_RUNTIME_DIR WAYLAND_DISPLAY XDG_CURRENT_DESKTOP GDK_BACKEND
+  # Only count OpenFile calls on this disposable private bus. No arguments or raw logs leave it.
+  stdbuf -oL dbus-monitor --session --profile "type=method_call,interface=org.freedesktop.portal.FileChooser,member=OpenFile" >"$RS1134/chooser.events" 2>/dev/null &
+  monitor_pid=$!
   gnome-shell --wayland --headless --virtual-monitor=1600x1000 --wayland-display="$WAYLAND_DISPLAY" --no-x11 >"$RS1134/shell.log" 2>&1 &
   shell_pid=$!
-  trap "kill $shell_pid >/dev/null 2>&1 || true; wait $shell_pid 2>/dev/null || true" EXIT
+  trap "kill $shell_pid $monitor_pid >/dev/null 2>&1 || true; wait $shell_pid $monitor_pid 2>/dev/null || true" EXIT
   while [[ ! -s "$RS1134/result" ]] && kill -0 "$shell_pid" 2>/dev/null; do sleep .25; done
 ' rs1134 "['org.gnome.Nautilus.desktop']" "['ubuntu-dock@ubuntu.com','$uuid']" || status=$?
-if [[ -f "$tmp/shell.log" ]]; then
-  sed -n 's/.*RS1134 /RS1134 /p' "$tmp/shell.log" | head -n 12 || :
+printf 'GNOME path: %s\n' "$mode"
+if [[ -f "$base/shell.log" ]]; then
+  sed -n 's/.*RS1134 /RS1134 /p' "$base/shell.log" | head -n 18 || :
 fi
-if [[ ! -s "$tmp/result" ]] || grep -q '^INCONCLUSIVE ' "$tmp/result"; then
-  # Reduce private run diagnostics to fixed categories; never publish raw journal lines.
-  {
-    cat "$tmp/shell.log" 2>/dev/null || :
-    sudo journalctl --no-pager -q -t com.rokartur.rscode.desktop --since "@$started" -n 35 -o cat
-  } >"$tmp/diagnostic.log" 2>/dev/null || :
-  if grep -Eqi 'Vulkan|NoAdapter|no (device|renderer)' "$tmp/diagnostic.log"; then echo 'GNOME diagnostic: graphics initialization'; fi
-  if grep -Eqi 'panic|JS ERROR|failed to (open|initialize|create|launch)' "$tmp/diagnostic.log"; then echo 'GNOME diagnostic: app or shell startup error'; fi
+# --profile only emits message metadata; no paths, titles, identifiers or options are exported.
+if [[ -f "$base/chooser.events" ]] && grep -q "^#type" "$base/chooser.events"; then
+  printf 'GNOME observed folder/file chooser OpenFile calls: %s\n' "$(grep -cE 'org\.freedesktop\.portal\.FileChooser[[:space:]]+OpenFile' "$base/chooser.events" || :)"
+else
+  echo "GNOME chooser monitor unavailable; no negative inference."
 fi
-if [[ ! -s "$tmp/result" ]]; then
-  echo "INCONCLUSIVE: no GNOME Wayland result (status $status)."
-  exit 2
-fi
-sed 's@/tmp/tmp\.[A-Za-z0-9]\+@[qa-tmp]@g' "$tmp/result"
-grep -Eq '^(REPRODUCED|NOT_REPRODUCED) ' "$tmp/result" && [[ $status == 0 ]]
+if [[ ! -s "$base/result" ]]; then echo "INCONCLUSIVE: no $mode result (status $status)."; return 2; fi
+sed 's@/tmp/tmp\.[A-Za-z0-9]\+@[qa-tmp]@g' "$base/result"
+[[ $status == 0 ]] && grep -Eq '^(REPRODUCED|NOT_REPRODUCED) ' "$base/result"
+}
+# Separate compositor, bus and initially empty HOME for each route. A diagnostic CLI result
+# cannot turn a failed File > Open Folder trial into a green product result.
+cli=0; menu=0
+run_case cli || cli=$?
+run_case menu || menu=$?
+printf 'GNOME trial exit codes (0 = conclusive): CLI=%s menu=%s\n' "$cli" "$menu"
+exit "$menu"

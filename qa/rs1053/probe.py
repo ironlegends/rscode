@@ -48,11 +48,11 @@ def copy_row(previous):
 def find_has(marker,y):
     cmd("grim",str(screen))
     with Image.open(screen) as image:
-        crop=image.crop((image.width//2,max(0,y-82),image.width,min(image.height,y+55)))
+        crop=image.crop((image.width//2,max(0,y-160),image.width,min(image.height,y+55)))
         buf=io.BytesIO()
         crop.resize((crop.width*3,crop.height*3),Image.Resampling.LANCZOS).save(buf,format="PNG")
     raw=cmd("tesseract","stdin","stdout","--psm","6",data=buf.getvalue()).decode().casefold()
-    return marker.casefold() in raw.split()
+    return marker.casefold() in raw.replace("|"," ").split()
 def expect_find(marker,y,present):
     end=time.monotonic()+7
     while time.monotonic()<end:
@@ -71,12 +71,58 @@ def oracle(expected,sentinel):
         val=read(); values.append(val)
         if val==expected: return "copied"
         time.sleep(.12)
+    kind=lambda v: "sentinel" if v==sentinel else "expected-plus-EOL" if v in (expected+"\n",expected+"\r\n") else "no-reader" if v is None else "empty" if not v else "other"
+    report(case="clipboard-observation",values=sorted({kind(v) for v in values}))
     return "unchanged" if values and all(v==sentinel for v in values) else "unexpected"
 def report(**fields): print(json.dumps(fields,sort_keys=True),flush=True)
 def nodes(n):
     yield n
     for child in n.get("nodes", []) + n.get("floating_nodes", []):
         yield from nodes(child)
+def ipc(line):
+    if not all(row.get("success") for row in json.loads(cmd("swaymsg","-r",line))):
+        raise RuntimeError("private Sway command not accepted")
+def ipc_click(x,y,button=1,count=1):
+    ipc(f"seat seat0 cursor set {x} {y}")
+    for _ in range(count):
+        for event in ("press","release"): ipc(f"seat seat0 cursor {event} button{button}")
+def dispatched():
+    # Only count the target action in this disposable, synthetic RSCode profile; never print the log.
+    marker=b"[KeybindingService]: + Invoking command workbench.action.terminal.copySelection."
+    return sum(path.read_bytes().count(marker) for path in (d/"user"/"logs").glob("*/window1/renderer.log"))
+def menu_dismissed(row):
+    end=time.monotonic()+4; clean=0
+    while time.monotonic()<end:
+        marked=any(w[0].casefold() in ("copy","paste") and abs(w[1]-row[0])<=10 and row[1]-4<=w[2]<=row[1]+100 for w in words())
+        clean=0 if marked else clean+1
+        if clean==2: return True
+    return False
+def focused():
+    tree=json.loads(cmd("swaymsg","-r","-t","get_tree"))
+    return any(n.get("focused") and n.get("app_id")=="com.rokartur.rscode" for n in nodes(tree))
+def editor_control(ed):
+    file=d/"work"/"Control.txt"
+    for via in ("virtual-pointer","sway-ipc"):
+        sentinel="OLDEDITOR"; seed(sentinel)
+        ipc('[app_id="com.rokartur.rscode"] focus')
+        if via=="sway-ipc": ipc_click(*midpoint(ed))
+        else: point(*midpoint(ed)); mouse(1)
+        if not focused():
+            report(case="editor",method=via,focused=False); continue
+        before=file.read_text().rstrip("\n")
+        keys("-k","End","x","-M","ctrl","-k","s","-m","ctrl")
+        end=time.monotonic()+2
+        while file.read_text().rstrip("\n")!=before+"x" and time.monotonic()<end: time.sleep(.05)
+        disk=file.read_text()
+        saved=disk.rstrip("\n")==before+"x"
+        # A no-save is not sufficient to conclude copy failed. Only accept an exact synthetic marker.
+        if read()!=sentinel:
+            report(case="editor",method=via,synthetic_save=saved,clipboard="changed-before-copy"); continue
+        keys("-M","ctrl","-k","a","-k","c","-m","ctrl")
+        result=oracle(disk,sentinel) if disk.startswith("EDITORCONTROL") else "unexpected"
+        report(case="editor",method=via,focused=focused(),synthetic_save=saved,clipboard=result)
+        if result=="copied": return True
+    return False
 def tty_ready():
     ready=d/"pty-ready"
     return ready.is_file() and ready.read_text()=="rs-terminal-tty"
@@ -105,31 +151,36 @@ def launch_terminal():
             report(case="terminal-pty",witness="RSCode child interactive bash + two visible markers")
             return
     raise RuntimeError("integrated PTY receipt absent; no terminal copy action tested")
-def terminal(label,marker):
+def terminal(label,marker,via):
     s="OLD"+marker; seed(s)
     x,y,w,h=box(marker); cy=y+h//2
-    point(max(0,x-2),cy)
-    pointer("b",1,1)
-    try:
-        for n in range(1,6): point(x+w*n//5+2,cy)
-    finally: pointer("b",1,0)
-    # Stock Terminal Find seeds its query from selection_text() without using the clipboard.
-    if find_has(marker,y): raise RuntimeError("marker already visible in Terminal Find region")
+    if via=="word-double-click": ipc_click(*midpoint((x,y,w,h)),count=2)
+    else:
+        point(max(0,x-2),cy); pointer("b",1,1)
+        try:
+            for n in range(1,6): point(x+w*n//5+2,cy)
+        finally: pointer("b",1,0)
+    if not focused() or find_has(marker,y): raise RuntimeError("focus or Find baseline not established")
+    # Each trial has a unique marker. Find retains the last query when there is no selection.
     keys("-M","ctrl","-k","f","-m","ctrl")
     try:
-        expect_find(marker,y,True)
+        try: expect_find(marker,y,True); witnessed=True
+        except RuntimeError: witnessed=False
     finally:
-        keys("-k","Escape")
-    expect_find(marker,y,False) # Stock Escape restores terminal focus.
+        keys("-k","Escape"); expect_find(marker,y,False)
     rect=box(marker,limit=6)
-    report(case="terminal-selection",action=label,witness="Terminal Find displayed selected marker")
+    report(case="terminal-selection",action=label,method=via,find_witness=witnessed)
     if read()!=s: raise RuntimeError("copy happened before invoking the requested action")
     if label=="shortcut":
+        before=dispatched()
         keys("-M","ctrl","-M","shift","-k","c","-m","shift","-m","ctrl")
+        result=oracle(marker,s); accepted=dispatched()>before
     else:
-        point(*midpoint(rect)); prev=words(); mouse(3); point(*midpoint(copy_row(prev))); mouse(1)
-    result=oracle(marker,s); report(case=label,selected=True,clipboard=result)
-    return result
+        prev=words(); ipc_click(*midpoint(rect),button=3)
+        row=copy_row(prev); ipc_click(*midpoint(row))
+        result=oracle(marker,s); accepted=menu_dismissed(row)
+    report(case=label,selected=witnessed,action_receipt=accepted,clipboard=result)
+    return result if result=="copied" or (witnessed and accepted) else "unproven"
 try:
     # The editor and terminal tests never rely on paste within RSCode.
     ed=box("EDITORCONTROL",limit=45)
@@ -137,20 +188,23 @@ try:
     if not any(n.get("app_id")=="com.rokartur.rscode" and n.get("visible") for n in nodes(tree)):
         raise RuntimeError("native RSCode Wayland window not verified")
     report(case="platform",compositor="Sway",app_id="com.rokartur.rscode")
-    point(*midpoint(ed)); mouse(1); seed("OLDEDITOR")
-    keys("-M","ctrl","-k","a","-k","c","-m","ctrl")
-    if oracle("EDITORCONTROL","OLDEDITOR")!="copied": raise RuntimeError("editor external clipboard control failed")
-    report(case="editor",clipboard="copied")
+    keys("-k","F7") # disposable binding: native keybinding log. May open the Output panel.
+    try: editor_ok=editor_control(box("EDITORCONTROL",limit=7))
+    except (RuntimeError,sp.SubprocessError,ValueError,OSError) as err:
+        editor_ok=False; report(case="editor",verdict="inconclusive",reason=str(err))
     launch_terminal()
     results=[]
-    for action,marker in (("shortcut","ALPHACOPY"),("menu","BETACOPY")):
-        try:
-            results.append(terminal(action,marker))
-        except (RuntimeError,sp.SubprocessError,ValueError,OSError) as err:
-            report(case=action,verdict="inconclusive",reason=str(err))
-            results.append("unexpected")
+    for action,drag,word in (("shortcut","ALPHACOPY","ALPHAWORD"),("menu","BETACOPY","BETAWORD")):
+        for via,marker in (("drag",drag),("word-double-click",word)):
+            try: result=terminal(action,marker,via)
+            except (RuntimeError,sp.SubprocessError,ValueError,OSError) as err:
+                report(case=action,method=via,verdict="inconclusive",reason=str(err)); result="unproven"
+                keys("-k","Escape")
+            if result!="unproven": break
+        results.append(result)
     a,b=results
-    if "unexpected" in (a,b): raise RuntimeError("unexpected content, not sufficient to diagnose")
+    if not set((a,b))<=set(("copied","unchanged")) or (not editor_ok and (a,b)!=("copied","copied")):
+        raise RuntimeError("terminal-specific failure not established; see per-action controls")
     report(verdict="passes-on-sway" if a==b=="copied" else "observed-residual-on-sway")
 except (RuntimeError,sp.SubprocessError,ValueError,OSError) as err:
     report(verdict="inconclusive",reason=str(err)); sys.exit(2)
