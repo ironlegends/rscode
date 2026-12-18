@@ -12,8 +12,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 deb="$tmp/RSCode.deb"
 curl -fsSL --retry 3 --max-time 120 -o "$deb" \
-  https://github.com/rokartur/rscode/releases/download/v1.151.0.3/RSCode-1.151.0.3-linux-x64.deb
-(cd "$tmp"; echo "f5e8ed5820e4a38a71c312bcd6e4f19f34a8fe83ec68e380bbd1f7999633d620  RSCode.deb" | sha256sum --check)
+  https://github.com/rokartur/rscode/releases/download/v1.151.0.4/RSCode-1.151.0.4-linux-x64.deb
+(cd "$tmp"; echo "f8200207603976461a6d772dfaffe43f17c39d3366db974f9485a6712d8e22d0  RSCode.deb" | sha256sum --check)
 chmod 755 "$tmp"
 sudo apt-get -qq update
 sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends \

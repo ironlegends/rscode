@@ -47,6 +47,38 @@ const stockPid = pid => {
 };
 const stock = w => stockPid(w.get_pid());
 const native = w => w.get_client_type() === Meta.WindowClientType.WAYLAND;
+const portalCall = (path, iface, method, args = null) => new Promise((resolve, reject) => {
+    Gio.DBus.session.call('org.freedesktop.portal.Desktop', path, iface, method, args, null,
+        Gio.DBusCallFlags.NONE, 5000, null, (bus, result) => {
+            try { resolve(bus.call_finish(result).deepUnpack()); }
+            catch { reject(new Error(`private session FileChooser ${method} failed`)); }
+        });
+});
+async function focusWindow(w, message) {
+    const alreadyFocused = global.display.get_focus_window() === w;
+    if (!alreadyFocused) w.activate(global.get_current_time());
+    await until(() => global.display.get_focus_window() === w, message, 20);
+    return alreadyFocused;
+}
+async function preflightPortal() {
+    const label = 'RS1134 Synthetic Chooser';
+    const previous = new Set(windows());
+    const [handle] = await portalCall('/org/freedesktop/portal/desktop',
+        'org.freedesktop.portal.FileChooser', 'OpenFile', new GLib.Variant('(ssa{sv})',
+            ['', label, {directory: new GLib.Variant('b', true)}]));
+    let dialog;
+    try {
+        dialog = await until(() => windows().find(w => !previous.has(w) && native(w) &&
+            w.get_title() === label && w.get_compositor_private()?.mapped),
+        'synthetic FileChooser did not draw a native Wayland window', 32);
+    } finally {
+        await portalCall(handle, 'org.freedesktop.portal.Request', 'Close').catch(error => {
+            if (dialog) throw error;
+        });
+    }
+    await until(() => !windows().includes(dialog), 'synthetic FileChooser remained open after Close', 20);
+    console.log('RS1134 preflight: private FileChooser drew and closed a Wayland folder dialog');
+}
 const isRSCode = w => native(w) && stock(w);
 const toolkitProcessCount = () => {
     // This is a disposable single job; never report command lines, env or window titles.
@@ -84,11 +116,17 @@ async function scenario() {
     const notifyKey = (key, state) => keyboard.notify_keyval(GLib.get_monotonic_time(), key, state);
     const key = async (value, modifier) => {
         const {PRESSED, RELEASED} = Clutter.KeyState;
-        if (modifier) notifyKey(modifier, PRESSED);
+        if (modifier) {
+            notifyKey(modifier, PRESSED);
+            await pause(60); // Deliver the Wayland modifier update before the key.
+        }
         notifyKey(value, PRESSED);
         await pause(30);
         notifyKey(value, RELEASED);
-        if (modifier) notifyKey(modifier, RELEASED);
+        if (modifier) {
+            await pause(30);
+            notifyKey(modifier, RELEASED);
+        }
         await pause(45);
     };
     // The dash model survives an auto-hidden dock. Validate on-screen presence separately with a
@@ -124,6 +162,7 @@ async function scenario() {
         console.log('RS1134 ' + JSON.stringify({stage: name, ...end, stable, shot}));
         return {...end, stable};
     };
+    await preflightPortal();
     assert(!appIcons().some(i => i.app?.get_id() === id), 'RSCode already in the unlaunched dock');
     const app = Shell.AppSystem.get_default().lookup_app(id);
     assert(app?.get_app_info()?.get_executable() === '/usr/share/rscode/rscode', 'official desktop entry missing');
@@ -139,9 +178,7 @@ async function scenario() {
     let before;
     try {
         before = await until(() => windows().find(isRSCode), 'no native RSCode Wayland toplevel');
-        if (global.display.get_focus_window() !== before)
-            before.activate(global.get_current_time());
-        await until(() => global.display.get_focus_window() === before, 'RSCode Wayland toplevel not focused', 25);
+        await focusWindow(before, 'RSCode Wayland toplevel not focused');
     } finally {
         report('before-dock', app);
     }
@@ -152,14 +189,20 @@ async function scenario() {
     await pause(250);
     assert(global.display.get_focus_window() === before, 'RSCode lost focus before menu');
 
+    const prior = new Set(windows());
     await key(Clutter.KEY_f, Clutter.KEY_Alt_L); // File
     await pause(350);
     await key(Clutter.KEY_f); // Open &&Folder..., not the command palette or a CLI argument.
-    const chooser = await until(() => {
-        const w = global.display.get_focus_window();
-        return w && w !== before && native(w) && /\b(?:open|select) (?:a )?folder\b/i.test(w.get_title() ?? '') && w;
-    }, 'native Open Folder dialog not observed', 60);
-    console.log('RS1134 Open Folder portal observed');
+    let chooser;
+    try {
+        chooser = await until(() => windows().find(w => !prior.has(w) && native(w) && !stock(w) &&
+            /\b(?:open|select) (?:a )?folder\b/i.test(w.get_title() ?? '')),
+        'native Open Folder dialog not observed after the File menu; portal preflight passed', 60);
+    } finally {
+        report('after-file-menu', app);
+    }
+    const originallyFocused = await focusWindow(chooser, 'Open Folder dialog did not acquire focus');
+    console.log('RS1134 ' + JSON.stringify({stage: 'stock-open-folder', wayland: true, originallyFocused}));
     await key(Clutter.KEY_l, Clutter.KEY_Control_L);
     const fixturePath = `${GLib.get_home_dir()}/${folder}`;
     for (const char of fixturePath) await key(char.codePointAt(0));

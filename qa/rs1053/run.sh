@@ -36,14 +36,17 @@ for i in $(seq 100); do way=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 
 if [[ -z "$way" || -z "$ipc" ]]; then echo 'INCONCLUSIVE: no private Wayland session'; exit 2; fi
 export WAYLAND_DISPLAY="${way##*/}" SWAYSOCK="$ipc"
 cc -std=c11 -Wall -Wextra -Werror "$(dirname "$probe")/pointer.c" -lwayland-client -o "$d/pointer"
-"$d/pointer" >"$d/pointer.log" 2>&1 & pp=$!
+# IPC cursor warps do not dispatch motion while Sway is in its button-down seat operation.
+mkfifo -m 600 "$d/pointer.input"
+exec 9<>"$d/pointer.input"
+"$d/pointer" <&9 9>&- >"$d/pointer.log" 2>&1 & pp=$!
 for i in $(seq 50); do grep -q '^WAYLAND_POINTER_READY$' "$d/pointer.log" && break; kill -0 "$pp" 2>/dev/null || break; sleep .1; done
 if ! kill -0 "$pp" 2>/dev/null || ! grep -q '^WAYLAND_POINTER_READY$' "$d/pointer.log"; then echo 'INCONCLUSIVE: no pointer on private Wayland seat'; exit 2; fi
 sway --version
 "$app" --version
 swaymsg -t get_outputs | jq -c '[.[]|{name,active,rect}]'
-"$app" "$d/work/Control.txt" --user-data-dir "$d/user" --extensions-dir "$d/ext" --skip-welcome --disable-workspace-trust --locale en >"$d/app.log" 2>&1 & ap=$!
+"$app" "$d/work/Control.txt" --user-data-dir "$d/user" --extensions-dir "$d/ext" --skip-welcome --disable-workspace-trust --locale en 9>&- >"$d/app.log" 2>&1 & ap=$!
 rc=0
-python3 "$probe" "$d" || rc=$?
+python3 "$probe" "$d" 9>&- || rc=$?
 kill -0 "$pp" || { echo "INCONCLUSIVE: Wayland pointer exited during test"; exit 2; }
 exit "$rc"
