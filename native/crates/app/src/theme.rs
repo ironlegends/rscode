@@ -51,6 +51,7 @@ pub struct Theme {
     /// The theme file's `semanticTokenColors` and `semanticHighlighting`, before the settings' customizations.
     semantic_rules: Vec<SemanticTokenRule>,
     file_semantic_highlighting: bool,
+    pub(crate) registry_fallback: bool,
     /// `ColorThemeData.getTokenStyleMetadata` with `editor.semanticTokenColorCustomizations` applied.
     pub semantic: SemanticTheme,
     /// The `ColorThemeData.semanticHighlighting` getter.
@@ -140,6 +141,7 @@ impl ColorThemeEntry {
         let mut theme = Theme {
             kind: self.kind,
             settings_id: self.settings_id.clone(),
+            registry_fallback: false,
             colors,
             custom_colors: HashMap::new(),
             token_rules: token_colors,
@@ -345,6 +347,7 @@ impl Theme {
         let mut theme = Self {
             kind,
             settings_id: "__registry-defaults".into(),
+            registry_fallback: true,
             colors: HashMap::new(),
             custom_colors: HashMap::new(),
             token_rules: Vec::new(),

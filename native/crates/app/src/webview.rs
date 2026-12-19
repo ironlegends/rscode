@@ -576,13 +576,15 @@ pub fn theme_data(theme: &Theme, theme_label: &str, editor: &Value, underline_li
         styles.insert(format!("vscode-{}", id.replace('.', "-")), json!(value));
     }
     styles.insert("vscode-editor-font-feature-settings".into(), json!(font_ligatures(&editor["fontLigatures"])));
-    let active_theme = match theme.kind {
-        ThemeKind::Light => "vscode-light",
-        ThemeKind::Dark => "vscode-dark",
-        ThemeKind::HighContrastDark => "vscode-high-contrast",
-        ThemeKind::HighContrastLight => "vscode-high-contrast-light",
+    // ColorThemeData.createUnloadedTheme: the selector is prefixed with "__" and the label is empty.
+    let (active_theme, unloaded_id) = match theme.kind {
+        ThemeKind::Light => ("vscode-light", "__vs"),
+        ThemeKind::Dark => ("vscode-dark", "__vs-dark"),
+        ThemeKind::HighContrastDark => ("vscode-high-contrast", "__hc-black"),
+        ThemeKind::HighContrastLight => ("vscode-high-contrast-light", "__hc-light"),
     };
-    json!({ "styles": styles, "activeTheme": active_theme, "themeId": theme.settings_id, "themeLabel": theme_label, "reduceMotion": reduce_motion, "screenReader": false })
+    let (theme_id, theme_label) = if theme.registry_fallback { (unloaded_id, "") } else { (theme.settings_id.as_str(), theme_label) };
+    json!({ "styles": styles, "activeTheme": active_theme, "themeId": theme_id, "themeLabel": theme_label, "reduceMotion": reduce_motion, "screenReader": false })
 }
 
 /// editorOptions.ts `EditorFontLigatures.validate`.
@@ -1016,6 +1018,20 @@ mod tests {
         assert_eq!(font_ligatures(&json!(false)), "\"liga\" off, \"calt\" off");
     }
 
+    #[test]
+    fn registry_fallback_exports_unloaded_theme_identity() {
+        for (kind, id) in [
+            (ThemeKind::Light, "__vs"),
+            (ThemeKind::Dark, "__vs-dark"),
+            (ThemeKind::HighContrastDark, "__hc-black"),
+            (ThemeKind::HighContrastLight, "__hc-light"),
+        ] {
+            let theme = Theme::registry_defaults(kind, &[]);
+            let data = theme_data(&theme, &theme.settings_id, &Value::Null, false, false);
+            assert_eq!((&data["themeId"], &data["themeLabel"]), (&json!(id), &json!("")));
+        }
+    }
+
     /// themeing.test.ts "Webview find colors" (1.151.0, #352678): both high contrast themes export the find match
     /// backgrounds and foregrounds, and a customization wins.
     #[test]
@@ -1026,6 +1042,8 @@ mod tests {
         for id in ["Default High Contrast", "Default High Contrast Light"] {
             let mut theme = crate::theme::load_theme(std::slice::from_ref(&extension), id).unwrap();
             let styles = |theme: &Theme| theme_data(theme, id, &json!({}), false, false)["styles"].clone();
+            let data = theme_data(&theme, "Fixture Contrast", &Value::Null, false, false);
+            assert_eq!((&data["themeId"], &data["themeLabel"]), (&json!(id), &json!("Fixture Contrast")));
             let defaults = styles(&theme);
             assert!(keys.iter().all(|key| defaults[format!("vscode-editor-{key}")].is_string()), "{id}: {defaults}");
             theme.set_customizations(
