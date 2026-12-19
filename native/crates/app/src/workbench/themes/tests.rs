@@ -13,6 +13,46 @@ use crate::languages::Languages;
 use crate::theme::{color_themes, load_theme};
 use crate::workbench::Workbench;
 
+#[gpui::test]
+fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
+        { "id": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" }
+    ]);
+    let extensions = vec![extension];
+    let original = crate::theme::Theme::registry_defaults(super::ThemeKind::Dark, &extensions);
+    let dir = std::env::temp_dir().join(format!("rscode-fallback-picker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_file = dir.join("settings.json");
+    let saved = r#"{ "workbench.colorTheme": "missing-color", "workbench.iconTheme": "missing-icons" }"#;
+    std::fs::write(&settings_file, saved).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.clone(), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(original, app_root, None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        workbench.color_themes = color_themes(&extensions).unwrap();
+        workbench.extensions = extensions;
+        workbench
+    });
+    cx.run_until_parked();
+    let appearance = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.theme.kind, workbench.file_icons.as_ref().map(|theme| theme.id.clone())));
+    for (command, query, preview) in [
+        ("workbench.action.selectTheme", "Fixture Light", (super::ThemeKind::Light, None)),
+        ("workbench.action.selectIconTheme", "Minimal", (super::ThemeKind::Dark, Some("vs-minimal".to_string()))),
+    ] {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+        cx.simulate_input(query);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(appearance(cx), preview);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(appearance(cx), (super::ThemeKind::Dark, None));
+        assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), saved);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn rows(workbench: &Workbench, _: &gpui::App) -> Vec<String> {
     let input = workbench.quick_inputs.current().expect("a visible quick input");
     let mut rows = Vec::new();

@@ -128,6 +128,8 @@ Done when: `port/tools/extensions/api-tests` prints passing/pending/failing per 
 
 ## Milestone 7: syntax colors and themes
 
+When the configured and default color themes are unavailable, VS Code keeps its initial colors. RSCode first tries a remaining enabled theme of the same kind (rscode#1309), then uses the color registry. Missing file icon themes render without icons. Neither fallback changes settings or enables an extension.
+
 Scope: TextMate tokenization of every built-in grammar, token colors from the theme's `tokenColors`, bracket pair colorization and bracket matching in the editor, all 19 built-in color themes including High Contrast Light, `firstLine` language detection.
 
 Done when: the colorize-tests fixtures give the reference's scopes and colors; pixel-check gains a `src/main.ts` window in dark, light, hc and hclight; `cargo test -p app` runs the grammar tests.

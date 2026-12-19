@@ -181,7 +181,7 @@ use serde_json::json;
 use anyhow::Context as _;
 use extension_host_start::{HostLaunch, HostProcess, HostStart};
 use languages::Languages;
-use theme::load_theme;
+use theme::{ThemeKind, load_theme};
 use workbench::Workbench;
 
 fn main() -> anyhow::Result<()> {
@@ -609,7 +609,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
         Some(theme_id) => load_theme(&extensions, &theme_id)?,
         None => settings_theme(&extensions, &settings, cx)?,
     };
-    let file_icons = settings_file_icons(&extensions, &settings)?;
+    let file_icons = settings_file_icons(&extensions, &settings).unwrap_or_default();
     let color_themes = theme::color_themes(&extensions)?;
     let keybindings_file = profile.current.keybindings_resource.clone();
 
@@ -869,7 +869,7 @@ fn save_screenshot(_window: &Window, _path: &std::path::Path) -> anyhow::Result<
     anyhow::bail!("built without the screenshot feature: cargo gc build --features screenshot")
 }
 
-/// The color theme setting for the host scheme (`getColorThemeSettingId`); a theme no extension contributes falls back to the default, as ThemeService does.
+/// `workbenchThemeService.ts` `initialize`: resolve the configured theme, then the default, without writing settings.
 fn settings_theme(extensions: &[ScannedExtension], settings: &Settings, cx: &App) -> anyhow::Result<theme::Theme> {
     let key = workbench::themes::color_theme_setting_id(settings, workbench::themes::host_color_scheme(cx));
     let id = settings.get_value(Some(key), &Overrides::default());
@@ -877,7 +877,36 @@ fn settings_theme(extensions: &[ScannedExtension], settings: &Settings, cx: &App
         return Ok(theme);
     }
     let default = &settings.registry.property(key).expect("the color theme settings are registered").default;
-    load_theme(extensions, default.as_str().expect("the default theme is a settings id"))
+    if let Ok(theme) = load_theme(extensions, default.as_str().expect("the default theme is a settings id")) {
+        return Ok(theme);
+    }
+    let kind = match key {
+        "workbench.preferredLightColorTheme" => ThemeKind::Light,
+        "workbench.preferredHighContrastColorTheme" => ThemeKind::HighContrastDark,
+        "workbench.preferredHighContrastLightColorTheme" => ThemeKind::HighContrastLight,
+        _ => ThemeKind::Dark,
+    };
+    let available = theme::color_themes(extensions)?.into_iter().filter(|entry| entry.kind == kind).find_map(|entry| entry.load().ok());
+    Ok(available.unwrap_or_else(|| theme::Theme::registry_defaults(kind, extensions)))
+}
+
+#[gpui::test]
+fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors(cx: &mut gpui::TestAppContext) {
+    let user = std::env::temp_dir().join(format!("rscode-startup-theme-{}", std::process::id()));
+    let settings = Settings::load(Registry::with_extensions(&[]), user, None);
+    let alternative = ScannedExtension {
+        id: "fixture.themes".into(),
+        location: Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"),
+        description: json!({ "contributes": { "themes": [
+            { "id": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" },
+            { "id": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" }
+        ] } }).into(),
+    };
+    let selected = cx.update(|cx| settings_theme(&[alternative], &settings, cx)).unwrap();
+    assert_eq!(selected.settings_id, "Fixture Dark", "use the remaining dark theme");
+    let fallback = cx.update(|cx| settings_theme(&[], &settings, cx)).unwrap();
+    assert_eq!(fallback.kind, theme::ThemeKind::Dark);
+    assert!(fallback.color("editor.foreground").is_some() && fallback.color("editor.background").is_some());
 }
 
 /// workbenchThemeService.ts `initializeFileIconTheme`: `null` is the built-in "no icons" theme, an unknown id the default.

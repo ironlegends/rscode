@@ -2,6 +2,7 @@
 //! `SelectColorThemeCommandId`, `SelectFileIconThemeCommandId` and `InstalledThemesPicker`) and `setColorTheme` and
 //! `setFileIconTheme` of workbenchThemeService.ts.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Task, Window};
@@ -15,7 +16,7 @@ use crate::commands::Outcome;
 use crate::main_thread_quick_open::Owner;
 use crate::nls::{localize_args, localize_key};
 use crate::quick_input::{Button, Entry, Event, Item, Kind, QuickInput};
-use crate::theme::{ColorThemeEntry, ThemeKind};
+use crate::theme::{ColorThemeEntry, Theme, ThemeKind};
 
 const COLOR_THEME_SETTING: &str = "workbench.colorTheme";
 const ICON_THEME_SETTING: &str = "workbench.iconTheme";
@@ -94,6 +95,8 @@ pub(super) enum ThemeType {
 pub struct ColorThemePicker {
     theme_type: ThemeType,
     current: String,
+    /// A startup fallback is not a selectable entry; keep it only while its picker is open.
+    unlisted_color: Option<Arc<Theme>>,
     picks: Vec<String>,
     completed: bool,
     preview: Option<Task<()>>,
@@ -126,7 +129,7 @@ impl Workbench {
         if let Some(handle) = picks.iter().position(|id| *id == current) {
             input.set_active_items(&[handle as i64]);
         }
-        let picker = ColorThemePicker { theme_type: ThemeType::ProductIcon, current, picks, completed: false, preview: None };
+        let picker = ColorThemePicker { theme_type: ThemeType::ProductIcon, current, unlisted_color: None, picks, completed: false, preview: None };
         let id = self.quick_inputs.add(input, Owner::ColorThemes(picker));
         self.show_quick_input(id, window, cx);
         self.flush_quick_input_events(window, cx);
@@ -158,7 +161,7 @@ impl Workbench {
         input.placeholder = Some(placeholder.into_owned());
         input.set_items(themes.iter().enumerate().map(|(handle, (_, label))| Entry::Item(Item { handle: handle as i64, label: label.clone(), ..Item::default() })).collect());
         let picks = themes.into_iter().map(|(id, _)| id).collect();
-        let picker = ColorThemePicker { theme_type, current, picks, completed: false, preview: None };
+        let picker = ColorThemePicker { theme_type, current, unlisted_color: self.unlisted_color_theme(theme_type), picks, completed: false, preview: None };
         let id = self.quick_inputs.add(input, Owner::ColorThemes(picker));
         self.show_quick_input(id, window, cx);
         self.flush_quick_input_events(window, cx);
@@ -203,10 +206,25 @@ impl Workbench {
         if let Some(handle) = picks.iter().position(|id| *id == current) {
             input.set_active_items(&[handle as i64]);
         }
-        let picker = ColorThemePicker { theme_type: ThemeType::FileIcon, current, picks, completed: false, preview: None };
+        let picker = ColorThemePicker { theme_type: ThemeType::FileIcon, current, unlisted_color: None, picks, completed: false, preview: None };
         let id = self.quick_inputs.add(input, Owner::ColorThemes(picker));
         self.show_quick_input(id, window, cx);
         self.flush_quick_input_events(window, cx);
+    }
+
+    fn unlisted_color_theme(&self, theme_type: ThemeType) -> Option<Arc<Theme>> {
+        (theme_type == ThemeType::Color && !self.color_themes.iter().any(|entry| entry.settings_id == self.theme.settings_id))
+            .then(|| Arc::new(self.theme.clone()))
+    }
+
+    fn preview_picker_theme(&mut self, theme_type: ThemeType, id: &str, unlisted_color: Option<Arc<Theme>>, cx: &mut Context<Self>) {
+        if let Some(theme) = unlisted_color {
+            if self.theme.settings_id != theme.settings_id {
+                self.apply_color_theme(Arc::unwrap_or_clone(theme), cx);
+            }
+        } else {
+            self.set_theme(theme_type, id, SettingTarget::Preview, cx);
+        }
     }
 
     fn set_theme(&mut self, theme_type: ThemeType, settings_id: &str, target: SettingTarget, cx: &mut Context<Self>) {
@@ -265,7 +283,7 @@ impl Workbench {
         if let Some(handle) = picks.iter().position(|id| *id == current) {
             input.set_active_items(&[handle as i64]);
         }
-        let picker = ColorThemePicker { theme_type: ThemeType::Color, current, picks, completed: false, preview: None };
+        let picker = ColorThemePicker { theme_type: ThemeType::Color, current, unlisted_color: self.unlisted_color_theme(ThemeType::Color), picks, completed: false, preview: None };
         let id = self.quick_inputs.add(input, Owner::ColorThemes(picker));
         self.show_quick_input(id, window, cx);
         self.flush_quick_input_events(window, cx);
@@ -277,10 +295,13 @@ impl Workbench {
         let theme_type = picker.theme_type;
         match event {
             Event::ChangeActive(handles) => {
-                let theme = handles.first().map_or_else(|| picker.current.clone(), |handle| picker.picks[*handle as usize].clone());
+                let (theme, unlisted_color) = handles.first().map_or_else(
+                    || (picker.current.clone(), picker.unlisted_color.clone()),
+                    |handle| (picker.picks[*handle as usize].clone(), None),
+                );
                 let preview = cx.spawn_in(window, async move |workbench, cx| {
                     cx.background_executor().timer(PREVIEW_DELAY).await;
-                    let _ = workbench.update(cx, |workbench, cx| workbench.set_theme(theme_type, &theme, SettingTarget::Preview, cx));
+                    let _ = workbench.update(cx, |workbench, cx| workbench.preview_picker_theme(theme_type, &theme, unlisted_color, cx));
                 });
                 if let Some(Owner::ColorThemes(picker)) = self.quick_inputs.owner_mut(id) {
                     picker.preview = Some(preview);
@@ -322,10 +343,10 @@ impl Workbench {
                 show_failure(label.into_owned(), outcome, window, cx);
             }
             Event::Hide => {
-                let restore = (!picker.completed).then(|| picker.current.clone());
+                let restore = (!picker.completed).then(|| (picker.current.clone(), picker.unlisted_color.clone()));
                 self.quick_inputs.remove(id);
-                if let Some(theme) = restore {
-                    self.set_theme(theme_type, &theme, SettingTarget::Auto, cx);
+                if let Some((theme, unlisted_color)) = restore {
+                    self.preview_picker_theme(theme_type, &theme, unlisted_color, cx);
                 }
             }
             Event::ChangeValue(_) | Event::ChangeSelection(_) | Event::Custom => {}
@@ -401,12 +422,7 @@ impl Workbench {
                     return;
                 }
             };
-            self.theme = theme;
-            self.customize_theme();
-            self.semantic_tokens_settings_changed(true, cx);
-            self.host.send_color_theme(self.theme.kind);
-            self.host.send_syntax_highlighting_theme_changed();
-            cx.notify();
+            self.apply_color_theme(theme, cx);
         }
         if target == SettingTarget::Preview {
             return;
@@ -418,6 +434,15 @@ impl Workbench {
             Ok(_) => {}
             Err(error) => eprintln!("writing {key}: {error}"),
         }
+    }
+
+    fn apply_color_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        self.customize_theme();
+        self.semantic_tokens_settings_changed(true, cx);
+        self.host.send_color_theme(self.theme.kind);
+        self.host.send_syntax_highlighting_theme_changed();
+        cx.notify();
     }
 }
 

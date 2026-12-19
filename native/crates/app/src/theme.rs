@@ -340,6 +340,26 @@ const ANSI_SETTINGS: [&str; 16] = [
 ];
 
 impl Theme {
+    /// `ColorThemeData.createUnloadedThemeForThemeType`: draw with registry defaults without loading a theme extension.
+    pub fn registry_defaults(kind: ThemeKind, extensions: &[ScannedExtension]) -> Self {
+        let mut theme = Self {
+            kind,
+            settings_id: "__registry-defaults".into(),
+            colors: HashMap::new(),
+            custom_colors: HashMap::new(),
+            token_rules: Vec::new(),
+            tokens: textmate::Theme::new(&[]),
+            semantic_rules: Vec::new(),
+            file_semantic_highlighting: false,
+            semantic: SemanticTheme::new(TokenClassificationRegistry::new(), kind, Vec::new(), Vec::new(), &[]),
+            semantic_highlighting: false,
+            extension_colors: Arc::new(extension_colors(extensions)),
+        };
+        theme.tokens = crate::syntax::token_theme(&theme, &[]);
+        theme.set_semantic_customizations(&Value::Null, &Value::Null);
+        theme
+    }
+
     /// The theme's color, else the registry default; `None` where upstream resolves to no color.
     /// The alpha has two decimals, as `Color.toString` writes it into the workbench's `--vscode-*` variables, and
     /// then 8 bits, as Blink paints it.
