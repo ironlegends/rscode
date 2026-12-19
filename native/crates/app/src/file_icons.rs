@@ -87,6 +87,11 @@ pub struct FolderIcon<'a> {
 
 impl FileIconTheme {
     pub fn load(extensions: &[ScannedExtension], id: &str) -> anyhow::Result<Self> {
+        Self::load_reporting_errors(extensions, id, |_| {})
+    }
+
+    /// Reports errors reading a declared theme, not an unregistered theme id.
+    pub(crate) fn load_reporting_errors(extensions: &[ScannedExtension], id: &str, report: impl FnOnce(&anyhow::Error)) -> anyhow::Result<Self> {
         let (extension, path) = extensions
             .iter()
             .find_map(|extension| {
@@ -95,8 +100,13 @@ impl FileIconTheme {
                 Some((extension, theme["path"].as_str()?))
             })
             .with_context(|| format!("no icon theme {id}"))?;
-        let document_path = extension.location.join(path);
-        let document: Value = serde_json::from_str(&crate::theme::strip_jsonc(&std::fs::read_to_string(&document_path)?))?;
+        Self::read(id, &extension.location.join(path)).inspect_err(report)
+    }
+
+    fn read(id: &str, document_path: &Path) -> anyhow::Result<Self> {
+        let name = document_path.file_name().unwrap_or_default();
+        let content = std::fs::read_to_string(document_path).with_context(|| format!("reading {name:?}"))?;
+        let document: Value = serde_json::from_str(&crate::theme::strip_jsonc(&content)).with_context(|| format!("parsing {name:?}"))?;
         let folder = document_path.parent().expect("a theme file has a folder");
         let font = &document["fonts"][0];
         let face_data = match font["src"][0]["path"].as_str() {

@@ -609,7 +609,9 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
         Some(theme_id) => load_theme(&extensions, &theme_id)?,
         None => settings_theme(&extensions, &settings, cx)?,
     };
-    let file_icons = settings_file_icons(&extensions, &settings).unwrap_or_default();
+    let file_icons = settings_file_icons_reporting_errors(&extensions, &settings, |error| {
+        eprintln!("loading the file icon theme: {error:#}");
+    }).unwrap_or_default();
     let color_themes = theme::color_themes(&extensions)?;
     let keybindings_file = profile.current.keybindings_resource.clone();
 
@@ -869,7 +871,8 @@ fn save_screenshot(_window: &Window, _path: &std::path::Path) -> anyhow::Result<
     anyhow::bail!("built without the screenshot feature: cargo gc build --features screenshot")
 }
 
-/// `workbenchThemeService.ts` `initialize`: resolve the configured theme, then the default, without writing settings.
+/// `workbenchThemeService.ts` `initialize`: try the configured and registered default themes without writing settings.
+/// RSCode then tries an enabled theme matching the active setting's kind (dark in manual mode), then registry colors.
 fn settings_theme(extensions: &[ScannedExtension], settings: &Settings, cx: &App) -> anyhow::Result<theme::Theme> {
     let key = workbench::themes::color_theme_setting_id(settings, workbench::themes::host_color_scheme(cx));
     let id = settings.get_value(Some(key), &Overrides::default());
@@ -911,13 +914,24 @@ fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors(cx: &mut gpui
 
 /// workbenchThemeService.ts `initializeFileIconTheme`: `null` is the built-in "no icons" theme, an unknown id the default.
 fn settings_file_icons(extensions: &[ScannedExtension], settings: &Settings) -> anyhow::Result<Option<file_icons::FileIconTheme>> {
+    settings_file_icons_reporting_errors(extensions, settings, |_| {})
+}
+
+fn settings_file_icons_reporting_errors(
+    extensions: &[ScannedExtension],
+    settings: &Settings,
+    mut report: impl FnMut(&anyhow::Error),
+) -> anyhow::Result<Option<file_icons::FileIconTheme>> {
     let id = settings.get_value(Some("workbench.iconTheme"), &Overrides::default());
     let id = match id {
         Some(serde_json::Value::Null) => return Ok(None),
         Some(serde_json::Value::String(id)) => id,
         _ => file_icons::DEFAULT_ICON_THEME.to_string(),
     };
-    let theme = file_icons::FileIconTheme::load(extensions, &id).or_else(|_| file_icons::FileIconTheme::load(extensions, file_icons::DEFAULT_ICON_THEME))?;
+    let mut load = |id: &str| file_icons::FileIconTheme::load_reporting_errors(extensions, id, &mut report);
+    let theme = load(&id).or_else(|error| {
+        if id == file_icons::DEFAULT_ICON_THEME { Err(error) } else { load(file_icons::DEFAULT_ICON_THEME) }
+    })?;
     Ok(Some(theme))
 }
 
@@ -953,6 +967,33 @@ fn icon_theme_follows_workbench_icon_theme() {
     assert!(!icons_with(r#"{ "workbench.iconTheme": null }"#));
     assert!(icons_with(r#"{ "workbench.iconTheme": "no-such-theme" }"#));
     std::fs::remove_dir_all(&user_home).unwrap();
+}
+
+#[test]
+fn startup_file_icon_diagnostics_report_only_broken_contributions() {
+    let user = std::env::temp_dir().join(format!("rscode-{}-{}", test_name(), std::process::id()));
+    std::fs::create_dir(&user).unwrap();
+    std::fs::write(user.join("settings.json"), r#"{ "workbench.iconTheme": "fixture-icons" }"#).unwrap();
+    std::fs::write(user.join("icons.json"), "{").unwrap();
+    let settings = Settings::load(Registry::with_extensions(&[]), user.clone(), None);
+    let extensions = [ScannedExtension {
+        id: "fixture.icons".into(),
+        location: user.clone(),
+        description: json!({ "contributes": { "iconThemes": [
+            { "id": "fixture-icons", "path": "icons.json" }
+        ] } }).into(),
+    }];
+    let mut reports = Vec::new();
+    let broken = settings_file_icons_reporting_errors(&extensions, &settings, |error| {
+        reports.push((error.downcast_ref::<serde_json::Error>().is_some(), format!("{error:#}")));
+    });
+    let missing = settings_file_icons_reporting_errors(&[], &settings, |error| reports.push((false, format!("{error:#}"))));
+    std::fs::remove_file(user.join("settings.json")).unwrap();
+    std::fs::remove_file(user.join("icons.json")).unwrap();
+    std::fs::remove_dir(&user).unwrap();
+    assert!(broken.is_err() && missing.is_err());
+    let [(parse_error, message)] = reports.as_slice() else { panic!("expected one diagnostic: {reports:?}") };
+    assert!(*parse_error && message.contains("icons.json") && !message.contains(user.to_string_lossy().as_ref()), "{message}");
 }
 
 /// Before the first window only the default profile's settings can override these startup defaults.
