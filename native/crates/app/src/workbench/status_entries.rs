@@ -133,6 +133,9 @@ impl Workbench {
 
     /// Like `styled_icon`, with codicon-modifiers.css `codicon-modifier-spin` (1.5s, 30 steps).
     pub(super) fn spinning_icon(&self, name: &str, box_size: f32, icon_size: f32, animation_id: impl Into<gpui::ElementId>, style: impl FnOnce(gpui::Svg) -> gpui::Svg) -> Div {
+        if self.is_motion_reduced() {
+            return self.styled_icon(name, box_size, icon_size, style);
+        }
         let ids = self.tree_views.extension_icons.resolve_ids(name);
         let icon = match self.icon_glyph(&ids, icon_size) {
             Some(glyph) => svg().data(&glyph),
@@ -478,6 +481,11 @@ mod tests {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
         let theme = load_theme(&[themes], "Dark Modern").unwrap();
+        let motion = |workbench: &Workbench, value| {
+            let mut user = config::model::ConfigurationModel::default();
+            user.set_value("workbench.reduceMotion", serde_json::json!(value));
+            workbench.settings.lock().unwrap().configuration.compare_and_update_local_user(user);
+        };
         let entry = |entry_id: &str, id: &str, text: &str| StatusEntry {
             entry_id: entry_id.into(),
             extension_id: Some("vscode.git".into()),
@@ -496,6 +504,7 @@ mod tests {
         };
         let (workbench, cx) = cx.add_window_view(|_, cx| {
             let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx);
+            motion(&workbench, "off");
             workbench.status_entries.push(entry("status.scm.0", "status.scm.0", "$(sync~spin) 1"));
             workbench.status_entries.push(entry("status.scm.1", "status.scm.1", "$(loading~spin)"));
             workbench
@@ -512,5 +521,15 @@ mod tests {
         cx.update(|window, cx| drop(window.draw(cx)));
         assert!(cx.debug_bounds("codicon-sync").is_some(), "$(sync) renders a static sync icon");
         assert!(cx.debug_bounds("codicon-sync-spin").is_none(), "static sync does not spin");
+
+        workbench.update(cx, |workbench, cx| {
+            motion(workbench, "on");
+            assert!(workbench.is_motion_reduced());
+            workbench.status_entries[0].text = "$(sync~spin) 1".into();
+            cx.notify();
+        });
+        cx.update(|window, cx| drop(window.draw(cx)));
+        assert!(cx.debug_bounds("codicon-sync").is_some(), "reduced motion keeps the sync icon visible");
+        assert!(cx.debug_bounds("codicon-sync-spin").is_none(), "reduced motion disables animation");
     }
 }
