@@ -131,7 +131,7 @@ impl Workbench {
         self.styled_icon(name, box_size, 16., |icon| icon.text_color(foreground).group_hover(STATUS_ITEM_GROUP, move |icon| icon.text_color(hover)))
     }
 
-    /// Like `styled_icon`, with codicon-modifiers.css `codicon-modifier-spin` (1.5s, 30 steps).
+    /// Like `styled_icon`, with codicon-modifiers.css `codicon-modifier-spin` unless motion is reduced.
     pub(super) fn spinning_icon(&self, name: &str, box_size: f32, icon_size: f32, animation_id: impl Into<gpui::ElementId>, style: impl FnOnce(gpui::Svg) -> gpui::Svg) -> Div {
         if self.is_motion_reduced() {
             return self.styled_icon(name, box_size, icon_size, style);
@@ -159,8 +159,7 @@ impl Workbench {
     }
 
     /// statusbarItem.ts `StatusBarCodiconLabel`: the `$(icon)`s are `span.codicon`s, `color: inherit` of the label
-    /// (statusbarpart.css), so they take the `hover` foreground with its text. `~spin` turns as
-    /// codicon-modifiers.css `codicon-modifier-spin` does (1.5s, 30 steps).
+    /// (statusbarpart.css), so they take the `hover` foreground with its text. `~spin` uses `spinning_icon`.
     fn status_entry_label(&self, entry_id: &str, text: &str, color: Rgba, hover: Option<Rgba>) -> Div {
         let chars: Vec<char> = text.chars().collect();
         let mut label = div().flex().items_center().min_w_0();
