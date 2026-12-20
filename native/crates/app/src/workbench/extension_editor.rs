@@ -285,9 +285,9 @@ impl Workbench {
     pub(super) fn extension_editor_body(&self, path: &Path, window: &Window, cx: &mut Context<Self>) -> Div {
         let Some(editor) = self.extension_editors.iter().find(|editor| editor.path == path) else { return div().flex_1() };
         let Some(extension) = self.editor_extension(editor) else { return div().flex_1() };
-        let surface = self.extension_text_surface();
+        let surface = TextSurface::Extension(self.editors.id, self.editors.pane_editor().expect("extension editor is drawn in a pane").model_id);
         self.text_selection.begin(surface);
-        let header = self.extension_editor_header(&extension, cx).relative().child(super::panel::size_tracker(editor.header_bounds.clone()));
+        let header = self.extension_editor_header(surface, &extension, cx).relative().child(super::panel::size_tracker(editor.header_bounds.clone()));
         let manifest = extension.local.as_ref().map(|local| local.description.clone());
         let has_changelog = extension.local.as_ref().is_some_and(|local| local_markdown_path(&local.location, "changelog").is_some()) || extension.gallery.as_ref().is_some_and(|gallery| gallery.changelog.is_some());
         let mut tabs = vec![(Tab::Details, localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#details"), "Details"))];
@@ -298,8 +298,8 @@ impl Workbench {
             tabs.push((Tab::Changelog, localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#changelog"), "Changelog")));
         }
         let content = match editor.tab {
-            Tab::Details => self.extension_details(editor, &extension, cx),
-            Tab::Changelog => self.extension_markdown_area(editor.webview.as_ref().map(|(_, webview)| webview), &editor.changelog, &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#noChangelog"), "No Changelog available.")),
+            Tab::Details => self.extension_details(surface, editor, &extension, cx),
+            Tab::Changelog => self.extension_markdown_area(surface, editor.webview.as_ref().map(|(_, webview)| webview), &editor.changelog, &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#noChangelog"), "No Changelog available.")),
             Tab::Features => self.extension_features(editor, &extension, manifest.as_deref(), window, cx),
         };
         // extensionEditor.ts `layoutPage`: past half of the page, the header scrolls away and the tabs fill the page.
@@ -328,14 +328,10 @@ impl Workbench {
         self.text_selection_root(surface, root, cx)
     }
 
-    fn extension_text_surface(&self) -> TextSurface {
-        TextSurface::Extension(self.editors.id, self.editors.pane_editor().expect("extension editor is drawn in a pane").model_id)
-    }
-
-    fn extension_selectable(&self, element: Div, text: impl Into<gpui::SharedString>, separator: &'static str) -> Div {
+    fn extension_selectable(&self, surface: TextSurface, element: Div, text: impl Into<gpui::SharedString>, separator: &'static str) -> Div {
         let text = text.into();
         let styled = gpui::StyledText::new(text.clone());
-        element.relative().cursor_text().child(self.selectable_text(self.extension_text_surface(), styled.layout(), text, separator)).child(styled)
+        element.relative().cursor_text().child(self.selectable_text(surface, styled.layout(), text, separator)).child(styled)
     }
 
     /// extensionEditor.ts `scrollsPageDown`: scrolling down scrolls the header out of view before what is under the
@@ -362,16 +358,16 @@ impl Workbench {
         .size_full()
     }
 
-    fn extension_editor_header(&self, extension: &Extension, cx: &mut Context<Self>) -> Div {
+    fn extension_editor_header(&self, surface: TextSurface, extension: &Extension, cx: &mut Context<Self>) -> Div {
         let description_color = self.foreground_or("foreground");
-        let mut title = div().flex().items_center().child(self.extension_selectable(div().text_size(px(26.)).line_height(px(30.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap(), extension.display_name().to_owned(), "\n"));
+        let mut title = div().flex().items_center().child(self.extension_selectable(surface, div().text_size(px(26.)).line_height(px(30.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap(), extension.display_name().to_owned(), "\n"));
         let mut subtitle = div().pt(px(6.)).line_height(px(20.)).flex().flex_wrap().items_center();
         let entry = |content: Div, last: bool| {
             content.when(!last, |content| content.border_r_1().border_color(gpui::rgba(0x808080b3)).mr(px(14.)).pr(px(14.)))
         };
         let install_count = extension.install_count().filter(|count| *count > 0.);
         let rating = extension.rating().filter(|_| extension.gallery.is_some());
-        subtitle = subtitle.child(entry(self.extension_selectable(div(), extension.publisher_display_name().to_owned(), "\n"), install_count.is_none() && rating.is_none()));
+        subtitle = subtitle.child(entry(self.extension_selectable(surface, div(), extension.publisher_display_name().to_owned(), "\n"), install_count.is_none() && rating.is_none()));
         if let Some(count) = install_count {
             subtitle = subtitle.child(entry(div().flex().items_center().child(self.icon("cloud-download", 16., 16., description_color)).child(div().ml(px(6.)).child(group_thousands(count as u64))), rating.is_none()));
         }
@@ -454,7 +450,7 @@ impl Workbench {
             .overflow_hidden()
             .text_size(px(14.))
             .child(self.extension_icon(extension, 128.))
-            .child(div().pl(px(12.)).overflow_hidden().child(title).child(subtitle).child(self.extension_selectable(div().mt(px(10.)).debug_selector(|| "extension-description".into()), extension.description().to_owned(), "\n")).child(actions))
+            .child(div().pl(px(12.)).overflow_hidden().child(title).child(subtitle).child(self.extension_selectable(surface, div().mt(px(10.)).debug_selector(|| "extension-description".into()), extension.description().to_owned(), "\n")).child(actions))
     }
 
     /// The navbar: 36px, the tabs in panel title colors, the checked one underlined.
@@ -486,20 +482,20 @@ impl Workbench {
     }
 
     /// Details: the README (75% at most, centered) and the 25% side panel.
-    fn extension_details(&self, editor: &ExtensionEditor, extension: &Extension, cx: &mut Context<Self>) -> Div {
+    fn extension_details(&self, surface: TextSurface, editor: &ExtensionEditor, extension: &Extension, cx: &mut Context<Self>) -> Div {
         let webview = editor.webview.as_ref().filter(|(tab, _)| *tab == Tab::Details).map(|(_, webview)| webview);
         div()
             .flex_1()
             .min_w_0()
             .flex()
-            .child(div().flex_1().min_w_0().max_w(gpui::relative(0.75)).mx_auto().h_full().flex().child(self.extension_markdown_area(webview, &editor.readme, &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#noReadme"), "No README available."))))
-            .child(div().w(gpui::relative(0.25)).min_w(px(175.)).h_full().child(self.additional_details(extension, cx)))
+            .child(div().flex_1().min_w_0().max_w(gpui::relative(0.75)).mx_auto().h_full().flex().child(self.extension_markdown_area(surface, webview, &editor.readme, &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#noReadme"), "No README available."))))
+            .child(div().w(gpui::relative(0.25)).min_w(px(175.)).h_full().child(self.additional_details(surface, extension, cx)))
     }
 
     /// A markdown tab: the webview placed over an empty box, or the no-content text.
-    fn extension_markdown_area(&self, webview: Option<&Webview>, markdown: &Markdown, no_content: &str) -> Div {
+    fn extension_markdown_area(&self, surface: TextSurface, webview: Option<&Webview>, markdown: &Markdown, no_content: &str) -> Div {
         if let Some(Err(())) = markdown {
-            return div().flex_1().child(self.extension_selectable(div().ml(px(20.)).mt(px(13.)).debug_selector(|| "extension-markdown-fallback".into()), no_content.to_owned(), "\n"));
+            return div().flex_1().child(self.extension_selectable(surface, div().ml(px(20.)).mt(px(13.)).debug_selector(|| "extension-markdown-fallback".into()), no_content.to_owned(), "\n"));
         }
         // `place` unhides the view: a covered one stays hidden.
         let view = webview.filter(|_| !self.extension_editor_webview_covered()).map(Webview::view);
@@ -518,13 +514,13 @@ impl Workbench {
     }
 
     /// `AdditionalDetailsWidget`: Installation, Marketplace, Categories and Resources.
-    fn additional_details(&self, extension: &Extension, cx: &mut Context<Self>) -> Div {
+    fn additional_details(&self, surface: TextSurface, extension: &Extension, cx: &mut Context<Self>) -> Div {
         let mut sections: Vec<Div> = Vec::new();
         let rows = |title: &str, entries: Vec<(std::borrow::Cow<'static, str>, String, bool)>| {
             let mut info = div().flex().flex_col();
             for (index, (name, value, code)) in entries.into_iter().enumerate() {
-                let name = self.extension_selectable(div().w(gpui::relative(0.4)).overflow_hidden().text_ellipsis(), name.into_owned(), "\n");
-                let value = self.extension_selectable(div().when(code, |value| value.font_family("Menlo")).debug_selector(|| format!("extension-info-{index}")), value, "\t");
+                let name = self.extension_selectable(surface, div().w(gpui::relative(0.4)).overflow_hidden().debug_selector(|| format!("extension-label-{index}")), name.into_owned(), "\n");
+                let value = self.extension_selectable(surface, div().when(code, |value| value.font_family("Menlo")).debug_selector(|| format!("extension-info-{index}")), value, "\t");
                 info = info.child(
                     div().text_size(px(11.7)).flex().gap(px(6.)).px(px(4.)).py(px(2.)).when(index % 2 == 0, |row| row.bg(gpui::rgba(0x8282820a))).child(name).child(div().flex_1().min_w_0().child(value)),
                 );
@@ -1027,13 +1023,19 @@ mod tests {
     fn extension_details_copy_the_selected_text(cx: &mut gpui::TestAppContext) {
         let (workbench, cx) = show_long_description(cx, 1800.);
         workbench.update_in(cx, |workbench, _, cx| {
-            std::sync::Arc::make_mut(&mut workbench.extensions_viewlet.installed[0].description)["description"] = json!("A synthetic description.");
+            let manifest = std::sync::Arc::make_mut(&mut workbench.extensions_viewlet.installed[0].description);
+            manifest["description"] = json!("A synthetic description.");
+            manifest["installedTimestamp"] = json!(1700000000000u64);
             workbench.extension_editors[0].readme = Some(Err(()));
             workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), Path::new(env!("VSCODE_SRC")).join("no-user-keybindings.json"));
             cx.notify();
         });
         cx.run_until_parked();
-        for (selector, expected) in [("extension-description", "A synthetic description."), ("extension-info-0", "vscode.markdown-language-features"), ("extension-markdown-fallback", "No README available.")] {
+        for (selector, expected) in [("extension-description", "A synthetic description."), ("extension-info-0", "vscode.markdown-language-features"), ("extension-markdown-fallback", "No README available."), ("extension-label-1", "Last Updated")] {
+            if selector == "extension-label-1" {
+                cx.simulate_resize(gpui::size(px(620.), px(600.)));
+                cx.run_until_parked();
+            }
             let bounds = cx.debug_bounds(selector).expect("the text is visible");
             let start = bounds.origin + point(px(0.5), px(2.));
             let end = bounds.bottom_right() - point(px(1.), px(2.));

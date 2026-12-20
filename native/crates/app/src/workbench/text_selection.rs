@@ -119,6 +119,7 @@ impl Workbench {
     /// drag or a shift press moves its head, a press elsewhere clears it.
     pub(super) fn text_selection_root<E: ParentElement + InteractiveElement>(&self, surface: TextSurface, root: E, cx: &mut Context<Self>) -> E {
         let workbench = cx.entity();
+        let require_hit = matches!(surface, TextSurface::Extension(..));
         let selecting = self.text_selection.selecting && self.text_selection.surface == surface;
         // The drag goes on outside the text, as the browser's.
         let drag = canvas(
@@ -145,8 +146,8 @@ impl Workbench {
         .size_0();
         root.child(drag)
             .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
-                workbench.press_text_selection(surface, event.position, event.click_count, event.modifiers.shift, cx);
-                if matches!(surface, TextSurface::Extension(..)) && workbench.text_selection.selecting {
+                workbench.press_text_selection(surface, event, require_hit, cx);
+                if require_hit && workbench.text_selection.selecting {
                     window.blur(cx);
                 }
             }))
@@ -160,8 +161,8 @@ impl Workbench {
             }))
     }
 
-    fn press_text_selection(&mut self, surface: TextSurface, position: Point<Pixels>, click_count: usize, shift: bool, cx: &mut Context<Self>) {
-        let Some(at) = self.text_selection_at(surface, position, matches!(surface, TextSurface::Extension(..))) else {
+    fn press_text_selection(&mut self, surface: TextSurface, event: &MouseDownEvent, require_hit: bool, cx: &mut Context<Self>) {
+        let Some(at) = self.text_selection_at(surface, event.position, require_hit) else {
             self.text_selection.collapse_in(surface);
             self.text_selection.selecting = false;
             cx.notify();
@@ -170,8 +171,8 @@ impl Workbench {
         let same_surface = self.text_selection.surface == surface;
         let (anchor, head) = self.text_selection.with_texts(surface, |texts| {
             let text = &texts[at.0].text;
-            match click_count {
-                1 if shift && same_surface => (self.text_selection.anchor, at),
+            match event.click_count {
+                1 if event.modifiers.shift && same_surface => (self.text_selection.anchor, at),
                 1 => (at, at),
                 2 => {
                     let word = word_at(text, at.1);
@@ -207,7 +208,9 @@ impl Workbench {
             }
             let (index, distance) = nearest?;
             if require_hit && distance != (px(0.), px(0.)) { return None; }
-            Some((index, closest_index(&texts[index].layout, position)))
+            let text = &texts[index];
+            let offset = closest_index(&text.layout, position).min(text.text.len());
+            Some((index, text.text.floor_char_boundary(offset)))
         })
     }
 
