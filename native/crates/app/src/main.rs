@@ -184,6 +184,36 @@ use languages::Languages;
 use theme::load_theme;
 use workbench::Workbench;
 
+/// extensionHostStarter.ts `onWillShutdown`: AppKit can terminate without returning from run.
+fn join_on_appkit_quit(cx: &App, reap: fn()) {
+    cx.on_app_quit(move |cx| {
+        cx.set_global(gpui::ShutdownTimeout(exthost::EXIT_BOUND + Duration::from_secs(1)));
+        let pool = cx.background_executor().clone();
+        async move { pool.spawn(async move { reap() }).await }
+    }).detach();
+}
+
+#[test]
+fn appkit_shutdown_joins_the_host_reaper() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static REAPED: AtomicBool = AtomicBool::new(false);
+    let cx = gpui::TestAppContext::single();
+    cx.executor().allow_parking();
+    let (send, completed) = std::sync::mpsc::channel();
+    cx.update(move |cx| {
+        join_on_appkit_quit(cx, || REAPED.store(true, SeqCst));
+        cx.on_app_quit(move |cx| {
+            let delay = cx.background_executor().timer(gpui::SHUTDOWN_TIMEOUT * 2);
+            let send = send.clone();
+            async move { delay.await; send.send(()).unwrap(); }
+        }).detach();
+    });
+    assert!(!REAPED.load(SeqCst));
+    cx.quit();
+    assert!(REAPED.load(SeqCst));
+    assert!(completed.try_recv().is_ok());
+}
+
 fn main() -> anyhow::Result<()> {
     perf::mark("code/didStartMain");
     let args: Vec<String> = std::env::args().collect();
@@ -330,6 +360,9 @@ fn main() -> anyhow::Result<()> {
     let no_cli_paths = positional.is_empty() && parsed.strings("folder-uri").is_empty();
     application.run(move |cx: &mut App| {
         perf::mark("code/mainAppReady");
+        if cfg!(target_os = "macos") {
+            join_on_appkit_quit(cx, exthost::wait_for_exits);
+        }
         workbench::accessibility::watch_assistive_apps(cx);
         #[cfg(target_os = "linux")]
         {
