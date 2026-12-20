@@ -161,7 +161,9 @@ pub(crate) fn guess_compositor() -> &'static str {
     }
 }
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -184,12 +186,22 @@ use languages::Languages;
 use theme::load_theme;
 use workbench::Workbench;
 
+fn release_instance_socket(socket: &Cell<Option<PathBuf>>) {
+    if let Some(path) = socket.take() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// extensionHostStarter.ts `onWillShutdown`: AppKit can terminate without returning from run.
-fn join_on_appkit_quit(cx: &App, reap: fn()) {
+fn join_on_appkit_quit(cx: &App, socket: Rc<Cell<Option<PathBuf>>>, reap: fn()) {
     cx.on_app_quit(move |cx| {
         cx.set_global(gpui::ShutdownTimeout(exthost::EXIT_BOUND + Duration::from_secs(1)));
         let pool = cx.background_executor().clone();
-        async move { pool.spawn(async move { reap() }).await }
+        let socket = socket.clone();
+        async move {
+            release_instance_socket(&socket);
+            pool.spawn(async move { reap() }).await
+        }
     }).detach();
 }
 
@@ -197,11 +209,18 @@ fn join_on_appkit_quit(cx: &App, reap: fn()) {
 fn appkit_shutdown_joins_the_host_reaper() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     static REAPED: AtomicBool = AtomicBool::new(false);
+    fn path() -> PathBuf { std::env::temp_dir().join(format!("rscode-quit-socket-{}", std::process::id())) }
+    std::fs::File::create_new(path()).unwrap();
+    let socket = Rc::new(Cell::new(Some(path())));
+    let on_quit = socket.clone();
     let cx = gpui::TestAppContext::single();
     cx.executor().allow_parking();
     let (send, completed) = std::sync::mpsc::channel();
     cx.update(move |cx| {
-        join_on_appkit_quit(cx, || REAPED.store(true, SeqCst));
+        join_on_appkit_quit(cx, on_quit, || {
+            std::fs::File::create_new(path()).unwrap();
+            REAPED.store(true, SeqCst);
+        });
         cx.on_app_quit(move |cx| {
             let delay = cx.background_executor().timer(gpui::SHUTDOWN_TIMEOUT * 2);
             let send = send.clone();
@@ -212,6 +231,8 @@ fn appkit_shutdown_joins_the_host_reaper() {
     cx.quit();
     assert!(REAPED.load(SeqCst));
     assert!(completed.try_recv().is_ok());
+    release_instance_socket(&socket);
+    std::fs::remove_file(path()).unwrap();
 }
 
 fn main() -> anyhow::Result<()> {
@@ -277,8 +298,8 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let launches = launch::listen(&socket);
-    #[cfg(unix)]
-    let listening = launches.is_some();
+    let owned_socket = Rc::new(Cell::new((cfg!(unix) && launches.is_some()).then_some(socket)));
+    let quit_socket = owned_socket.clone();
     let screenshot = flag_value("--screenshot").map(PathBuf::from);
     let screenshot_input = flag_value("--screenshot-input").unwrap_or_default();
     // Typed before the capture, as port/tools/reference/ref-screenshot types KEYS into the reference.
@@ -361,7 +382,7 @@ fn main() -> anyhow::Result<()> {
     application.run(move |cx: &mut App| {
         perf::mark("code/mainAppReady");
         if cfg!(target_os = "macos") {
-            join_on_appkit_quit(cx, exthost::wait_for_exits);
+            join_on_appkit_quit(cx, quit_socket, exthost::wait_for_exits);
         }
         workbench::accessibility::watch_assistive_apps(cx);
         #[cfg(target_os = "linux")]
@@ -420,10 +441,7 @@ fn main() -> anyhow::Result<()> {
     // extensionHostStarter.ts `onWillShutdown`: the windows are closed; the extension hosts get their grace time to run
     // `deactivate` and exit before the process does. A launch meanwhile starts an instance of its own (main.ts unlinks
     // the instance lockfile on shutdown too).
-    #[cfg(unix)]
-    if listening {
-        let _ = std::fs::remove_file(&socket);
-    }
+    release_instance_socket(&owned_socket);
     exthost::wait_for_exits();
     Ok(())
 }
