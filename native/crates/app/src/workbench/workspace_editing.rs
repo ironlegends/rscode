@@ -585,29 +585,33 @@ pub(super) async fn save_untitled_before_shutdown(workbench: &WeakEntity<Workben
     });
     let Ok(Some((untitled, user_data, answer))) = asked else { return false };
     let Ok((button, checked)) = answer.await else { return true };
-    if button != 2 && checked {
-        let _ = workbench.update(cx, |workbench, _| workbench.update_setting("window.confirmSaveUntitledWorkspace", json!(false)));
-    }
-    match button {
+    let can_close = match button {
         0 => {
             let Ok(picked) = workbench.update(cx, |workbench, cx| workbench.pick_new_workspace_path(cx)) else { return true };
-            let Ok(Some(target)) = picked.await else { return true };
-            let saved = workbench.update(cx, |workbench, cx| workbench.save_workspace_file_as(&untitled, &target, cx).map(|()| target));
-            if let Ok(Ok(target)) = saved {
-                let _ = workbench.update(cx, |workbench, _| {
-                    let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, &target, None);
+            let target = picked.await.ok().flatten();
+            if let Some(target) = &target {
+                let Ok(true) = workbench.update(cx, |workbench, cx| {
+                    if let Err(error) = workbench.save_workspace_file_as(&untitled, target, cx) {
+                        workbench.notify_error(error.to_string());
+                        return false;
+                    }
+                    let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, target, None);
                     crate::recently_opened::add(&mut workbench.shared_storage.lock().unwrap(), vec![entry]);
-                });
-                delete_untitled_workspace(&user_data, &untitled);
+                    true
+                }) else { return true };
             }
-            false
+            target.is_some()
         }
-        1 => {
-            delete_untitled_workspace(&user_data, &untitled);
-            false
-        }
-        _ => true,
+        1 => true,
+        _ => return true,
+    };
+    if checked {
+        let _ = workbench.update(cx, |workbench, _| workbench.update_setting("window.confirmSaveUntitledWorkspace", json!(false)));
     }
+    if can_close {
+        delete_untitled_workspace(&user_data, &untitled);
+    }
+    !can_close
 }
 
 /// workspacesManagementMainService.ts `createUntitledWorkspace`: `Workspaces/<Date.now() + random>/workspace.json`
