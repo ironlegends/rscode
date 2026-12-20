@@ -79,6 +79,51 @@ fn limited_workbench<'a>(name: &str, limit: usize, cx: &'a mut TestAppContext) -
     (dir, workbench, cx)
 }
 
+#[gpui::test]
+fn different_extension_details_stay_visible_in_both_groups(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("visible-extension-details", &[], cx);
+    for name in ["first", "second"] {
+        let location = dir.join(name);
+        std::fs::create_dir(&location).unwrap();
+        std::fs::write(location.join("README.md"), format!("# {name}")).unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            let id = format!("fixture.{name}");
+            let fixture = exthost::scan::ScannedExtension { id: id.clone(), location, description: json!({ "publisher": "fixture", "name": name, "version": "1.0.0" }).into() };
+            workbench.extensions_viewlet.installed.push(fixture);
+            let extension = workbench.find_extension(&id).unwrap();
+            workbench.open_extension_editor(extension, false, window, cx);
+        });
+        if name == "first" {
+            run(&workbench, "workbench.action.newGroupRight", cx);
+        }
+    }
+    let visible = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| {
+        let mut paths: Vec<_> = workbench.visible_extension_groups().into_iter().map(|(_, path)| path).collect();
+        paths.sort();
+        paths
+    });
+    let both = [PathBuf::from("fixture.first"), PathBuf::from("fixture.second")];
+    workbench.update(cx, |workbench, _| {
+        workbench.refresh_extension_editors();
+        assert_eq!(workbench.extension_editors.len(), 2, "refresh keeps the README in the unfocused group");
+    });
+    for group in ["workbench.action.focusFirstEditorGroup", "workbench.action.focusSecondEditorGroup"] {
+        run(&workbench, group, cx);
+        assert_eq!(visible(cx), both);
+    }
+    run(&workbench, "workbench.action.toggleMaximizeEditorGroup", cx);
+    assert_eq!(visible(cx), [PathBuf::from("fixture.second")]);
+    run(&workbench, "workbench.action.toggleMaximizeEditorGroup", cx);
+    assert_eq!(visible(cx), both);
+    run(&workbench, "workbench.action.toggleMaximizedPanel", cx);
+    assert!(visible(cx).is_empty());
+    run(&workbench, "workbench.action.toggleMaximizedPanel", cx);
+    assert_eq!(visible(cx), both);
+    run(&workbench, "workbench.action.closeActiveEditor", cx);
+    assert_eq!(visible(cx), [PathBuf::from("fixture.first")]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// rscode#1158: both showTextDocument and vscode.open pass preview: false as pinned: true, not sticky.
 #[gpui::test]
 fn the_editor_limit_applies_to_files_opened_by_extensions(cx: &mut TestAppContext) {
