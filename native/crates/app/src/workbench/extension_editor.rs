@@ -62,7 +62,6 @@ pub struct ExtensionEditor {
     webview_at_start: bool,
 }
 
-/// The page's `ListId::Page`: its scrollbar and its wheel.
 const EXTENSION_PAGE: &str = "extension-page";
 
 impl Workbench {
@@ -197,8 +196,7 @@ impl Workbench {
         }
         let mut visible = Vec::new();
         for group in groups {
-            let (tabs, active) = self.editors.group_tabs(group);
-            let Some(tab) = active.and_then(|index| tabs.get(index)) else { continue };
+            let Some(tab) = self.editors.group_active_tab(group) else { continue };
             let doc = tab.document();
             if doc.scheme == EXTENSION_EDITOR_SCHEME && !visible.iter().any(|(_, path)| *path == doc.path) {
                 visible.push((group, doc.path.clone()));
@@ -208,8 +206,7 @@ impl Workbench {
     }
 
     pub(super) fn extension_page_handle(&self, group: u32) -> ScrollHandle {
-        let (tabs, active) = self.editors.group_tabs(group);
-        active.and_then(|index| tabs.get(index)).and_then(|tab| {
+        self.editors.group_active_tab(group).and_then(|tab| {
             let doc = tab.document();
             self.extension_editors.iter().find(|editor| doc.is(EXTENSION_EDITOR_SCHEME, &editor.path)).map(|editor| editor.page.clone())
         }).unwrap_or_default()
@@ -264,14 +261,21 @@ impl Workbench {
 
     /// A webview event of an extension editor.
     pub(super) fn handle_extension_editor_event(&mut self, id: &str, channel: &str, data: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.extension_editors.iter().position(|editor| editor.webview.as_ref().is_some_and(|(_, view)| view.id() == id)) else { return };
-        let editor = &self.extension_editors[index];
-        let (group, view) = editor.webview.as_ref().expect("matched a mounted view");
-        let group = *group;
+        let Some((index, group, view)) = self.extension_editors.iter_mut().enumerate().find_map(|(index, editor)| {
+            let (group, view) = editor.webview.as_mut()?;
+            (view.id() == id).then_some((index, *group, view))
+        }) else { return };
         if channel == "webview-ready" {
-            self.extension_editors[index].webview.as_mut().unwrap().1.did_become_ready();
+            view.did_become_ready();
             return;
         }
+        let has_keyboard = matches!(channel, "did-focus" | "did-keydown") && view.has_keyboard();
+        self.handle_mounted_extension_editor_event((index, group, has_keyboard), channel, data, window, cx);
+    }
+
+    /// Input from a specific mounted view, once its native identity and keyboard state have been read.
+    pub(super) fn handle_mounted_extension_editor_event(&mut self, (index, group, has_keyboard): (usize, u32, bool), channel: &str, data: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = &self.extension_editors[index];
         if self.extension_editor_webview_covered() || !self.visible_extension_groups().iter().any(|(owner, path)| *owner == group && *path == editor.path) {
             return;
         }
@@ -281,7 +285,7 @@ impl Workbench {
                 self.open_extension_readme_link(&extension_id, data["uri"].as_str().unwrap_or_default(), window, cx);
             }
             "did-scroll" | "did-scroll-wheel" => self.handle_extension_readme_scroll(index, group, channel, data, window, cx),
-            "did-focus" | "did-keydown" if view.has_keyboard() => {
+            "did-focus" | "did-keydown" if has_keyboard => {
                 if self.editors.id != group {
                     self.activate_group(group);
                     self.editors_changed(cx);
@@ -938,7 +942,7 @@ mod tests {
                 let extension = workbench.find_extension("vscode.markdown-language-features").unwrap();
                 workbench.open_extension_editor(extension, false, window, cx);
                 for link in ["command:update.showCurrentReleaseNotes", "command:workbench.action.togglePanel"] {
-                    workbench.open_extension_readme_link("vscode.markdown-language-features", link, window, cx);
+                    workbench.handle_mounted_extension_editor_event((0, workbench.editors.id, false), "did-click-link", &json!({ "uri": link }), window, cx);
                 }
             });
             cx.run_until_parked();
@@ -1118,7 +1122,7 @@ mod tests {
     fn a_wheel_over_the_readme_scrolls_the_page_only_up_from_its_start(cx: &mut gpui::TestAppContext) {
         let (workbench, cx) = show_long_description(cx, 400.);
         let readme_wheel = |cx: &mut gpui::VisualTestContext, channel: &str, data: Value| {
-            workbench.update_in(cx, |workbench, window, cx| workbench.handle_extension_readme_scroll(0, workbench.editors.id, channel, &data, window, cx));
+            workbench.update_in(cx, |workbench, window, cx| workbench.handle_mounted_extension_editor_event((0, workbench.editors.id, false), channel, &data, window, cx));
             cx.run_until_parked();
             workbench.read_with(cx, |workbench, _| workbench.extension_editors[0].page.offset().y)
         };

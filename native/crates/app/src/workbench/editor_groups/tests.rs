@@ -4,12 +4,13 @@ use exthost::scan::scan_extension;
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
 
-use crate::editor::Position;
+use crate::editor::{MODAL_GROUP, Position};
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::load_theme;
 use crate::workbench::Workbench;
 use crate::workbench::part_navigation::FocusPart;
+use super::MAIN_PART;
 
 pub(in crate::workbench) fn workbench_with<'a>(name: &str, files: &[&str], cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<Workbench>, &'a mut VisualTestContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
@@ -107,16 +108,32 @@ fn different_extension_details_stay_visible_in_both_groups(cx: &mut TestAppConte
         workbench.refresh_extension_editors();
         assert_eq!(workbench.extension_editors.len(), 2, "refresh keeps the README in the unfocused group");
     });
-    for group in ["workbench.action.focusFirstEditorGroup", "workbench.action.focusSecondEditorGroup"] {
-        run(&workbench, group, cx);
-        assert_eq!(visible(cx), both);
-    }
+    let groups = workbench.read_with(cx, |workbench, _| workbench.part_groups(MAIN_PART));
+    let (first, second) = (groups[0], groups[1]);
+    let focus = |source, group, keyboard, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| workbench.handle_mounted_extension_editor_event((source, group, keyboard), "did-focus", &json!(null), window, cx));
+        workbench.read_with(cx, |workbench, _| workbench.editors.id)
+    };
+    assert_eq!(visible(cx), both);
+    assert_eq!(focus(0, first, false, cx), second, "an unfocused native view cannot take the group");
+    assert_eq!(focus(1, first, true, cx), second, "another view cannot take this group's identity");
+    assert_eq!(focus(0, first, true, cx), first);
+    assert_eq!(visible(cx), both);
+    assert_eq!(focus(1, second, true, cx), second);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.skip_dialogs = false;
+        workbench.open_settings_editor(None, None, window, cx);
+    });
+    assert_eq!(focus(0, first, true, cx), MODAL_GROUP, "a view covered by the modal cannot take the group");
+    workbench.update_in(cx, |workbench, window, cx| workbench.close_modal_group(window, cx));
     run(&workbench, "workbench.action.toggleMaximizeEditorGroup", cx);
     assert_eq!(visible(cx), [PathBuf::from("fixture.second")]);
+    assert_eq!(focus(0, first, true, cx), second, "a hidden view cannot take the group");
     run(&workbench, "workbench.action.toggleMaximizeEditorGroup", cx);
     assert_eq!(visible(cx), both);
     run(&workbench, "workbench.action.toggleMaximizedPanel", cx);
     assert!(visible(cx).is_empty());
+    assert_eq!(focus(0, first, true, cx), second, "no editor view can take focus while the editor part is hidden");
     run(&workbench, "workbench.action.toggleMaximizedPanel", cx);
     assert_eq!(visible(cx), both);
     run(&workbench, "workbench.action.closeActiveEditor", cx);
