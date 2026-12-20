@@ -18,6 +18,7 @@ use super::Workbench;
 use super::extension_features::{self, ColumnWidths, FeatureData};
 use super::list_scroll::ListId;
 use super::opener::{OpenOptions, Target};
+use super::text_selection::TextSurface;
 use crate::editor::TextDocument;
 use crate::extensions_model::Extension;
 use crate::webview::{self, Webview};
@@ -151,6 +152,9 @@ impl Workbench {
             let text = fetch.await;
             let _ = workbench.update(cx, |workbench, cx| {
                 let Some(editor) = workbench.extension_editors.iter_mut().find(|editor| editor.path == path) else { return };
+                if editor.tab == tab && workbench.editors.pane_editor().is_some_and(|pane| pane.document().is(EXTENSION_EDITOR_SCHEME, &path)) {
+                    workbench.text_selection.retain_extension_selection(None);
+                }
                 match tab {
                     Tab::Details => editor.readme = Some(text),
                     _ => editor.changelog = Some(text),
@@ -163,6 +167,7 @@ impl Workbench {
     }
 
     fn switch_extension_tab(&mut self, path: &Path, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.text_selection.retain_extension_selection(None);
         if let Some(editor) = self.extension_editors.iter_mut().find(|editor| editor.path == path) {
             editor.tab = tab;
             editor.webview = None;
@@ -280,6 +285,9 @@ impl Workbench {
     pub(super) fn extension_editor_body(&self, path: &Path, window: &Window, cx: &mut Context<Self>) -> Div {
         let Some(editor) = self.extension_editors.iter().find(|editor| editor.path == path) else { return div().flex_1() };
         let Some(extension) = self.editor_extension(editor) else { return div().flex_1() };
+        let surface = self.extension_text_surface();
+        self.text_selection.begin(surface);
+        let header = self.extension_editor_header(&extension, cx).relative().child(super::panel::size_tracker(editor.header_bounds.clone()));
         let manifest = extension.local.as_ref().map(|local| local.description.clone());
         let has_changelog = extension.local.as_ref().is_some_and(|local| local_markdown_path(&local.location, "changelog").is_some()) || extension.gallery.as_ref().is_some_and(|gallery| gallery.changelog.is_some());
         let mut tabs = vec![(Tab::Details, localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#details"), "Details"))];
@@ -305,9 +313,8 @@ impl Workbench {
             .map(|body| if scrolls { body.flex_none().h(page_height) } else { body.flex_1() })
             .child(self.extension_navbar(path, editor.tab, &tabs, cx))
             .child(div().flex_1().min_h_0().flex().child(content));
-        let header = self.extension_editor_header(&extension, cx).relative().child(super::panel::size_tracker(editor.header_bounds.clone()));
         let page = div().id(EXTENSION_PAGE).flex_1().min_h_0().flex().flex_col().overflow_hidden().track_scroll(&editor.page).mx(px(16.)).child(header).child(body);
-        div()
+        let root = div()
             .debug_selector(|| "extension-editor-page".into())
             .flex_1()
             .min_h_0()
@@ -317,7 +324,18 @@ impl Workbench {
             .child(self.extension_page_wheel(cx))
             .child(super::panel::size_tracker(editor.page_bounds.clone()))
             .child(page)
-            .child(self.page_scroll_layer(EXTENSION_PAGE, &editor.page, cx))
+            .child(self.page_scroll_layer(EXTENSION_PAGE, &editor.page, cx));
+        self.text_selection_root(surface, root, cx)
+    }
+
+    fn extension_text_surface(&self) -> TextSurface {
+        TextSurface::Extension(self.editors.id, self.editors.pane_editor().expect("extension editor is drawn in a pane").model_id)
+    }
+
+    fn extension_selectable(&self, element: Div, text: impl Into<gpui::SharedString>, separator: &'static str) -> Div {
+        let text = text.into();
+        let styled = gpui::StyledText::new(text.clone());
+        element.relative().cursor_text().child(self.selectable_text(self.extension_text_surface(), styled.layout(), text, separator)).child(styled)
     }
 
     /// extensionEditor.ts `scrollsPageDown`: scrolling down scrolls the header out of view before what is under the
@@ -346,13 +364,14 @@ impl Workbench {
 
     fn extension_editor_header(&self, extension: &Extension, cx: &mut Context<Self>) -> Div {
         let description_color = self.foreground_or("foreground");
+        let mut title = div().flex().items_center().child(self.extension_selectable(div().text_size(px(26.)).line_height(px(30.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap(), extension.display_name().to_owned(), "\n"));
         let mut subtitle = div().pt(px(6.)).line_height(px(20.)).flex().flex_wrap().items_center();
         let entry = |content: Div, last: bool| {
             content.when(!last, |content| content.border_r_1().border_color(gpui::rgba(0x808080b3)).mr(px(14.)).pr(px(14.)))
         };
         let install_count = extension.install_count().filter(|count| *count > 0.);
         let rating = extension.rating().filter(|_| extension.gallery.is_some());
-        subtitle = subtitle.child(entry(div().child(extension.publisher_display_name().to_owned()), install_count.is_none() && rating.is_none()));
+        subtitle = subtitle.child(entry(self.extension_selectable(div(), extension.publisher_display_name().to_owned(), "\n"), install_count.is_none() && rating.is_none()));
         if let Some(count) = install_count {
             subtitle = subtitle.child(entry(div().flex().items_center().child(self.icon("cloud-download", 16., 16., description_color)).child(div().ml(px(6.)).child(group_thousands(count as u64))), rating.is_none()));
         }
@@ -419,7 +438,6 @@ impl Workbench {
                 }),
             ));
         }
-        let mut title = div().flex().items_center().child(div().text_size(px(26.)).line_height(px(30.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(extension.display_name().to_owned()));
         if extension.is_builtin() {
             title = title.child(div().ml(px(10.)).text_size(px(10.)).italic().child(localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#builtin"), "Built-in").into_owned()));
         }
@@ -436,7 +454,7 @@ impl Workbench {
             .overflow_hidden()
             .text_size(px(14.))
             .child(self.extension_icon(extension, 128.))
-            .child(div().pl(px(12.)).overflow_hidden().child(title).child(subtitle).child(div().mt(px(10.)).child(extension.description().to_owned())).child(actions))
+            .child(div().pl(px(12.)).overflow_hidden().child(title).child(subtitle).child(self.extension_selectable(div().mt(px(10.)).debug_selector(|| "extension-description".into()), extension.description().to_owned(), "\n")).child(actions))
     }
 
     /// The navbar: 36px, the tabs in panel title colors, the checked one underlined.
@@ -481,7 +499,7 @@ impl Workbench {
     /// A markdown tab: the webview placed over an empty box, or the no-content text.
     fn extension_markdown_area(&self, webview: Option<&Webview>, markdown: &Markdown, no_content: &str) -> Div {
         if let Some(Err(())) = markdown {
-            return div().flex_1().child(div().ml(px(20.)).mt(px(13.)).child(no_content.to_owned()));
+            return div().flex_1().child(self.extension_selectable(div().ml(px(20.)).mt(px(13.)).debug_selector(|| "extension-markdown-fallback".into()), no_content.to_owned(), "\n"));
         }
         // `place` unhides the view: a covered one stays hidden.
         let view = webview.filter(|_| !self.extension_editor_webview_covered()).map(Webview::view);
@@ -505,9 +523,10 @@ impl Workbench {
         let rows = |title: &str, entries: Vec<(std::borrow::Cow<'static, str>, String, bool)>| {
             let mut info = div().flex().flex_col();
             for (index, (name, value, code)) in entries.into_iter().enumerate() {
-                let value = if code { div().font_family("Menlo").child(value) } else { div().child(value) };
+                let name = self.extension_selectable(div().w(gpui::relative(0.4)).overflow_hidden().text_ellipsis(), name.into_owned(), "\n");
+                let value = self.extension_selectable(div().when(code, |value| value.font_family("Menlo")).debug_selector(|| format!("extension-info-{index}")), value, "\t");
                 info = info.child(
-                    div().text_size(px(11.7)).flex().gap(px(6.)).px(px(4.)).py(px(2.)).when(index % 2 == 0, |row| row.bg(gpui::rgba(0x8282820a))).child(div().w(gpui::relative(0.4)).overflow_hidden().text_ellipsis().child(name.into_owned())).child(div().flex_1().min_w_0().child(value)),
+                    div().text_size(px(11.7)).flex().gap(px(6.)).px(px(4.)).py(px(2.)).when(index % 2 == 0, |row| row.bg(gpui::rgba(0x8282820a))).child(name).child(div().flex_1().min_w_0().child(value)),
                 );
             }
             div().child(div().text_size(px(15.6)).pb(px(12.)).child(title.to_owned())).child(info)
@@ -1002,6 +1021,34 @@ mod tests {
         });
         cx.run_until_parked();
         (workbench, cx)
+    }
+
+    #[gpui::test]
+    fn extension_details_copy_the_selected_text(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = show_long_description(cx, 1800.);
+        workbench.update_in(cx, |workbench, _, cx| {
+            std::sync::Arc::make_mut(&mut workbench.extensions_viewlet.installed[0].description)["description"] = json!("A synthetic description.");
+            workbench.extension_editors[0].readme = Some(Err(()));
+            workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), Path::new(env!("VSCODE_SRC")).join("no-user-keybindings.json"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for (selector, expected) in [("extension-description", "A synthetic description."), ("extension-info-0", "vscode.markdown-language-features"), ("extension-markdown-fallback", "No README available.")] {
+            let bounds = cx.debug_bounds(selector).expect("the text is visible");
+            let start = bounds.origin + point(px(0.5), px(2.));
+            let end = bounds.bottom_right() - point(px(1.), px(2.));
+            let none = gpui::Modifiers::none();
+            cx.simulate_mouse_down(start, MouseButton::Left, none);
+            cx.simulate_mouse_move(end, MouseButton::Left, none);
+            cx.simulate_mouse_up(end, MouseButton::Left, none);
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" });
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(expected), "{selector}");
+        }
+        workbench.update_in(cx, |workbench, window, cx| {
+            let path = workbench.extension_editors[0].path.clone();
+            workbench.switch_extension_tab(&path, Tab::Features, window, cx);
+            assert!(workbench.text_selection.to_text().is_empty());
+        });
     }
 
     /// A wheel near the bottom right of the page: over the side panel of the Details tab, or the header that hides it.

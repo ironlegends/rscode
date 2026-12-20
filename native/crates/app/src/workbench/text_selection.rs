@@ -1,5 +1,5 @@
 //! The browser's text selection over text drawn with `user-select: text`: the Test Results markdown message and the
-//! Debug Console (repl.css). One selection per window, as the browser's; each surface keeps its own texts, so a part
+//! Debug Console (repl.css) and the Extension Editor. One selection per window, as the browser's; each surface keeps its own texts, so a part
 //! that redraws alone (part_view.rs) replaces only its own.
 
 use std::cell::{Cell, RefCell};
@@ -10,7 +10,14 @@ use gpui::{Bounds, Context, InteractiveElement, MouseButton, MouseDownEvent, Mou
 use super::Workbench;
 
 /// A surface whose texts can be selected.
-pub(super) type TextSurface = &'static str;
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum TextSurface {
+    #[default]
+    None,
+    Console,
+    TestResults,
+    Extension(u32, u32),
+}
 
 /// The texts of each surface in document order as last drawn, and the selection's surface, anchor and head as
 /// (text, byte offset).
@@ -51,11 +58,30 @@ impl TextSelection {
         }
     }
 
+    pub(super) fn retain_extension_selection(&mut self, surface: Option<TextSurface>) {
+        if matches!(self.surface, TextSurface::Extension(..)) && Some(self.surface) != surface {
+            self.head = self.anchor;
+            self.selecting = false;
+            self.surface = TextSurface::default();
+        }
+    }
+
+    pub(super) fn extension_editors_changed(&mut self, editors: &crate::editor::EditorGroup) {
+        self.retain_extension_selection(editors.pane_editor().map(|editor| TextSurface::Extension(editors.id, editor.model_id)));
+        self.surfaces.get_mut().retain(|(surface, _)| match *surface {
+            TextSurface::Extension(group, _) => group == editors.id || editors.group(group).is_some(),
+            _ => true,
+        });
+    }
+
     /// Starts drawing `surface` again: its texts are the ones taken from here on.
     pub(super) fn begin(&self, surface: TextSurface) {
         let mut surfaces = self.surfaces.borrow_mut();
-        match surfaces.iter_mut().find(|(drawn, _)| *drawn == surface) {
-            Some((_, texts)) => texts.clear(),
+        match surfaces.iter_mut().find(|(drawn, _)| *drawn == surface || matches!((*drawn, surface), (TextSurface::Extension(a, _), TextSurface::Extension(b, _)) if a == b)) {
+            Some((drawn, texts)) => {
+                *drawn = surface;
+                texts.clear();
+            }
             None => surfaces.push((surface, Vec::new())),
         }
     }
@@ -68,22 +94,23 @@ impl TextSelection {
 
     /// The selected text: each text after the separator it takes.
     pub(super) fn to_text(&self) -> String {
-        let mut selected = String::new();
         if self.is_collapsed() {
-            return selected;
+            return String::new();
         }
         let (start, end) = self.ordered();
         self.with_texts(self.surface, |texts| {
+            let mut selected = String::new();
             for (index, text) in texts.iter().enumerate().take(end.0 + 1).skip(start.0) {
                 let from = if index == start.0 { start.1 } else { 0 };
                 let to = if index == end.0 { end.1 } else { text.text.len() };
                 if index > start.0 {
                     selected.push_str(text.separator);
                 }
-                selected.push_str(&text.text[from..to]);
+                let Some(value) = text.text.get(from..to) else { return String::new() };
+                selected.push_str(value);
             }
-        });
-        selected
+            selected
+        })
     }
 }
 
@@ -117,8 +144,11 @@ impl Workbench {
         .absolute()
         .size_0();
         root.child(drag)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, event: &MouseDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                 workbench.press_text_selection(surface, event.position, event.click_count, event.modifiers.shift, cx);
+                if matches!(surface, TextSurface::Extension(..)) && workbench.text_selection.selecting {
+                    window.blur(cx);
+                }
             }))
             .on_mouse_down_out(cx.listener(move |workbench, _: &MouseDownEvent, _, cx| {
                 // A press in a context menu opened on the text keeps the selection, as the browser's native menu does.
@@ -131,7 +161,12 @@ impl Workbench {
     }
 
     fn press_text_selection(&mut self, surface: TextSurface, position: Point<Pixels>, click_count: usize, shift: bool, cx: &mut Context<Self>) {
-        let Some(at) = self.text_selection_at(surface, position) else { return };
+        let Some(at) = self.text_selection_at(surface, position, matches!(surface, TextSurface::Extension(..))) else {
+            self.text_selection.collapse_in(surface);
+            self.text_selection.selecting = false;
+            cx.notify();
+            return;
+        };
         let same_surface = self.text_selection.surface == surface;
         let (anchor, head) = self.text_selection.with_texts(surface, |texts| {
             let text = &texts[at.0].text;
@@ -151,13 +186,13 @@ impl Workbench {
     }
 
     fn move_text_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(at) = self.text_selection_at(self.text_selection.surface, position).filter(|at| *at != self.text_selection.head) else { return };
+        let Some(at) = self.text_selection_at(self.text_selection.surface, position, false).filter(|at| *at != self.text_selection.head) else { return };
         self.text_selection.head = at;
         cx.notify();
     }
 
     /// The text and the character boundary at `position`: the drawn text nearest to it, vertically first.
-    fn text_selection_at(&self, surface: TextSurface, position: Point<Pixels>) -> Option<(usize, usize)> {
+    fn text_selection_at(&self, surface: TextSurface, position: Point<Pixels>, require_hit: bool) -> Option<(usize, usize)> {
         let distance = |bounds: Bounds<Pixels>| {
             let away = |low: Pixels, high: Pixels, at: Pixels| (low - at).max(at - high).max(px(0.));
             (away(bounds.top(), bounds.bottom(), position.y), away(bounds.left(), bounds.right(), position.x))
@@ -170,7 +205,8 @@ impl Workbench {
                     nearest = Some((index, distance(bounds)));
                 }
             }
-            let (index, _) = nearest?;
+            let (index, distance) = nearest?;
+            if require_hit && distance != (px(0.), px(0.)) { return None; }
             Some((index, closest_index(&texts[index].layout, position)))
         })
     }
@@ -193,13 +229,19 @@ impl Workbench {
         };
         let layout = layout.clone();
         canvas(
-            move |drawn, _, _| bounds.set(Some(drawn)),
+            move |drawn, window, _| {
+                let drawn = if matches!(surface, TextSurface::Extension(..)) { drawn.intersect(&window.content_mask().bounds) } else { drawn };
+                if drawn.size.width > px(0.) && drawn.size.height > px(0.) {
+                    bounds.set(Some(drawn));
+                }
+            },
             move |_, _, window, _| {
                 if !painted {
                     return;
                 }
                 let from = if index == start.0 { start.1 } else { 0 };
                 let to = if index == end.0 { end.1 } else { layout.len() };
+                if layout.text().get(from..to).is_none() { return; }
                 for row in text_rows(&layout, from..to) {
                     window.paint_quad(gpui::fill(row, color));
                 }
