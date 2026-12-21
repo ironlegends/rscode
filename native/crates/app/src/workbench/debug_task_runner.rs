@@ -1,7 +1,9 @@
 //! debugTaskRunner.ts: the tasks around a debug session (`preLaunchTask`, `postDebugTask`), the prompts after a
 //! failed task and the notification for a slow one.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use config::workspace::local_folder_key;
@@ -157,11 +159,12 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     if !trusted {
         return Ok(None);
     }
+    let cancel_pending = Rc::new(Cell::new(false));
     let (wait, mut cancelled) = on_workbench(this, cx, |workbench, window, cx| {
         let (cancel, cancelled) = oneshot::channel();
         workbench.debug.task_cancels.retain(|cancel| !cancel.is_canceled());
         workbench.debug.task_cancels.push(cancel);
-        (workbench.run_task_for_debug(task.clone(), window, cx), cancelled)
+        (workbench.run_task_for_debug(task.clone(), cancel_pending.clone(), window, cx), cancelled)
     })?;
     let mut done = async move {
         match wait {
@@ -185,6 +188,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     let mut slow_choice: Fuse<oneshot::Receiver<Result<Value, Value>>> = Fuse::terminated();
     let mut slow_notification = None;
     let terminate = |this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, configure: bool| {
+        cancel_pending.set(true);
         on_workbench(this, cx, |workbench, window, cx| {
             workbench.terminate_task(&task, window, cx);
             if configure {
