@@ -386,7 +386,7 @@ mod tests {
         let configure = |folder| Task { configures: true, definition: provided.definition.clone(), ..task(folder) };
         let merged = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo")], vec![provided]);
         assert_eq!(scoped(&merged).as_deref(), Some("bravo"));
-        assert_eq!(merged[0].workspace_folder.as_deref(), Some(Path::new("bravo")));
+        assert_eq!(merged[0].workspace_folder.as_deref(), Some(Path::new("alpha")), "choosing Bravo does not change the default execution folder");
         let decision = |folder| task_error_choice_key("Missing build", &reference, Some(Path::new(folder)));
         assert_ne!(decision("alpha"), decision("bravo"));
         assert_ne!(decision("bravo"), task_error_choice_key("Missing build", &reference, None));
