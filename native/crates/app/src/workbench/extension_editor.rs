@@ -219,6 +219,7 @@ impl Workbench {
         }
         let visible = self.visible_extension_groups();
         let covered = self.extension_editor_webview_covered();
+        let gpui_focused = window.focused(cx).is_some();
         let styles = self.extension_markdown_styles();
         let tokens_css = self.tokens_css();
         let theme_styles = self.webview_theme_styles();
@@ -242,6 +243,8 @@ impl Workbench {
                 *owner = *group;
                 if covered {
                     webview.hide();
+                } else if gpui_focused {
+                    webview.release_keyboard();
                 }
                 continue;
             }
