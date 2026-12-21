@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use config::workspace::local_folder_key;
 use serde_json::{Map, Value, json};
 
 use super::definitions::{TaskDefinition, create_task_identifier};
@@ -114,7 +115,10 @@ impl Task {
             depends_on: Vec::new(),
             depends_in_sequence: false,
             run_options: dto["runOptions"].clone(),
-            workspace_folder: workspace_folder.map(Path::to_path_buf),
+            workspace_folder: match &source["scope"] {
+                scope @ Value::Object(_) => crate::debug::configuration_folder(scope),
+                _ => workspace_folder.map(Path::to_path_buf),
+            },
             from_workspace_file: false,
             configures: false,
         })
@@ -160,6 +164,9 @@ impl Task {
     /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
     pub fn configures_task(&self, provided: &Task) -> bool {
         self.configures && self.definition["_key"] == provided.definition["_key"]
+            && (!provided.source["scope"].is_object() || (!self.from_workspace_file && !self.is_user()
+                && self.workspace_folder.as_deref().zip(provided.workspace_folder.as_deref())
+                    .is_some_and(|(configured, provided)| local_folder_key(configured) == local_folder_key(provided))))
     }
 }
 

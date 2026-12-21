@@ -1054,7 +1054,7 @@ pub(super) fn find_task_in<'a>(mut tasks: impl Iterator<Item = &'a Task> + Clone
 }
 
 /// `_getGroupedTasks`: configured tasks replace the provided tasks they configure; the rest stay.
-fn merge_tasks(configured: Vec<Task>, provided: Vec<Task>) -> Vec<Task> {
+pub(super) fn merge_tasks(configured: Vec<Task>, provided: Vec<Task>) -> Vec<Task> {
     let mut result: Vec<Task> = Vec::new();
     for task in &provided {
         match configured.iter().find(|configuration| configuration.configures_task(task)) {

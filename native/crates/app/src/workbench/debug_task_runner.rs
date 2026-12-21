@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use config::workspace::local_folder_key;
 use futures::channel::oneshot;
 use futures::{FutureExt, future::Fuse, select_biased};
 use gpui::{AsyncWindowContext, PromptLevel, WeakEntity};
@@ -235,8 +236,6 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
 
 /// Match the launch folder before the shared workspace-file or user tasks, never a sibling folder.
 fn find_debug_task(tasks: &[Task], reference: &Value, folder: Option<&Path>) -> Option<Task> {
-    use config::workspace::local_folder_key;
-
     let Some(folder) = folder else { return find_task(tasks, reference) };
     let folder = local_folder_key(folder);
     let in_folder = |path: &Path| local_folder_key(path) == folder;
@@ -363,6 +362,17 @@ mod tests {
         assert_eq!((scoped(&tasks), scoped(&elsewhere[..2]), scoped(&elsewhere[..3]), scoped(&elsewhere)), (Some("bravo".into()), None, Some("user".into()), Some("shared".into())));
         assert_eq!(find_debug_task(&tasks, &reference, Some(Path::new("BRAVO"))).is_some(), !cfg!(target_os = "linux"));
         assert_eq!(find_debug_task(&tasks, &reference, None).unwrap().id, "alpha");
+
+        let dto = json!({
+            "name": "build", "definition": { "type": "fixture" },
+            "source": { "extensionId": "fixture.tasks", "scope": { "scheme": "file", "path": "bravo" } },
+            "execution": { "commandLine": "echo fixture" }
+        });
+        let provided = Task::from_dto(&dto, None, Some(Path::new("alpha"))).unwrap();
+        let configure = |folder| Task { configures: true, definition: provided.definition.clone(), ..task(folder) };
+        let merged = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo")], vec![provided]);
+        assert_eq!(scoped(&merged).as_deref(), Some("bravo"));
+        assert_eq!(merged[0].workspace_folder.as_deref(), Some(Path::new("bravo")));
     }
 
     #[gpui::test]
