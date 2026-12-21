@@ -287,12 +287,13 @@ async fn before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReas
     if reason == ShutdownReason::Close && !confirm_before_close(workbench, keyboard, cx).await {
         return true;
     }
-    if super::workspace_editing::save_untitled_before_shutdown(workbench, reason, cx).await {
-        return true;
-    }
+    let Ok(discard) = super::workspace_editing::save_untitled_before_shutdown(workbench, reason, cx).await else { return true };
     let _ = workbench.update(cx, |workbench, cx| workbench.suspend_backups(true, cx));
     let veto = backup_tracker_before_shutdown(workbench, reason, cx).await;
-    let _ = workbench.update(cx, |workbench, cx| workbench.suspend_backups(false, cx));
+    let _ = workbench.update(cx, |workbench, cx| {
+        workbench.suspend_backups(false, cx);
+        if !veto && let Some(discard) = discard { discard(workbench); }
+    });
     veto
 }
 

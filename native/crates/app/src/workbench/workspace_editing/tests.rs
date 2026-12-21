@@ -233,26 +233,44 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     let stored = storage::Storage::open(&user_data.join("User/workspaceStorage").join(&id).join("state.vscdb"));
     assert_eq!(stored.get("memento/sample"), Some("kept"), "the workspace storage moved with its data");
 
-    workbench.update_in(cx, |workbench, window, cx| {
-        workbench.skip_dialogs = false;
-        let _ = workbench.execute_command("workbench.action.closeWindow", vec![], window, cx);
-    });
-    cx.run_until_parked();
-    workbench.update(cx, |workbench, cx| {
-        workbench.dialogs[0].checked = true;
-        workbench.close_custom_dialog(0, cx);
-    });
-    cx.run_until_parked();
-    #[cfg(debug_assertions)]
-    assert!(cx.debug_bounds("notification-toasts").is_none());
-    cx.simulate_new_path_selection(|_| Some(user_data.join("User/settings.json/saved.code-workspace")));
-    cx.run_until_parked();
-    assert_eq!(cx.windows().len(), 1, "a failed workspace save must not close the window");
+    let close = |button, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.skip_dialogs = false;
+            let _ = workbench.execute_command("workbench.action.closeWindow", vec![], window, cx);
+        });
+        cx.run_until_parked();
+        workbench.update(cx, |workbench, cx| {
+            workbench.dialogs[0].checked = true;
+            workbench.close_custom_dialog(button, cx);
+        });
+        cx.run_until_parked();
+    };
+    let discard = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.setting("window.confirmSaveUntitledWorkspace"));
+    for target in [None, Some(user_data.join("User/settings.json/saved.code-workspace"))] {
+        close(0, cx);
+        #[cfg(debug_assertions)]
+        assert!(cx.debug_bounds("notification-toasts").is_none());
+        cx.simulate_new_path_selection(|_| target);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        assert_ne!(discard(cx), json!(false));
+    }
     #[cfg(debug_assertions)]
     assert!(cx.debug_bounds("notification-toasts").is_some(), "the write error must be drawn");
+    assert!(workbench.read_with(cx, |w, _| w.notifications.model.items.iter().any(|item| item.severity == crate::notifications::Severity::Error)));
+    let dirty = dir.join("a/dirty.txt");
+    std::fs::write(&dirty, "a").unwrap();
+    workbench.update_in(cx, |w, window, cx| {
+        w.update_setting("files.hotExit", json!("off"));
+        w.open_file(dirty, true, window, cx);
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, window, cx| _ = w.execute_command("type", vec![json!({ "text": "x" })], window, cx));
+    close(1, cx); // Don't Save the workspace, then cancel at the dirty-editor prompt.
+    workbench.update(cx, |w, cx| w.close_custom_dialog(2, cx));
+    cx.run_until_parked();
     assert_eq!(Workspace::open(untitled.clone()).folders.len(), 2);
-    assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().any(|item| item.severity == crate::notifications::Severity::Error)));
-    assert_ne!(workbench.read_with(cx, |workbench, _| workbench.setting("window.confirmSaveUntitledWorkspace")), json!(false));
+    assert_ne!(discard(cx), json!(false));
 
     let target = dir.join("saved.code-workspace");
     workbench.update_in(cx, |workbench, window, cx| workbench.save_workspace_as(target.clone(), window, cx));

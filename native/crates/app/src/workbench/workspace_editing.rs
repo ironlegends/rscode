@@ -566,53 +566,50 @@ impl Workbench {
 }
 
 /// NativeWorkspaceEditingService `saveUntitledBeforeShutdown`: closing or leaving an untitled workspace asks to save
-/// it (`window.confirmSaveUntitledWorkspace`); true vetoes.
-pub(super) async fn save_untitled_before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReason, cx: &mut AsyncWindowContext) -> bool {
+/// it. A veto keeps the file; otherwise the caller discards it only after every other participant agrees.
+pub(super) async fn save_untitled_before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReason, cx: &mut AsyncWindowContext) -> Result<Option<impl FnOnce(&mut Workbench) + use<>>, ()> {
     if reason != ShutdownReason::Load && reason != ShutdownReason::Close {
-        return false;
+        return Ok(None);
     }
     let asked = workbench.update_in(cx, |workbench, window, cx| {
         let file = workbench.workspace().and_then(|workspace| workspace.file.clone())?;
         let user_data = cx.global::<crate::AppState>().user_data.clone();
         let untitled = Some(file).filter(|file| is_own_untitled_workspace(&user_data, file))?;
         if workbench.settings.lock().unwrap().get_value(Some("window.confirmSaveUntitledWorkspace"), &Overrides::default()) == Some(json!(false)) {
-            delete_untitled_workspace(&user_data, &untitled);
-            return None;
+            return Some((untitled, user_data, None));
         }
         let message = &crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#saveWorkspaceMessage"), "Do you want to save your workspace configuration as a file?");
         let answer = dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Warning, message, Some(&crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#saveWorkspaceDetail"), "Save your workspace if you plan to open it again.")), &[&crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#save"), "&&Save"), &crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#doNotSave"), "Do&&n't Save"), &crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], Some(&crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#doNotAskAgain"), "Always discard untitled workspaces without asking")), cx);
-        Some((untitled, user_data, answer))
+        Some((untitled, user_data, Some(answer)))
     });
-    let Ok(Some((untitled, user_data, answer))) = asked else { return false };
-    let Ok((button, checked)) = answer.await else { return true };
-    let can_close = match button {
-        0 => {
-            let Ok(picked) = workbench.update(cx, |workbench, cx| workbench.pick_new_workspace_path(cx)) else { return true };
-            let target = picked.await.ok().flatten();
-            if let Some(target) = &target {
-                let Ok(true) = workbench.update(cx, |workbench, cx| {
-                    if let Err(error) = workbench.save_workspace_file_as(&untitled, target, cx) {
-                        workbench.notify_error(error.to_string());
-                        cx.notify();
-                        return false;
-                    }
-                    let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, target, None);
-                    crate::recently_opened::add(&mut workbench.shared_storage.lock().unwrap(), vec![entry]);
-                    true
-                }) else { return true };
-            }
-            target.is_some()
-        }
-        1 => true,
-        _ => return true,
+    let Some((untitled, user_data, answer)) = asked.map_err(|_| ())? else { return Ok(None) };
+    let (button, checked) = match answer {
+        Some(answer) => answer.await.map_err(|_| ())?,
+        None => (1, false), // Always discard is already enabled.
     };
-    if checked {
-        let _ = workbench.update(cx, |workbench, _| workbench.update_setting("window.confirmSaveUntitledWorkspace", json!(false)));
+    match button {
+        0 => {
+            let picked = workbench.update(cx, |workbench, cx| workbench.pick_new_workspace_path(cx)).map_err(|_| ())?;
+            let target = picked.await.ok().flatten().ok_or(())?;
+            workbench.update(cx, |workbench, cx| {
+                workbench.save_workspace_file_as(&untitled, &target, cx).map_err(|error| {
+                    workbench.notify_error(error.to_string());
+                    cx.notify();
+                })?;
+                let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, &target, None);
+                crate::recently_opened::add(&mut workbench.shared_storage.lock().unwrap(), vec![entry]);
+                Ok(())
+            }).map_err(|_| ())??;
+        }
+        1 => {}
+        _ => return Err(()),
     }
-    if can_close {
+    Ok(Some(move |workbench: &mut Workbench| {
+        if checked {
+            workbench.update_setting("window.confirmSaveUntitledWorkspace", json!(false));
+        }
         delete_untitled_workspace(&user_data, &untitled);
-    }
-    !can_close
+    }))
 }
 
 /// workspacesManagementMainService.ts `createUntitledWorkspace`: `Workspaces/<Date.now() + random>/workspace.json`
