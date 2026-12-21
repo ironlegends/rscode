@@ -140,7 +140,7 @@ impl ColorThemeEntry {
         let (mut semantic_rules, mut file_semantic_highlighting) = (Vec::new(), false);
         match &self.zed_theme {
             Some(name) => read_zed_colors(&self.path, name, &mut colors, &mut token_colors)?,
-            None => read_colors(&self.path, &mut colors, &mut token_colors, &mut semantic_rules, &mut file_semantic_highlighting)?,
+            None => read_colors(&self.path, &mut colors, &mut token_colors, &mut semantic_rules, &mut file_semantic_highlighting, 0)?,
         }
         let semantic = SemanticTheme::new(TokenClassificationRegistry::new(), self.kind, semantic_rules.clone(), Vec::new(), &[]);
         let mut theme = Theme {
@@ -228,14 +228,16 @@ pub fn load_theme(extensions: &[ScannedExtension], settings_id: &str) -> anyhow:
 
 /// `_loadColorTheme`: merges the included file first, so the including theme wins; a file that is not `.json` is a
 /// TextMate theme.
-fn read_colors(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>, semantic_rules: &mut Vec<SemanticTokenRule>, semantic_highlighting: &mut bool) -> anyhow::Result<()> {
+fn read_colors(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>, semantic_rules: &mut Vec<SemanticTokenRule>, semantic_highlighting: &mut bool, include_depth: usize) -> anyhow::Result<()> {
+    // Regular themes compose a few files; bound recursive stack use before probing other candidates.
+    anyhow::ensure!(include_depth < 64, "color theme includes exceed 64 files");
     if path.extension().is_none_or(|extension| extension != "json") {
         return read_syntax_tokens(path, colors, token_colors);
     }
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let theme: Value = serde_json::from_str(&strip_jsonc(&text)).with_context(|| format!("parsing {}", path.display()))?;
     if let Some(include) = theme["include"].as_str() {
-        read_colors(&path.parent().unwrap().join(include), colors, token_colors, semantic_rules, semantic_highlighting)?;
+        read_colors(&path.parent().unwrap().join(include), colors, token_colors, semantic_rules, semantic_highlighting, include_depth + 1)?;
     }
     if let Some(settings) = theme["settings"].as_array() {
         convert_settings(settings, colors, token_colors);
@@ -1983,6 +1985,28 @@ mod tests {
     fn builtin_theme(id: &str) -> Theme {
         let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
         load_theme(&[scan_extension(&folder, true).unwrap()], id).unwrap()
+    }
+
+    #[test]
+    fn color_theme_include_depth_bounds_preserve_inherited_colors_and_overrides() {
+        let folder = std::env::temp_dir().join(format!("rscode-theme-includes-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        for index in 0..64 {
+            let theme = json!({ "include": format!("{}.json", index + 1), "colors": { "editor.background": "#123456" } });
+            std::fs::write(folder.join(format!("{index}.json")), theme.to_string()).unwrap();
+        }
+        std::fs::write(folder.join("64.json"), r##"{ "colors": { "editor.background": "#223344", "editor.foreground": "#eeeeee" } }"##).unwrap();
+        let extension = ScannedExtension { id: "fixture.includes".into(), location: folder.clone(), description: json!({ "contributes": { "themes": [
+            { "id": "Within", "path": "1.json" }, { "id": "Beyond", "path": "0.json" }
+        ] } }).into() };
+        let entries = color_themes(&[extension]).unwrap();
+        let within = entries[0].load();
+        let exceeding = entries[1].load();
+        std::fs::remove_dir_all(folder).unwrap();
+        let within = within.unwrap();
+        assert_eq!(hex(within.color("editor.background").unwrap()), "#123456");
+        assert_eq!(hex(within.color("editor.foreground").unwrap()), "#eeeeee");
+        assert!(exceeding.is_err(), "65 included JSON files must return a recoverable load error");
     }
 
     #[test]
