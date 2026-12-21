@@ -4,8 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use config::workspace::local_folder_key;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::definitions::{TaskDefinition, create_task_identifier};
 
@@ -48,6 +50,12 @@ pub struct Task {
     pub from_workspace_file: bool,
     /// A tasks.json entry for a contributed type (`ConfiguringTask`), merged with the provided task when run.
     pub configures: bool,
+}
+
+/// Disambiguate the host's opaque execution handles without putting a raw path in their IDs.
+pub(crate) fn folder_task_id(id: &str, folder: &Path) -> String {
+    let scope = URL_SAFE_NO_PAD.encode(Sha256::digest(local_folder_key(folder).as_bytes()));
+    format!("folder-task:{scope}:{id}")
 }
 
 impl Task {
@@ -93,9 +101,16 @@ impl Task {
         }
         let identifier = create_task_identifier(&definition_value, definition).ok()?;
         let source = &dto["source"];
+        let folder = crate::debug::configuration_folder(&source["scope"]);
         let id = match (custom, dto["_id"].as_str().filter(|id| !id.is_empty())) {
             (true, Some(id)) => id.to_owned(),
-            _ => format!("{}.{}", source["extensionId"].as_str().unwrap_or_default(), identifier["_key"].as_str().unwrap_or_default()),
+            _ => {
+                let id = format!("{}.{}", source["extensionId"].as_str().unwrap_or_default(), identifier["_key"].as_str().unwrap_or_default());
+                match folder.as_deref() {
+                    Some(folder) => folder_task_id(&id, folder),
+                    None => id,
+                }
+            }
         };
         Some(Task {
             id,
@@ -116,7 +131,7 @@ impl Task {
             depends_in_sequence: false,
             run_options: dto["runOptions"].clone(),
             workspace_folder: match &source["scope"] {
-                scope @ Value::Object(_) => crate::debug::configuration_folder(scope),
+                Value::Object(_) => folder,
                 _ => workspace_folder.map(Path::to_path_buf),
             },
             from_workspace_file: false,
@@ -164,9 +179,8 @@ impl Task {
     /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
     pub fn configures_task(&self, provided: &Task) -> bool {
         self.configures && self.definition["_key"] == provided.definition["_key"]
-            && (!provided.source["scope"].is_object() || (!self.from_workspace_file && !self.is_user()
-                && self.workspace_folder.as_deref().zip(provided.workspace_folder.as_deref())
-                    .is_some_and(|(configured, provided)| local_folder_key(configured) == local_folder_key(provided))))
+            && (!provided.source["scope"].is_object() || self.workspace_folder.as_deref().zip(provided.workspace_folder.as_deref())
+                .is_some_and(|(configured, provided)| local_folder_key(configured) == local_folder_key(provided)))
     }
 }
 
@@ -223,6 +237,7 @@ pub fn parse_tasks_json(config: &Value, folder: &Path, folder_uri: &Value, defin
             definition: identifier,
             execution: None,
             source,
+            workspace_folder: Some(folder.to_path_buf()),
             configures: true,
             ..common
         });
@@ -383,16 +398,39 @@ mod tests {
         });
         let task = Task::from_dto(&dto, None, None).unwrap();
         assert_eq!((task.id.as_str(), task.label.as_str()), ("vscode.npm.script,build,type,npm,", "npm: build"));
-        let custom = json!({ "_id": "uuid-1", "name": "c", "definition": { "type": "t" }, "source": { "label": "x" }, "execution": { "customExecution": "customExecution" }, "problemMatchers": [] });
+        let mut scoped = dto.clone();
+        scoped["source"]["scope"] = json!({ "scheme": "file", "path": "/alpha" });
+        let alpha = Task::from_dto(&scoped, None, None).unwrap();
+        scoped["source"]["scope"]["path"] = json!("/bravo");
+        let bravo = Task::from_dto(&scoped, None, None).unwrap();
+        assert_ne!(alpha.id, bravo.id, "the host cache keys both preflight handles by id");
+        assert!(!alpha.id.contains("alpha"));
+        assert_eq!(Task::from_dto(&alpha.to_dto(), None, None).unwrap().id, alpha.id);
+        scoped["source"]["scope"] = json!(1);
+        assert_eq!(Task::from_dto(&scoped, None, Some(Path::new("/alpha"))).unwrap().id, task.id);
+        let custom = json!({ "_id": "uuid-1", "name": "c", "definition": { "type": "t" }, "source": { "label": "x", "scope": { "scheme": "file", "path": "/alpha" } }, "execution": { "customExecution": "customExecution" }, "problemMatchers": [] });
         assert_eq!(Task::from_dto(&custom, None, None).unwrap().id, "uuid-1");
     }
 
     #[test]
     fn a_configuration_carries_its_run_options_onto_the_provided_task() {
-        let provided = Task { definition: json!({ "type": "t", "_key": "k" }), run_options: json!({}), ..Task::default() };
-        let configuration = Task { definition: json!({ "type": "t", "_key": "k" }), configures: true, run_options: json!({ "instanceLimit": 2 }), ..Task::default() };
+        let contributed = json!({ "taskDefinitions": [{ "type": "npm", "required": ["script"], "properties": { "script": { "type": "string" } } }] });
+        let definitions = definitions(&[("vscode.npm", &contributed)]);
+        let config = json!({ "tasks": [{ "type": "npm", "script": "build", "dependsOn": "prepare", "runOptions": { "instanceLimit": 2 } }] });
+        let scope = json!({ "scheme": "file", "path": "/alpha" });
+        let dto = json!({ "name": "build", "definition": { "type": "npm", "script": "build" }, "source": { "extensionId": "vscode.npm", "scope": scope }, "execution": { "commandLine": "npm run build" } });
+        let provided = Task::from_dto(&dto, definitions.first(), None).unwrap();
+        let (mut configured, errors) = parse_tasks_json(&config, Path::new("/alpha"), &scope, &definitions, &mut |_| unreachable!());
+        assert!(errors.is_empty());
+        let mut configuration = configured.pop().unwrap();
+        configuration.from_workspace_file = true;
         assert!(configuration.configures_task(&provided));
-        assert_eq!(provided.customize(&configuration).run_options, json!({ "instanceLimit": 2 }));
+        let merged = provided.customize(&configuration);
+        assert!(merged.from_workspace_file);
+        assert_eq!(merged.run_options, json!({ "instanceLimit": 2 }));
+        assert_eq!(merged.depends_on, [json!("prepare")]);
+        configuration.workspace_folder = Some(PathBuf::from("/bravo"));
+        assert!(!configuration.configures_task(&provided));
     }
 
     #[test]

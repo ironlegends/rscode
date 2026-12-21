@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::Workbench;
 use super::problems_view::MARKERS_VIEW_ID;
 use crate::commands::Outcome;
-use crate::tasks::configuration::{Task, USER_TASKS_GROUP_KEY, parse_tasks_json};
+use crate::tasks::configuration::{Task, USER_TASKS_GROUP_KEY, folder_task_id, parse_tasks_json};
 use crate::tasks::definitions::{TaskDefinition, definitions};
 use crate::tasks::problem_collector::{CollectorEvent, MarkerChange, Markers, ProblemCollector};
 use crate::tasks::problem_matcher::{Registry, SEVERITY_ERROR, SEVERITY_INFO, SEVERITY_WARNING};
@@ -433,7 +433,12 @@ impl Workbench {
             // In a multi-root workspace, read only each folder's own tasks.json here and parse workspace-file tasks once below.
             let config = if workspace_file.is_some() { inspected.workspace_folder.value } else { inspected.workspace_folder.value.or(inspected.workspace.value) };
             let Some(config) = config else { continue };
-            tasks.extend(self.parse_configured_tasks(&config, folder, folder.clone()));
+            tasks.extend(self.parse_configured_tasks(&config, folder, folder.clone()).into_iter().map(|mut task| {
+                if task.configures {
+                    task.id = folder_task_id(&task.id, folder);
+                }
+                task
+            }));
         }
         if let Some(workspace_file) = workspace_file {
             let workspace_config = self.settings.lock().unwrap().configuration.inspect("tasks", &Default::default()).workspace.value;
@@ -1127,6 +1132,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(text.0, "Tasks");
         assert!(text.1.starts_with("Error: there is no registered task type 'missing'."), "{}", text.1);
+    }
+
+    #[gpui::test]
+    fn scoped_extension_preflight_and_termination_follow_the_folder(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("folder-task-handles", &[], cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            let dto = |folder: &str| json!({
+                "name": "build", "definition": { "type": "gulp", "task": "build" },
+                "source": { "label": "gulp", "extensionId": "qa.gulp", "scope": { "scheme": "file", "path": dir.join(folder) } },
+                "execution": { "customExecution": "customExecution" }, "problemMatchers": [],
+            });
+            let mut request = |method: &str, arg| {
+                let request = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTask", method: method.into(), args: vec![arg] };
+                match workbench.handle_task_request(request, window, cx) {
+                    Outcome::Ready(result) => result.unwrap(),
+                    Outcome::Pending(_) => panic!("a direct task DTO answers immediately"),
+                }
+            };
+            let (alpha, bravo) = (dto("alpha"), dto("bravo"));
+            let first = request("$getTaskExecution", alpha.clone());
+            let second = request("$getTaskExecution", bravo.clone());
+            assert_ne!(first["id"], second["id"]);
+            assert_eq!(request("$getTaskExecution", alpha.clone()), first);
+            assert_eq!(request("$executeTask", alpha), first);
+            assert_eq!(request("$executeTask", bravo), second);
+            request("$terminateTask", second["id"].clone());
+            let tasks = workbench.running_tasks();
+            assert_eq!(tasks.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(), [first["id"].as_str().unwrap()]);
+            workbench.terminate_task(&tasks[0], window, cx);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// terminalTaskSystem.test.ts `stops a task whose terminate was requested before its terminal was attached` with
