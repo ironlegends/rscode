@@ -438,7 +438,7 @@ impl Workbench {
     /// `workbench.colorTheme` unless previewing (`ThemeConfiguration.writeConfiguration`). A theme that fails to
     /// load leaves the current one, as the picker's error path does.
     pub fn set_color_theme(&mut self, settings_id: &str, target: SettingTarget, cx: &mut Context<Self>) {
-        if self.theme.settings_id != settings_id {
+        if self.theme.registry_fallback || self.theme.settings_id != settings_id {
             let Some(entry) = self.color_themes.iter().find(|entry| entry.settings_id == settings_id) else { return };
             let theme = match entry.load() {
                 Ok(theme) => theme,

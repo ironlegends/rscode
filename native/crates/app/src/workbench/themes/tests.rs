@@ -24,6 +24,7 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
         { "id": "Fixture Light", "label": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" },
+        { "id": "__registry-defaults", "label": "Contributed Fallback", "uiTheme": "vs", "path": "themes/light_plus.json" },
         { "id": "Fixture Dark", "label": "Fixture Dark", "uiTheme": "vs-dark", "path": dark }
     ]);
     let extensions = vec![extension];
@@ -74,6 +75,13 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     cx.simulate_keystrokes("escape");
     assert_eq!(color(cx), light);
     assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), saved);
+
+    workbench.update(cx, |w, cx| {
+        w.apply_color_theme(crate::theme::Theme::registry_defaults(ThemeKind::Light, &w.extensions), cx);
+        w.set_color_theme("__registry-defaults", SettingTarget::Auto, cx);
+    });
+    assert_eq!(color(cx), (ThemeKind::Light, "__registry-defaults".into(), false));
+    workbench.read_with(cx, |w, _| assert_eq!(w.setting("workbench.preferredLightColorTheme"), json!("__registry-defaults")));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
