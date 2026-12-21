@@ -1186,7 +1186,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cancelling_debug_during_dependency_lookup_prevents_a_late_start(cx: &mut gpui::TestAppContext) {
+    fn cancelled_debug_prerequisite_never_starts_after_await(cx: &mut gpui::TestAppContext) {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
         let (sender, host) = std::sync::mpsc::channel();
@@ -1215,6 +1215,25 @@ mod tests {
         let messages: Vec<_> = host.try_iter().collect();
         assert!(!messages.iter().any(|message| message.method == "$onDidStartTask"));
         assert!(messages.iter().any(|message| message.method == "$OnDidEndTask" && message.args[1] == start));
+        assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
+
+        let cancelled = Rc::new(Cell::new(false));
+        let (answer, pending) = oneshot::channel();
+        let pending = std::cell::RefCell::new(Some(pending));
+        let mut exit = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.commands.register("test.taskInput", move |_, _, _, _| Outcome::Pending(pending.borrow_mut().take().unwrap()));
+            let task = Task { id: "bravo-input".into(), definition: json!({ "value": "${command:test.taskInput}" }), execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
+            let DebugTaskWait::Exit(exit) = workbench.run_task_for_debug(task, cancelled.clone(), window, cx) else { panic!("foreground prerequisite") };
+            exit
+        });
+        cx.run_until_parked();
+        assert_eq!(exit.try_recv(), Ok(None));
+        cancelled.set(true);
+        answer.send(Ok(json!("fixture"))).unwrap();
+        cx.run_until_parked();
+        assert_eq!(exit.try_recv(), Ok(Some(None)));
+        let messages: Vec<_> = host.try_iter().collect();
+        assert!(!messages.iter().any(|message| message.method == "$onDidStartTask"));
         assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
     }
 
