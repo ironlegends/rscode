@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gpui::{Bounds, Context, InteractiveElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, SharedString, Styled, TextLayout, canvas, point, px};
 
-use super::Workbench;
+use super::{Workbench, editor_groups::MAIN_PART};
 
 /// A surface whose texts can be selected.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -55,6 +55,13 @@ impl TextSelection {
     pub(super) fn collapse_in(&mut self, surface: TextSurface) {
         if self.surface == surface {
             self.head = self.anchor;
+        }
+    }
+
+    pub(super) fn extension_selection_model(&self) -> Option<u32> {
+        match self.surface {
+            TextSurface::Extension(_, model) => Some(model),
+            _ => None,
         }
     }
 
@@ -156,16 +163,18 @@ impl Workbench {
                 let selection = &mut workbench.text_selection;
                 if selection.surface == surface && !selection.is_collapsed() && workbench.context_menu.is_none() {
                     selection.anchor = selection.head;
-                    cx.notify();
+                    workbench.notify_text_selection(surface, cx);
                 }
             }))
     }
 
     fn press_text_selection(&mut self, surface: TextSurface, event: &MouseDownEvent, require_hit: bool, cx: &mut Context<Self>) {
         let Some(at) = self.text_selection_at(surface, event.position, require_hit) else {
-            self.text_selection.collapse_in(surface);
-            self.text_selection.selecting = false;
-            cx.notify();
+            if self.text_selection.surface == surface && !self.text_selection.is_collapsed() {
+                self.text_selection.collapse_in(surface);
+                self.text_selection.selecting = false;
+                self.notify_text_selection(surface, cx);
+            }
             return;
         };
         let same_surface = self.text_selection.surface == surface;
@@ -182,14 +191,30 @@ impl Workbench {
             }
         });
         let selection = &mut self.text_selection;
+        let clear_other_surface = !same_surface && !selection.is_collapsed();
         (selection.surface, selection.anchor, selection.head, selection.selecting) = (surface, anchor, head, true);
-        cx.notify();
+        if clear_other_surface {
+            // Debug Console and Test Results can be moved; retire their old highlight as well.
+            cx.notify();
+        } else {
+            self.notify_text_selection(surface, cx);
+        }
     }
 
     fn move_text_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(at) = self.text_selection_at(self.text_selection.surface, position, false).filter(|at| *at != self.text_selection.head) else { return };
+        if !self.text_selection.selecting { return; }
+        let surface = self.text_selection.surface;
+        let Some(at) = self.text_selection_at(surface, position, false).filter(|at| *at != self.text_selection.head) else { return };
         self.text_selection.head = at;
-        cx.notify();
+        self.notify_text_selection(surface, cx);
+    }
+
+    fn notify_text_selection(&self, surface: TextSurface, cx: &mut Context<Self>) {
+        if matches!(surface, TextSurface::Extension(group, _) if self.part_of_group(group) == Some(MAIN_PART)) {
+            self.notify_editor_view(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// The text and the character boundary at `position`: the drawn text nearest to it, vertically first.
