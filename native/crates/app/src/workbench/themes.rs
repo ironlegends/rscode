@@ -80,22 +80,29 @@ pub fn color_theme_setting_id(settings: &Settings, host: HostColorScheme) -> &'s
 pub(crate) fn resolve_configured_color_theme(
     themes: &[ColorThemeEntry], settings: &Settings, host: HostColorScheme,
 ) -> Theme {
+    configured_color_theme_resolver(settings, host)(themes)
+}
+
+/// Snapshot the selected setting before touching theme assets.
+fn configured_color_theme_resolver(settings: &Settings, host: HostColorScheme) -> impl FnOnce(&[ColorThemeEntry]) -> Theme + use<> {
     let key = color_theme_setting_id(settings, host);
     let configured = settings.get_value(Some(key), &Default::default());
-    let default = &settings.registry.property(key).expect("the color theme settings are registered").default;
-    let chosen = [configured.as_ref().and_then(|id| id.as_str()), default.as_str()].into_iter().flatten().find_map(|id| {
-        themes.iter().find(|entry| entry.settings_id == id).and_then(|entry| entry.load().ok())
-    });
-    if let Some(theme) = chosen { return theme }
+    let default = settings.registry.property(key).expect("the color theme settings are registered").default.as_str().map(str::to_owned);
     let kind = match key {
         "workbench.preferredLightColorTheme" => ThemeKind::Light,
         "workbench.preferredHighContrastColorTheme" => ThemeKind::HighContrastDark,
         "workbench.preferredHighContrastLightColorTheme" => ThemeKind::HighContrastLight,
         _ => ThemeKind::Dark,
     };
-    let mut seen = std::collections::HashSet::new();
-    themes.iter().filter(|&entry| seen.insert(entry.settings_id.as_str()) && entry.kind == kind)
-        .find_map(|entry| entry.load().ok()).unwrap_or_else(|| Theme::registry_defaults(kind))
+    move |themes| {
+        let chosen = [configured.as_ref().and_then(|id| id.as_str()), default.as_deref()].into_iter().flatten().find_map(|id| {
+            themes.iter().find(|entry| entry.settings_id == id).and_then(|entry| entry.load().ok())
+        });
+        if let Some(theme) = chosen { return theme }
+        let mut seen = std::collections::HashSet::new();
+        themes.iter().filter(|&entry| seen.insert(entry.settings_id.as_str()) && entry.kind == kind)
+            .find_map(|entry| entry.load().ok()).unwrap_or_else(|| Theme::registry_defaults(kind))
+    }
 }
 
 /// `ThemeSettingTarget`: `Preview` shows the theme without writing `workbench.colorTheme`.
@@ -389,7 +396,8 @@ impl Workbench {
 
     /// `restoreColorTheme`: applies the theme the settings name for the host scheme, without writing it back.
     pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) {
-        let theme = resolve_configured_color_theme(&self.color_themes, &self.settings.lock().unwrap(), self.host_colors);
+        let resolve = configured_color_theme_resolver(&self.settings.lock().unwrap(), self.host_colors);
+        let theme = resolve(&self.color_themes);
         if !self.color_theme_matches(&theme) {
             self.apply_color_theme(theme, cx);
         }
