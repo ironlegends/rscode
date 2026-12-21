@@ -276,7 +276,7 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     workbench.update_in(cx, |workbench, window, cx| workbench.save_workspace_as(target.clone(), window, cx));
     cx.run_until_parked();
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.workspace().unwrap().file.clone()), Some(target.clone()));
-    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), "saved (Workspace)");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), "dirty.txt \u{2014} saved (Workspace)");
     assert!(!untitled.exists(), "entering the saved workspace deletes the untitled one");
     assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
 }
