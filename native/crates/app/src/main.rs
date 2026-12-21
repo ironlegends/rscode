@@ -193,46 +193,43 @@ fn release_instance_socket(socket: &Cell<Option<PathBuf>>) {
 }
 
 /// extensionHostStarter.ts `onWillShutdown`: AppKit can terminate without returning from run.
-fn join_on_appkit_quit(cx: &App, socket: Rc<Cell<Option<PathBuf>>>, reap: fn()) {
+fn retire_on_quit<F: Future<Output = ()> + Send + 'static>(
+    cx: &App, socket: Rc<Cell<Option<PathBuf>>>, mut listener: Option<gpui::Task<()>>, reap: Option<impl Fn() -> F + 'static>,
+) {
     cx.on_app_quit(move |cx| {
-        cx.set_global(gpui::ShutdownTimeout(exthost::EXIT_BOUND + Duration::from_secs(1)));
-        let pool = cx.background_executor().clone();
-        let socket = socket.clone();
-        async move {
-            release_instance_socket(&socket);
-            pool.spawn(async move { reap() }).await
-        }
+        release_instance_socket(&socket);
+        drop(listener.take()); // Pending launches cannot be acknowledged once the consumer stops.
+        let reap = reap.as_ref().map(|reap| {
+            cx.set_global(gpui::ShutdownTimeout(exthost::EXIT_BOUND + Duration::from_secs(1)));
+            (cx.background_executor().clone(), reap())
+        });
+        async move { if let Some((pool, reap)) = reap { pool.spawn(reap).await; } }
     }).detach();
 }
 
 #[test]
 fn appkit_shutdown_joins_the_host_reaper() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    static REAPED: AtomicBool = AtomicBool::new(false);
-    fn path() -> PathBuf { std::env::temp_dir().join(format!("rscode-quit-socket-{}", std::process::id())) }
-    std::fs::File::create_new(path()).unwrap();
-    let socket = Rc::new(Cell::new(Some(path())));
-    let on_quit = socket.clone();
     let cx = gpui::TestAppContext::single();
     cx.executor().allow_parking();
-    let (send, completed) = std::sync::mpsc::channel();
-    cx.update(move |cx| {
-        join_on_appkit_quit(cx, on_quit, || {
-            std::fs::File::create_new(path()).unwrap();
-            REAPED.store(true, SeqCst);
-        });
-        cx.on_app_quit(move |cx| {
-            let delay = cx.background_executor().timer(gpui::SHUTDOWN_TIMEOUT * 2);
-            let send = send.clone();
-            async move { delay.await; send.send(()).unwrap(); }
-        }).detach();
+    let path = std::env::temp_dir().join(format!("rscode-quit-socket-{}", std::process::id()));
+    std::fs::File::create_new(&path).unwrap();
+    let socket = Rc::new(Cell::new(Some(path.clone())));
+    cx.update(|cx| {
+        let pool = cx.background_executor().clone();
+        let path = path.clone();
+        retire_on_quit(cx, socket.clone(), None, Some(move || {
+            let delay = pool.timer(gpui::SHUTDOWN_TIMEOUT * 2);
+            let path = path.clone();
+            async move {
+                assert!(!path.exists(), "release the socket before reaping");
+                delay.await;
+                std::fs::File::create_new(path).unwrap();
+            }
+        }));
     });
-    assert!(!REAPED.load(SeqCst));
     cx.quit();
-    assert!(REAPED.load(SeqCst));
-    assert!(completed.try_recv().is_ok());
     release_instance_socket(&socket);
-    std::fs::remove_file(path()).unwrap();
+    std::fs::remove_file(path).expect("quit awaited the reaper without removing the replacement socket");
 }
 
 fn main() -> anyhow::Result<()> {
@@ -294,10 +291,16 @@ fn main() -> anyhow::Result<()> {
         diagnostics::print_status(&socket);
         return Ok(());
     }
-    if launch::send_to_running_instance(&socket, &args, &working_dir) {
+    let peer = launch::send_to_running_instance(&socket, &args, &working_dir);
+    if peer == Some(true) {
         return Ok(());
     }
     let launches = launch::listen(&socket);
+    if peer == Some(false) && launches.is_none() {
+        // A replacement may already own the retiring instance's socket. Never start a second primary here.
+        anyhow::ensure!(launch::send_to_running_instance(&socket, &args, &working_dir) == Some(true), "launch was not acknowledged by the replacement instance");
+        return Ok(());
+    }
     let owned_socket = Rc::new(Cell::new((cfg!(unix) && launches.is_some()).then_some(socket)));
     let quit_socket = owned_socket.clone();
     let screenshot = flag_value("--screenshot").map(PathBuf::from);
@@ -381,9 +384,6 @@ fn main() -> anyhow::Result<()> {
     let no_cli_paths = positional.is_empty() && parsed.strings("folder-uri").is_empty();
     application.run(move |cx: &mut App| {
         perf::mark("code/mainAppReady");
-        if cfg!(target_os = "macos") {
-            join_on_appkit_quit(cx, quit_socket, exthost::wait_for_exits);
-        }
         workbench::accessibility::watch_assistive_apps(cx);
         #[cfg(target_os = "linux")]
         {
@@ -428,9 +428,8 @@ fn main() -> anyhow::Result<()> {
             let _ = handle.update(cx, |workbench, window, cx| workbench.show_resolve_shell_env_error(message, window, cx));
         }
         workbench::menubar::install(cx);
-        if let Some(launches) = launches {
-            launch::handle_launches(launches, cx);
-        }
+        let listener = launches.map(|launches| launch::handle_launches(launches, cx));
+        retire_on_quit(cx, quit_socket, listener, cfg!(target_os = "macos").then_some(|| async { exthost::wait_for_exits() }));
         // windowsMainService.ts `open`: an exact restore of a hidden app hides it again.
         if exact_restore.is_some_and(|exact| exact.hide_application) {
             cx.hide();
