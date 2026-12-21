@@ -13,6 +13,70 @@ use crate::languages::Languages;
 use crate::theme::{color_themes, load_theme};
 use crate::workbench::Workbench;
 
+#[gpui::test]
+fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut TestAppContext) {
+    use super::{HostColorScheme, SettingTarget, ThemeKind};
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let dir = std::env::temp_dir().join(format!("rscode-fallback-picker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dark = dir.join("dark.json");
+    std::fs::write(&dark, r##"{ "colors": { "editor.background": "#123456" } }"##).unwrap();
+    let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
+        { "id": "Fixture Light", "label": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" },
+        { "id": "Fixture Dark", "label": "Fixture Dark", "uiTheme": "vs-dark", "path": dark }
+    ]);
+    let extensions = vec![extension];
+    let original = crate::theme::Theme::registry_defaults(ThemeKind::Dark, &extensions);
+    let settings_file = dir.join("settings.json");
+    let saved = r#"{ "window.autoDetectColorScheme": true, "workbench.preferredLightColorTheme": "missing-light", "workbench.iconTheme": "missing-icons" }"#;
+    std::fs::write(&settings_file, saved).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.clone(), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let mut workbench = Workbench::new(original, app_root, None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        workbench.color_themes = color_themes(&extensions).unwrap();
+        workbench.extensions = extensions;
+        workbench.host_colors = HostColorScheme { dark: true, high_contrast: false };
+        workbench
+    });
+    cx.run_until_parked();
+    let color = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| (w.theme.kind, w.theme.settings_id.clone(), w.theme.registry_fallback));
+    let icons = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.file_icons.as_ref().map(|theme| theme.id.clone()));
+    let preview = |cx: &mut gpui::VisualTestContext, command, query| {
+        workbench.update_in(cx, |w, window, cx| drop(w.execute_command(command, Vec::new(), window, cx)));
+        cx.simulate_input(query);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+    };
+    let light = (ThemeKind::Light, "Fixture Light".to_string(), false);
+    preview(cx, "workbench.action.selectTheme", "Fixture Light");
+    assert_eq!(color(cx), light);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(color(cx), (ThemeKind::Dark, "__registry-defaults".into(), true));
+    preview(cx, "workbench.action.selectIconTheme", "Minimal");
+    assert_eq!(icons(cx).as_deref(), Some("vs-minimal"));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(icons(cx), None);
+
+    workbench.update_in(cx, |w, _, cx| w.set_color_theme("Fixture Dark", SettingTarget::Preview, cx));
+    preview(cx, "workbench.action.selectTheme", "Fixture Light");
+    assert_eq!(color(cx), light);
+    std::fs::remove_file(&dark).unwrap();
+    cx.simulate_keystrokes("escape");
+    assert_eq!(color(cx), (ThemeKind::Dark, "Fixture Dark".into(), false));
+
+    preview(cx, "workbench.action.selectTheme", "Fixture Light");
+    workbench.update_in(cx, |w, _, cx| {
+        w.host_colors.dark = false;
+        w.restore_color_theme(cx);
+    });
+    cx.simulate_keystrokes("escape");
+    assert_eq!(color(cx), light);
+    assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), saved);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn rows(workbench: &Workbench, _: &gpui::App) -> Vec<String> {
     let input = workbench.quick_inputs.current().expect("a visible quick input");
     let mut rows = Vec::new();

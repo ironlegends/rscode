@@ -87,6 +87,11 @@ pub struct FolderIcon<'a> {
 
 impl FileIconTheme {
     pub fn load(extensions: &[ScannedExtension], id: &str) -> anyhow::Result<Self> {
+        Self::load_reporting_errors(extensions, id, |_| {})
+    }
+
+    /// Reports errors reading a declared theme, not an unregistered theme id.
+    pub(crate) fn load_reporting_errors(extensions: &[ScannedExtension], id: &str, report: impl FnOnce(&anyhow::Error)) -> anyhow::Result<Self> {
         let (extension, theme, path) = extensions
             .iter()
             .find_map(|extension| {
@@ -95,10 +100,16 @@ impl FileIconTheme {
                 Some((extension, theme, theme["path"].as_str()?))
             })
             .with_context(|| format!("no icon theme {id}"))?;
-        let document_path = extension.location.join(path);
-        let document: Value = match theme[exthost::zed_manifest::ICON_THEME_KEY].as_str() {
-            Some(name) => crate::zed_theme::icon_theme(&document_path, name, &extension.location)?,
-            None => serde_json::from_str(&crate::theme::strip_jsonc(&std::fs::read_to_string(&document_path)?))?,
+        Self::read(id, &extension.location.join(path), &extension.location, theme[exthost::zed_manifest::ICON_THEME_KEY].as_str()).inspect_err(report)
+    }
+
+    fn read(id: &str, document_path: &Path, extension_root: &Path, zed_name: Option<&str>) -> anyhow::Result<Self> {
+        let name = document_path.file_name().unwrap_or_default();
+        let document: Value = if let Some(name) = zed_name {
+            crate::zed_theme::icon_theme(document_path, name, extension_root)?
+        } else {
+            let content = std::fs::read_to_string(document_path).with_context(|| format!("reading {name:?}"))?;
+            serde_json::from_str(&crate::theme::strip_jsonc(&content)).with_context(|| format!("parsing {name:?}"))?
         };
         let folder = document_path.parent().expect("a theme file has a folder");
         let font = &document["fonts"][0];
