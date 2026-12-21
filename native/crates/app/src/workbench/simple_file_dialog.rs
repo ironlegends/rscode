@@ -51,6 +51,7 @@ pub struct SimpleFileDialog {
     allow_folders: bool,
     filters: Vec<(String, Vec<String>)>,
     requires_trailing: bool,
+    fallback_save: bool,
     true_home: String,
     current_folder: String,
     trailing: Option<String>,
@@ -86,18 +87,25 @@ impl Workbench {
 
     /// `showOpenDialog` (`save` false) and `showSaveDialog` of the simple dialog: the picked paths, none when hidden.
     /// The dialog shows once the current update ends, in the main window.
-    pub(super) fn simple_file_dialog(&mut self, dialog: FileDialog, save: bool, cx: &mut Context<Self>) -> oneshot::Receiver<Vec<PathBuf>> {
+    pub(super) fn simple_file_dialog(&mut self, dialog: FileDialog, save: bool, fallback_save: bool, cx: &mut Context<Self>) -> oneshot::Receiver<Vec<PathBuf>> {
         let (sender, receiver) = oneshot::channel();
         let Some(window) = self.auxiliary_windows.main_window else { return receiver };
         cx.spawn(async move |workbench, cx| {
-            let _ = window.update(cx, |_, window, cx| workbench.update(cx, |workbench, cx| workbench.show_simple_file_dialog(dialog, save, sender, window, cx)));
+            let _ = window.update(cx, |_, window, cx| workbench.update(cx, |workbench, cx| {
+                // A delayed fallback must not dismiss the chooser opened while the portal was pending.
+                if fallback_save && workbench.quick_inputs.current().is_some() {
+                    let _ = sender.send(Vec::new());
+                } else {
+                    workbench.show_simple_file_dialog(dialog, save, fallback_save, sender, window, cx);
+                }
+            }));
         })
         .detach();
         receiver
     }
 
     /// `getOptions` and `pickResource`.
-    fn show_simple_file_dialog(&mut self, dialog: FileDialog, save: bool, reply: oneshot::Sender<Vec<PathBuf>>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_simple_file_dialog(&mut self, dialog: FileDialog, save: bool, fallback_save: bool, reply: oneshot::Sender<Vec<PathBuf>>, window: &mut Window, cx: &mut Context<Self>) {
         let user_home = remote_uri_from(&self.preferred_home().to_string_lossy());
         let true_home = std::env::var("HOME").map_or_else(|_| user_home.clone(), |home| remote_uri_from(&home));
         let default = dialog.default_path.as_ref().map_or(user_home, |path| remote_uri_from(&path.to_string_lossy()));
@@ -119,6 +127,7 @@ impl Workbench {
             allow_folders: save || dialog.folders,
             filters: dialog.filters,
             requires_trailing: save,
+            fallback_save,
             true_home,
             current_folder: dirname(&home_dir),
             trailing,
@@ -686,7 +695,7 @@ impl SimpleFileDialog {
                 _ if !crate::file_actions::is_valid_basename(&basename(uri)) => {
                     invalid(pick, &crate::nls::localize_key(Some("vs/workbench/services/dialogs/browser/simpleFileDialog#remoteFileDialog.validateBadFilename"), "Please enter a valid file name."))
                 }
-                (None, None) => Validation::Prompt {
+                (None, None) if !self.fallback_save => Validation::Prompt {
                     message: crate::nls::localize_args(
                         "vs/workbench/services/dialogs/browser/simpleFileDialog#remoteFileDialog.validateCreateDirectory",
                         "The folder {0} does not exist. Would you like to create it?",
@@ -694,10 +703,10 @@ impl SimpleFileDialog {
                     ),
                     create: false,
                 },
-                (None, Some(parent)) if !parent.is_dir() => {
+                (None, parent) if parent.as_ref().is_none_or(|parent| !parent.is_dir()) => {
                     invalid(pick, &crate::nls::localize_key(Some("vs/workbench/services/dialogs/browser/simpleFileDialog#remoteFileDialog.validateNonexistentDir"), "Please enter a path that exists."))
                 }
-                (None, Some(_)) => Validation::Valid,
+                (None, _) => Validation::Valid,
             };
         }
         match stat {

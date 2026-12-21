@@ -138,7 +138,7 @@ impl Workbench {
         if !simple {
             return self.native_open_dialog(dialog, Some(pick), cx);
         }
-        self.simple_file_dialog(dialog, false, cx)
+        self.simple_file_dialog(dialog, false, false, cx)
     }
 
     /// `$showOpenDialog`: the picked file URIs, `undefined` when nothing was picked.
@@ -165,7 +165,7 @@ impl Workbench {
             });
         }
         match self.uses_simple_file_dialog() {
-            true => self.simple_file_dialog(dialog, false, cx),
+            true => self.simple_file_dialog(dialog, false, false, cx),
             false => self.native_open_dialog(dialog, None, cx),
         }
     }
@@ -193,7 +193,7 @@ impl Workbench {
                     eprintln!("[DialogMainService]: the file dialog failed, showing the simple dialog: {error:#}");
                     let Ok(picked) = workbench.update(cx, |workbench, cx| match pick {
                         Some(pick) => workbench.pick_to_open_with_style(pick, true, cx),
-                        None => workbench.simple_file_dialog(dialog, save, cx),
+                        None => workbench.simple_file_dialog(dialog, save, save, cx),
                     }) else { return };
                     picked.await.unwrap_or_default()
                 }
@@ -214,7 +214,7 @@ impl Workbench {
     /// The native save panel, or the simple dialog when `shouldUseSimplified`.
     fn show_save_panel(&mut self, dialog: FileDialog, cx: &mut Context<Self>) -> oneshot::Receiver<Option<PathBuf>> {
         let picked = match self.uses_simple_file_dialog() {
-            true => self.simple_file_dialog(dialog, true, cx),
+            true => self.simple_file_dialog(dialog, true, false, cx),
             #[cfg(all(target_os = "linux", not(test)))]
             false => self.linux_portal_dialog(dialog, None, true, cx),
             #[cfg(any(not(target_os = "linux"), test))]

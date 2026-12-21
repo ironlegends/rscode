@@ -65,6 +65,10 @@ fn the_simple_dialog_lists_a_folder_and_picks_a_typed_file(cx: &mut gpui::TestAp
     let picked = workbench.update(cx, |workbench, cx| workbench.show_open_dialog(dialog, cx));
     cx.run_until_parked();
     assert_eq!(shown(&workbench, cx), (format!("{folder}{separator}"), None, vec!["..".into(), "sub".into(), ".hidden".into(), "a.txt".into()]));
+    let save_fallback = FileDialog { default_path: Some(dir.join("a.txt")), ..FileDialog::default() };
+    let mut fallback = workbench.update(cx, |workbench, cx| workbench.simple_file_dialog(save_fallback, true, true, cx));
+    cx.run_until_parked();
+    assert_eq!(fallback.try_recv(), Ok(Some(Vec::new())));
     type_text(&workbench, cx, "sub/");
     assert_eq!(shown(&workbench, cx).2, ["..", "f.txt"], "typing a folder with a slash lists it");
     type_text(&workbench, cx, "f.t");
@@ -80,6 +84,18 @@ fn the_simple_dialog_lists_a_folder_and_picks_a_typed_file(cx: &mut gpui::TestAp
     assert_eq!(shown(&workbench, cx).1.as_deref(), Some("a.txt already exists. Are you sure you want to overwrite it?"));
     accept(&workbench, cx);
     assert_eq!(futures::executor::block_on(saved), Ok(Some(dir.join("a.txt"))));
+
+    let missing = dir.join("missing");
+    let fallback = FileDialog { default_path: Some(missing.join("a.txt")), ..FileDialog::default() };
+    let _result = workbench.update(cx, |workbench, cx| workbench.simple_file_dialog(fallback, true, true, cx));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, _| {
+        let id = workbench.quick_inputs.current().unwrap().id;
+        let Some((pick, Owner::SimpleFileDialog(state))) = workbench.quick_inputs.get_with_owner_mut(id) else { panic!("fallback picker") };
+        let path = remote_uri_from(&missing.join("a.txt").to_string_lossy());
+        assert!(matches!(state.validate(pick, Some(&path)), Validation::Invalid));
+    });
+    assert!(!missing.exists());
     std::fs::remove_dir_all(dir).unwrap();
     let _ = std::fs::remove_dir_all(settings);
 }
