@@ -346,6 +346,37 @@ fn notebook_data(source: &str) -> Value {
     json!({ "metadata": {}, "cells": [{ "cellKind": 2, "language": "python", "source": source, "outputs": [], "metadata": {} }] })
 }
 
+#[gpui::test]
+fn a_resolving_notebook_keeps_its_source_after_focus_and_column_change(cx: &mut TestAppContext) {
+    let dir = scratch();
+    let path = dir.join("folder/a.tnb");
+    std::fs::write(&path, "saved").unwrap();
+    let (workbench, receiver, cx) = open_with_notebooks(cx, &dir);
+    let (source, other) = workbench.update_in(cx, |w, window, cx| {
+        let source = w.editors.id;
+        let tab = w.editors.active_tab().unwrap().model_id;
+        let other = w.add_group_beside(crate::editor_grid::Direction::Right);
+        w.focus_group(source, window, cx);
+        let uri = crate::editor::uri_value("file", &path);
+        drop(w.open_with_resolver_in_group(&uri, Some(NOTEBOOK), json!({ "pinned": true }), Some((source, tab)), window, cx));
+        (source, other)
+    });
+    cx.run_until_parked();
+    answer(next_message(&receiver, "resolveTextContent"), json!("saved"), cx);
+    workbench.update_in(cx, |w, window, cx| {
+        w.add_group_beside(crate::editor_grid::Direction::Left);
+        w.focus_group(other, window, cx);
+    });
+    answer(next_message(&receiver, "$dataToNotebook"), notebook_data("x"), cx);
+    workbench.read_with(cx, |w, _| {
+        let shown = |group| w.editors.group_tabs(group).0.iter().any(|tab| tab.document().scheme == crate::notebook::NOTEBOOK_EDITOR_SCHEME);
+        assert!(shown(source));
+        assert!(!shown(other));
+        assert_eq!(w.editors.id, other);
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// notebookEditorModel.ts with workingCopyBackupTracker.ts: a dirty notebook backs up the serializer's bytes as a
 /// `notebook/<type>/<type>` working copy, a quit keeps it, the next window opens the notebook in the background
 /// from it (`$dataToNotebook` of the backed up bytes) and dirty, and a revert drops the backup.

@@ -676,9 +676,22 @@ impl Workbench {
 
     /// Shows the notebook of `uri` as `view_type`, resolving its model first when it is not open.
     pub(super) fn open_notebook(&mut self, uri: Value, view_type: String, options: Value, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.open_notebook_in_group(uri, view_type, options, None, window, cx)
+    }
+
+    pub(super) fn open_notebook_in_group(&mut self, uri: Value, view_type: String, options: Value, source: Option<(u32, u32)>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let key = notebook::uri_string(&uri);
+        // Resolve the source column only when this model can actually be shown.
+        let show = move |workbench: &mut Self, key: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let mut options = options;
+            if let Some(source) = source {
+                workbench.with_source_editor_group(source, &mut options, cx, |workbench, options, _, cx| workbench.show_notebook(key, options, window, cx))
+            } else {
+                workbench.show_notebook(key, &options, window, cx)
+            }
+        };
         if self.host.notebooks.model(&key).is_some() {
-            return Outcome::Ready(self.show_notebook(&key, &options, window, cx));
+            return Outcome::Ready(show(self, &key, window, cx));
         }
         let (sender, receiver) = oneshot::channel();
         // The editor input's model reference: the resolved model stays until its editor shows it.
@@ -689,7 +702,7 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             let result = resolve_notebook(&workbench, cx, uri.clone(), view_type, None, false).await;
             let shown = workbench.update_in(cx, |workbench, window, cx| {
-                let shown = result.and_then(|_| workbench.show_notebook(&key, &options, window, cx));
+                let shown = result.and_then(|_| show(workbench, &key, window, cx));
                 if opening {
                     workbench.host.notebooks.held.retain(|held| *held != key);
                 }
