@@ -130,10 +130,7 @@ impl Task {
             depends_on: Vec::new(),
             depends_in_sequence: false,
             run_options: dto["runOptions"].clone(),
-            workspace_folder: match &source["scope"] {
-                Value::Object(_) => folder,
-                _ => workspace_folder.map(Path::to_path_buf),
-            },
+            workspace_folder: workspace_folder.map(Path::to_path_buf),
             from_workspace_file: false,
             configures: false,
         })
@@ -142,7 +139,9 @@ impl Task {
     /// `createCustomTask`: a configuration's properties over the provided task it configures.
     pub fn customize(&self, configuration: &Task) -> Task {
         let mut task = self.clone();
-        task.id = configuration.id.clone();
+        if !(self.source["scope"].is_object() && (configuration.from_workspace_file || configuration.is_user())) {
+            task.id = configuration.id.clone();
+        }
         task.name = configuration.name.clone();
         task.label = configuration.label.clone();
         task.source = configuration.source.clone();
@@ -178,9 +177,11 @@ impl Task {
 
     /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
     pub fn configures_task(&self, provided: &Task) -> bool {
+        let scope = &provided.source["scope"];
         self.configures && self.definition["_key"] == provided.definition["_key"]
-            && (!provided.source["scope"].is_object() || self.workspace_folder.as_deref().zip(provided.workspace_folder.as_deref())
-                .is_some_and(|(configured, provided)| local_folder_key(configured) == local_folder_key(provided)))
+            && (!scope.is_object() || self.from_workspace_file || self.is_user()
+                || self.workspace_folder.as_deref().zip(crate::debug::configuration_folder(scope).as_deref())
+                    .is_some_and(|(configured, provided)| local_folder_key(configured) == local_folder_key(provided)))
     }
 }
 
@@ -418,19 +419,23 @@ mod tests {
         let definitions = definitions(&[("vscode.npm", &contributed)]);
         let config = json!({ "tasks": [{ "type": "npm", "script": "build", "dependsOn": "prepare", "runOptions": { "instanceLimit": 2 } }] });
         let scope = json!({ "scheme": "file", "path": "/alpha" });
-        let dto = json!({ "name": "build", "definition": { "type": "npm", "script": "build" }, "source": { "extensionId": "vscode.npm", "scope": scope }, "execution": { "commandLine": "npm run build" } });
-        let provided = Task::from_dto(&dto, definitions.first(), None).unwrap();
+        let dto = json!({ "name": "build", "definition": { "type": "npm", "script": "build" }, "source": { "extensionId": "vscode.npm", "scope": { "scheme": "file", "path": "/bravo" } }, "execution": { "commandLine": "npm run build" } });
+        let provided = Task::from_dto(&dto, definitions.first(), Some(Path::new("/alpha"))).unwrap();
+        assert_eq!(provided.workspace_folder.as_deref(), Some(Path::new("/alpha")), "scope does not change the existing execution context");
         let (mut configured, errors) = parse_tasks_json(&config, Path::new("/alpha"), &scope, &definitions, &mut |_| unreachable!());
         assert!(errors.is_empty());
         let mut configuration = configured.pop().unwrap();
+        assert!(!configuration.configures_task(&provided), "Alpha-local settings must not customize Bravo");
         configuration.from_workspace_file = true;
-        assert!(configuration.configures_task(&provided));
+        assert!(configuration.configures_task(&provided), "a shared configuration may customize a non-first provider");
         let merged = provided.customize(&configuration);
         assert!(merged.from_workspace_file);
+        assert_eq!(merged.id, provided.id, "the shared alias keeps its provider's scoped identity");
         assert_eq!(merged.run_options, json!({ "instanceLimit": 2 }));
         assert_eq!(merged.depends_on, [json!("prepare")]);
-        configuration.workspace_folder = Some(PathBuf::from("/bravo"));
-        assert!(!configuration.configures_task(&provided));
+        configuration.from_workspace_file = false;
+        configuration.source = json!({ "label": "User" });
+        assert!(configuration.configures_task(&provided));
     }
 
     #[test]
