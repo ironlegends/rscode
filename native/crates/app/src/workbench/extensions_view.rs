@@ -446,7 +446,6 @@ impl Workbench {
             Err(error) => eprintln!("[extensions] scanning the user extensions: {error:#}"),
         }
         exthost::zed_manifest::resolve_language_ids(&mut installed, &[]);
-        self.invalidate_rescanned_extension_selection(&installed);
         self.extensions_viewlet.installed = installed;
         self.sync_language_packs();
         scanned
@@ -1457,7 +1456,7 @@ impl Workbench {
                 for gallery in found {
                     let id = gallery.id.to_lowercase();
                     checked.insert(id.clone());
-                    workbench.replace_extension_gallery(id, gallery);
+                    workbench.extensions_viewlet.gallery.insert(id, gallery);
                 }
                 workbench.refresh_extensions_views(cx);
                 workbench.auto_update_extensions(&checked, cx);

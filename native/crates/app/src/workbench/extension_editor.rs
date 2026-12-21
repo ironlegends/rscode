@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use exthost::scan::ScannedExtension;
 use exthost::stores::GalleryExtension;
 use gpui::{Bounds, ClickEvent, Context, DispatchPhase, Div, FontWeight, MouseButton, Pixels, ScrollDelta, ScrollEvent, ScrollHandle, Window, canvas, div, point, prelude::*, px};
 use super::markdown_document::{Sanitizer, highlight_markdown_code, render_markdown_document};
@@ -45,6 +44,7 @@ pub struct ExtensionEditor {
     pub tab: Tab,
     readme: Markdown,
     changelog: Markdown,
+    has_local_changelog: bool,
     /// The webview of the shown markdown tab and the tab it shows.
     webview: Option<(Tab, Webview)>,
     /// The selected feature of the Features tab.
@@ -79,12 +79,16 @@ impl Workbench {
             self.close_modal_editor(window, cx);
         }
         self.leave_locked_group(EXTENSION_EDITOR_SCHEME, &path);
+        let has_local_changelog = has_local_changelog(extension.local.as_ref());
         if let Some(index) = self.editors.editors.iter().position(|editor| editor.document().is(EXTENSION_EDITOR_SCHEME, &path)) {
             self.editors.activate(index);
+            if let Some(editor) = self.extension_editors.iter_mut().find(|editor| editor.path == path) {
+                editor.has_local_changelog = has_local_changelog;
+            }
         } else {
             let document = TextDocument::from_text(EXTENSION_EDITOR_SCHEME, &path, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());
             self.extension_editors.retain(|editor| editor.path != path);
-            self.extension_editors.push(ExtensionEditor { id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
+            self.extension_editors.push(ExtensionEditor { id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
             self.editors.open(document, preview);
         }
         self.editors_changed(cx);
@@ -121,36 +125,28 @@ impl Workbench {
         self.find_extension(&editor.id)
     }
 
-    fn selected_extension_editor(&self) -> Option<&ExtensionEditor> {
-        let model = self.text_selection.extension_selection_model()?;
-        let tab = self.editors.all_editors().find(|tab| tab.model_id == model && tab.document().scheme == EXTENSION_EDITOR_SCHEME)?;
-        self.extension_editors.iter().find(|editor| editor.path == tab.document().path)
-    }
-
-    /// Install, uninstall and profile rescans can replace the selected details without changing the tab.
-    pub(super) fn invalidate_rescanned_extension_selection(&mut self, installed: &[ScannedExtension]) {
-        let Some(editor) = self.selected_extension_editor() else { return };
-        let relevant = |extension: &&ScannedExtension| extension.id.eq_ignore_ascii_case(&editor.id);
-        let before = self.extensions_viewlet.installed.iter().filter(relevant);
-        if !before.map(|entry| (&entry.location, &entry.description)).eq(installed.iter().filter(relevant).map(|entry| (&entry.location, &entry.description))) {
-            self.text_selection.retain_extension_selection(None);
+    /// Selecting the header leaves GPUI logically blurred, so Windows needs the exact pane's WebView2 to return native keyboard focus.
+    #[cfg(target_os = "windows")]
+    pub(super) fn release_extension_selection_keyboard(&self, surface: TextSurface) {
+        let TextSurface::Extension(group, model) = surface else { return };
+        if group != self.editors.id && self.editors.group(group).is_none() { return; }
+        let Some((pane, _)) = self.editors.group_active(group) else { return };
+        if pane.model_id != model || pane.document().scheme != EXTENSION_EDITOR_SCHEME { return; }
+        let webview = self.extension_editors.iter().find(|editor| editor.path == pane.document().path).and_then(|editor| editor.webview.as_ref());
+        if let Some((_, webview)) = webview {
+            webview.release_keyboard();
         }
-    }
-
-    /// An installed editor without its own gallery snapshot shows the update's publisher, name and description.
-    pub(super) fn replace_extension_gallery(&mut self, id: String, gallery: GalleryExtension) {
-        if self.selected_extension_editor().is_some_and(|editor| editor.gallery.is_none() && editor.id.eq_ignore_ascii_case(&id))
-            && self.extensions_viewlet.gallery.get(&id) != Some(&gallery)
-        {
-            self.text_selection.retain_extension_selection(None);
-        }
-        self.extensions_viewlet.gallery.insert(id, gallery);
     }
 
     /// After a change: editors whose extension was uninstalled keep their gallery entry; the markdown stays.
     pub(super) fn refresh_extension_editors(&mut self) {
         let open: Vec<PathBuf> = self.editors.editors.iter().filter(|editor| editor.document().scheme == EXTENSION_EDITOR_SCHEME).map(|editor| editor.document().path.clone()).collect();
         self.extension_editors.retain(|editor| open.contains(&editor.path));
+        let installed = &self.extensions_viewlet.installed;
+        for editor in &mut self.extension_editors {
+            let local = installed.iter().find(|local| local.id.eq_ignore_ascii_case(&editor.id));
+            editor.has_local_changelog = has_local_changelog(local);
+        }
     }
 
     /// The README or CHANGELOG: the installed copy's file, else the gallery asset (`ExtensionEditor.extensionReadme`).
@@ -325,10 +321,10 @@ impl Workbench {
         let Some(editor) = self.extension_editors.iter().find(|editor| editor.path == path) else { return div().flex_1() };
         let Some(extension) = self.editor_extension(editor) else { return div().flex_1() };
         let surface = TextSurface::Extension(self.editors.id, self.editors.pane_editor().expect("extension editor is drawn in a pane").model_id);
-        self.text_selection.begin(surface);
+        let finish_selection = self.text_selection.begin_extension(surface);
         let header = self.extension_editor_header(surface, &extension, cx).relative().child(super::panel::size_tracker(editor.header_bounds.clone()));
         let manifest = extension.local.as_ref().map(|local| local.description.clone());
-        let has_changelog = extension.local.as_ref().is_some_and(|local| local_markdown_path(&local.location, "changelog").is_some()) || extension.gallery.as_ref().is_some_and(|gallery| gallery.changelog.is_some());
+        let has_changelog = editor.has_local_changelog || extension.gallery.as_ref().is_some_and(|gallery| gallery.changelog.is_some());
         let mut tabs = vec![(Tab::Details, localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#details"), "Details"))];
         if manifest.is_some() || extension.gallery.as_ref().is_some_and(|gallery| gallery.manifest.is_some()) {
             tabs.push((Tab::Features, localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#features"), "Features")));
@@ -364,6 +360,7 @@ impl Workbench {
             .child(super::panel::size_tracker(editor.page_bounds.clone()))
             .child(page)
             .child(self.page_scroll_layer(EXTENSION_PAGE, &editor.page, cx));
+        finish_selection();
         self.text_selection_root(surface, root, cx)
     }
 
@@ -755,6 +752,10 @@ fn is_builtin(installed: &[exthost::scan::ScannedExtension], id: &str) -> bool {
 fn local_markdown_path(folder: &Path, name: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(folder).ok()?;
     entries.flatten().map(|entry| entry.path()).find(|path| path.file_stem().is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case(name)) && path.is_file())
+}
+
+fn has_local_changelog(local: Option<&exthost::scan::ScannedExtension>) -> bool {
+    local.is_some_and(|local| local_markdown_path(&local.location, "changelog").is_some())
 }
 
 fn local_markdown(folder: &Path, name: &str) -> Option<String> {
@@ -1163,11 +1164,22 @@ mod tests {
         assert!(!selected(cx).is_empty());
         workbench.update_in(cx, |workbench, _, cx| {
             let id = "vscode.markdown-language-features".to_owned();
-            workbench.replace_extension_gallery(id.clone(), GalleryExtension { id, description: "Gallery description.".into(), ..GalleryExtension::default() });
+            workbench.extensions_viewlet.gallery.insert(id.clone(), GalleryExtension { id, store: "disabled-fixture".into(), description: "Gallery description.".into(), ..GalleryExtension::default() });
             workbench.refresh_extensions_views(cx);
         });
         cx.run_until_parked();
         assert!(selected(cx).is_empty(), "the gallery description replaces the old selectable text");
+        let description = cx.debug_bounds("extension-description").unwrap();
+        let start = description.origin + point(px(0.5), px(2.));
+        let end = description.bottom_right() - point(px(1.), px(2.));
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(end, MouseButton::Left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+        assert_eq!(selected(cx), "Gallery description.");
+        workbench.update_in(cx, |workbench, _, cx| workbench.stores_changed(cx));
+        cx.run_until_parked();
+        assert!(selected(cx).is_empty(), "removed gallery text must not select its local replacement");
+
     }
 
     /// A wheel near the bottom right of the page: over the side panel of the Details tab, or the header that hides it.

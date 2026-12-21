@@ -28,6 +28,7 @@ pub(super) struct TextSelection {
     anchor: (usize, usize),
     head: (usize, usize),
     selecting: bool,
+    extension_changed: Rc<Cell<bool>>,
 }
 
 struct SelectableText {
@@ -48,20 +49,13 @@ impl TextSelection {
     }
 
     pub(super) fn is_collapsed(&self) -> bool {
-        self.anchor == self.head
+        self.anchor == self.head || self.extension_changed.get()
     }
 
     /// Drops the selection when it is in `surface`, whose content changed under it.
     pub(super) fn collapse_in(&mut self, surface: TextSurface) {
         if self.surface == surface {
             self.head = self.anchor;
-        }
-    }
-
-    pub(super) fn extension_selection_model(&self) -> Option<u32> {
-        match self.surface {
-            TextSurface::Extension(_, model) => Some(model),
-            _ => None,
         }
     }
 
@@ -93,6 +87,28 @@ impl TextSelection {
         }
     }
 
+    /// Retire the selected range if a redraw replaces its texts, even when the editor and row indices survive.
+    pub(super) fn begin_extension(&self, surface: TextSurface) -> impl FnOnce() + '_ {
+        let (start, end) = self.ordered();
+        let range = start.0..=end.0;
+        let before = if self.surface == surface && !self.extension_changed.get() {
+            Some(self.with_texts(surface, |texts| {
+                texts.get(range.clone()).unwrap_or_default().iter().map(|text| (text.text.clone(), text.separator)).collect::<Vec<_>>()
+            }))
+        } else {
+            None
+        };
+        self.begin(surface);
+        move || {
+            if let Some(before) = before {
+                let unchanged = self.with_texts(surface, |texts| texts.get(range).is_some_and(|texts| {
+                    texts.iter().map(|text| (&text.text, text.separator)).eq(before.iter().map(|(text, separator)| (text, *separator)))
+                }));
+                self.extension_changed.set(!unchanged);
+            }
+        }
+    }
+
     fn with_texts<R>(&self, surface: TextSurface, read: impl FnOnce(&[SelectableText]) -> R) -> R {
         let surfaces = self.surfaces.borrow();
         let texts = surfaces.iter().find(|(drawn, _)| *drawn == surface).map_or(&[][..], |(_, texts)| texts.as_slice());
@@ -121,13 +137,36 @@ impl TextSelection {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn extension_selection_does_not_copy_changed_text_after_a_redraw() {
+    let surface = TextSurface::Extension(1, 2);
+    let mut selection = TextSelection::default();
+    let redraw = |selection: &TextSelection, labels: &[&str]| {
+        let finish = selection.begin_extension(surface);
+        selection.surfaces.borrow_mut()[0].1.extend(labels.iter().map(|text| SelectableText {
+            layout: TextLayout::default(), text: (*text).to_owned().into(), bounds: Rc::default(), separator: "\n",
+        }));
+        finish();
+    };
+    redraw(&selection, &["59 seconds ago", "Gallery text."]);
+    selection.surface = surface;
+    selection.head = (0, 2);
+    redraw(&selection, &["59 seconds ago", "Package text."]);
+    assert_eq!(selection.to_text(), "59", "unselected rows can change");
+    redraw(&selection, &["1 minute ago", "Package text."]);
+    assert!(selection.to_text().is_empty(), "relative text changed");
+    redraw(&selection, &["59 seconds ago", "Gallery text."]);
+    assert!(selection.to_text().is_empty(), "an expired selection never returns");
+}
+
 impl Workbench {
     /// `root` as the box of `surface`'s texts: a press places the selection, two select the word and three the text, a
     /// drag or a shift press moves its head, a press elsewhere clears it.
     pub(super) fn text_selection_root<E: ParentElement + InteractiveElement>(&self, surface: TextSurface, root: E, cx: &mut Context<Self>) -> E {
         let workbench = cx.entity();
         let require_hit = matches!(surface, TextSurface::Extension(..));
-        let selecting = self.text_selection.selecting && self.text_selection.surface == surface;
+        let selecting = self.text_selection.selecting && !self.text_selection.extension_changed.get() && self.text_selection.surface == surface;
         // The drag goes on outside the text, as the browser's.
         let drag = canvas(
             |_, _, _| (),
@@ -153,8 +192,9 @@ impl Workbench {
         .size_0();
         root.child(drag)
             .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
-                workbench.press_text_selection(surface, event, require_hit, cx);
-                if require_hit && workbench.text_selection.selecting {
+                if workbench.press_text_selection(surface, event, require_hit, cx) && require_hit {
+                    #[cfg(target_os = "windows")]
+                    workbench.release_extension_selection_keyboard(surface);
                     window.blur(cx);
                 }
             }))
@@ -168,16 +208,16 @@ impl Workbench {
             }))
     }
 
-    fn press_text_selection(&mut self, surface: TextSurface, event: &MouseDownEvent, require_hit: bool, cx: &mut Context<Self>) {
+    fn press_text_selection(&mut self, surface: TextSurface, event: &MouseDownEvent, require_hit: bool, cx: &mut Context<Self>) -> bool {
         let Some(at) = self.text_selection_at(surface, event.position, require_hit) else {
             if self.text_selection.surface == surface && !self.text_selection.is_collapsed() {
                 self.text_selection.collapse_in(surface);
                 self.text_selection.selecting = false;
                 self.notify_text_selection(surface, cx);
             }
-            return;
+            return false;
         };
-        let same_surface = self.text_selection.surface == surface;
+        let same_surface = self.text_selection.surface == surface && !self.text_selection.extension_changed.get();
         let (anchor, head) = self.text_selection.with_texts(surface, |texts| {
             let text = &texts[at.0].text;
             match event.click_count {
@@ -192,6 +232,7 @@ impl Workbench {
         });
         let selection = &mut self.text_selection;
         let clear_other_surface = !same_surface && !selection.is_collapsed();
+        selection.extension_changed.set(false);
         (selection.surface, selection.anchor, selection.head, selection.selecting) = (surface, anchor, head, true);
         if clear_other_surface {
             // Debug Console and Test Results can be moved; retire their old highlight as well.
@@ -199,10 +240,11 @@ impl Workbench {
         } else {
             self.notify_text_selection(surface, cx);
         }
+        true
     }
 
     fn move_text_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if !self.text_selection.selecting { return; }
+        if !self.text_selection.selecting || self.text_selection.extension_changed.get() { return; }
         let surface = self.text_selection.surface;
         let Some(at) = self.text_selection_at(surface, position, false).filter(|at| *at != self.text_selection.head) else { return };
         self.text_selection.head = at;
@@ -250,6 +292,7 @@ impl Workbench {
         let selection = &self.text_selection;
         let (start, end) = selection.ordered();
         let painted = selection.surface == surface && !selection.is_collapsed() && (start.0..=end.0).contains(&index);
+        let changed = (painted && matches!(surface, TextSurface::Extension(..))).then(|| selection.extension_changed.clone());
         let color = match self.theme.color("selection.background") {
             Some(_) => self.color("selection.background"),
             None if self.theme.kind.is_light() => gpui::rgb(0xb0d4fb),
@@ -264,7 +307,7 @@ impl Workbench {
                 }
             },
             move |_, _, window, _| {
-                if !painted {
+                if !painted || changed.as_ref().is_some_and(|changed| changed.get()) {
                     return;
                 }
                 let from = if index == start.0 { start.1 } else { 0 };
