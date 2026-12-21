@@ -138,6 +138,10 @@ fn different_extension_details_stay_visible_in_both_groups(cx: &mut TestAppConte
     assert_eq!(visible(cx), both);
     run(&workbench, "workbench.action.closeActiveEditor", cx);
     assert_eq!(visible(cx), [PathBuf::from("fixture.first")]);
+    run(&workbench, "workbench.action.newEmptyEditorWindow", cx);
+    assert_eq!(cx.windows().len(), 2);
+    assert_ne!(workbench.read_with(cx, |workbench, _| workbench.part_of_group(workbench.editor_group_id())), Some(MAIN_PART));
+    assert_eq!(visible(cx), [PathBuf::from("fixture.first")], "auxiliary focus does not remount the main README");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

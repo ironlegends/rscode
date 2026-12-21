@@ -182,8 +182,8 @@ impl Workbench {
         use super::{editor_groups::MAIN_PART, layout::Part};
         let active = self.editors.id;
         let mut groups = match self.part_of_group(active) {
-            // Auxiliary windows keep their single active view.
-            Some(part) if part != MAIN_PART => vec![active],
+            // Keep the single-view behavior for an auxiliary extension, not when it focuses another editor.
+            Some(part) if part != MAIN_PART && self.editors.active_tab().is_some_and(|tab| tab.document().scheme == EXTENSION_EDITOR_SCHEME) => vec![active],
             _ if !self.is_part_visible(Part::Editor) => return Vec::new(),
             _ => self.editor_groups.part_grid(MAIN_PART).map_or_else(
                 || self.part_groups(MAIN_PART),
