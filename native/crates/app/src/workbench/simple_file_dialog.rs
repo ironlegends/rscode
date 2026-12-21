@@ -300,7 +300,11 @@ impl Workbench {
     /// The prompt answered no: the file pick shows again with its items, and the accept is over.
     /// `edited` is the path typed in the prompt, which the picker continues.
     fn show_simple_file_dialog_again(&mut self, dialog: i64, edited: Option<(String, (usize, usize))>, window: &mut Window, cx: &mut Context<Self>) {
+        let displaced = self.quick_inputs.visible.is_some_and(|id| id != dialog);
         let Some(Owner::SimpleFileDialog(state)) = self.quick_inputs.owner_mut(dialog) else { return };
+        if state.fallback_save && displaced {
+            return self.resolve_simple_file_dialog(dialog, Vec::new(), window, cx);
+        }
         state.hidden = false;
         state.is_resolving -= 1;
         state.is_accept_handled = false;

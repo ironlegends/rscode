@@ -85,6 +85,22 @@ fn the_simple_dialog_lists_a_folder_and_picks_a_typed_file(cx: &mut gpui::TestAp
     accept(&workbench, cx);
     assert_eq!(futures::executor::block_on(saved), Ok(Some(dir.join("a.txt"))));
 
+    let dialog = FileDialog { default_path: Some(dir.join("a.txt")), ..FileDialog::default() };
+    let mut fallback = workbench.update(cx, |workbench, cx| workbench.simple_file_dialog(dialog, true, true, cx));
+    cx.run_until_parked();
+    accept(&workbench, cx);
+    assert_eq!(shown(&workbench, cx).1.as_deref(), Some("a.txt already exists. Are you sure you want to overwrite it?"));
+    let mut newer = workbench.update_in(cx, |workbench, window, cx| {
+        let mut pick = QuickInput::new(0, Kind::QuickPick);
+        pick.set_items(vec![Entry::Item(Item { handle: 7, label: "Keep".into(), ..Item::default() })]);
+        pick.set_active_items(&[7]);
+        workbench.choose(pick, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(fallback.try_recv(), Ok(Some(Vec::new())));
+    accept(&workbench, cx);
+    assert_eq!(newer.try_recv(), Ok(Some(Ok(json!(7)))));
+
     let missing = dir.join("missing");
     let fallback = FileDialog { default_path: Some(missing.join("a.txt")), ..FileDialog::default() };
     let _result = workbench.update(cx, |workbench, cx| workbench.simple_file_dialog(fallback, true, true, cx));
