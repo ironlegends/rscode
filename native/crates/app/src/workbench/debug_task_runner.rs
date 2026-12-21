@@ -62,7 +62,7 @@ pub(super) async fn run_task_and_check_errors(this: &WeakEntity<Workbench>, cx: 
     }
     let summary = match run_task(this, cx, task_id, folder).await {
         Ok(summary) => summary,
-        Err(message) => return task_error_choice(this, cx, message).await,
+        Err(message) => return task_error_choice(this, cx, message, task_id, folder).await,
     };
     if summary.as_ref().is_some_and(|summary| summary.exit_code.is_none() || summary.cancelled) {
         return Ok(false);
@@ -108,11 +108,12 @@ pub(super) async fn run_task_and_check_errors(this: &WeakEntity<Workbench>, cx: 
 
 /// The `catch` of `runTaskAndCheckErrors`: the choice remembered for this message, else Debug Anyway, Configure Task
 /// or Cancel.
-async fn task_error_choice(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, message: String) -> Result<bool, String> {
+async fn task_error_choice(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, message: String, task_id: &Value, folder: Option<&Path>) -> Result<bool, String> {
+    let key = task_error_choice_key(&message, task_id, folder);
     let mut choices: Map<String, Value> = on_workbench(this, cx, |workbench, _, _| {
         workbench.workspace_storage.lock().unwrap().get(DEBUG_TASK_ERROR_CHOICE_KEY).and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default()
     })?;
-    let choice = match choices.get(&message).and_then(Value::as_u64) {
+    let choice = match choices.get(&key).and_then(Value::as_u64) {
         Some(choice) => choice as usize,
         None => {
             let answer = on_workbench(this, cx, |_, window, cx| {
@@ -120,7 +121,7 @@ async fn task_error_choice(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowCon
             })?;
             let (choice, remember) = answer.await.unwrap_or((2, false));
             if remember {
-                choices.insert(message, json!(choice));
+                choices.insert(key, json!(choice));
                 let stored = Value::Object(choices).to_string();
                 on_workbench(this, cx, |workbench, _, _| workbench.workspace_storage.lock().unwrap().set(DEBUG_TASK_ERROR_CHOICE_KEY, stored))?;
             }
@@ -254,6 +255,11 @@ fn no_task(task_id: &Value) -> bool {
     task_id.is_null() || task_id == ""
 }
 
+/// Never reuse a remembered missing-task decision across launch folders.
+fn task_error_choice_key(message: &str, task_id: &Value, folder: Option<&Path>) -> String {
+    folder.map_or_else(|| message.to_owned(), |folder| json!([local_folder_key(folder), task_id, message]).to_string())
+}
+
 /// The task's name as the messages show it: the label, or the identifier as JSON.
 fn task_label(task_id: &Value) -> String {
     match task_id.as_str() {
@@ -373,6 +379,9 @@ mod tests {
         let merged = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo")], vec![provided]);
         assert_eq!(scoped(&merged).as_deref(), Some("bravo"));
         assert_eq!(merged[0].workspace_folder.as_deref(), Some(Path::new("bravo")));
+        let decision = |folder| task_error_choice_key("Missing build", &reference, Some(Path::new(folder)));
+        assert_ne!(decision("alpha"), decision("bravo"));
+        assert_ne!(decision("bravo"), task_error_choice_key("Missing build", &reference, None));
     }
 
     #[gpui::test]
