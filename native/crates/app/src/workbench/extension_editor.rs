@@ -318,10 +318,14 @@ impl Workbench {
 
     /// The body of an extension editor (extensionEditor.css `.extension-editor`).
     pub(super) fn extension_editor_body(&self, path: &Path, window: &Window, cx: &mut Context<Self>) -> Div {
-        let Some(editor) = self.extension_editors.iter().find(|editor| editor.path == path) else { return div().flex_1() };
-        let Some(extension) = self.editor_extension(editor) else { return div().flex_1() };
         let surface = TextSurface::Extension(self.editors.id, self.editors.pane_editor().expect("extension editor is drawn in a pane").model_id);
         let finish_selection = self.text_selection.begin_extension(surface);
+        let Some((editor, extension)) = self.extension_editors.iter().find(|editor| editor.path == path)
+            .and_then(|editor| self.editor_extension(editor).map(|extension| (editor, extension)))
+        else {
+            finish_selection();
+            return div().flex_1();
+        };
         let header = self.extension_editor_header(surface, &extension, cx).relative().child(super::panel::size_tracker(editor.header_bounds.clone()));
         let manifest = extension.local.as_ref().map(|local| local.description.clone());
         let has_changelog = editor.has_local_changelog || extension.gallery.as_ref().is_some_and(|gallery| gallery.changelog.is_some());
@@ -1179,7 +1183,25 @@ mod tests {
         workbench.update_in(cx, |workbench, _, cx| workbench.stores_changed(cx));
         cx.run_until_parked();
         assert!(selected(cx).is_empty(), "removed gallery text must not select its local replacement");
-
+        let description = cx.debug_bounds("extension-description").unwrap();
+        let start = description.origin + point(px(0.5), px(2.));
+        let end = description.bottom_right() - point(px(1.), px(2.));
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(end, MouseButton::Left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+        assert_eq!(selected(cx), "A replacement description.");
+        let model = workbench.update_in(cx, |workbench, _, cx| {
+            let model = workbench.editors.pane_editor().unwrap().model_id;
+            workbench.extensions_viewlet.builtins.clear();
+            workbench.refresh_extensions_views(cx);
+            model
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.editors.pane_editor().map(|pane| pane.model_id), Some(model));
+            assert!(workbench.find_extension("vscode.markdown-language-features").is_none());
+            assert!(workbench.text_selection.to_text().is_empty(), "a still-open tab cannot copy a removed extension");
+        });
     }
 
     /// A wheel near the bottom right of the page: over the side panel of the Details tab, or the header that hides it.
