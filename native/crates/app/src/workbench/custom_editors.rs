@@ -1057,10 +1057,17 @@ impl Workbench {
             // editorResolverService.ts `moveExistingEditorForResource`: a singleton editor in another group moves here.
             let (group, index) = self.webview_editor_group(&handle).expect("the panel's editor is open");
             if group != self.editors.id {
+                // A delayed Settings open keeps the group the user switched to, but the moved view no longer owns its keyboard.
+                let keep_group = later_group == Some(group) && group != crate::editor::MODAL_GROUP;
+                if keep_group
+                    && let Some(view) = self.webview_panel_mut(&handle).and_then(|panel| panel.webview.as_ref())
+                    && view.has_keyboard()
+                {
+                    view.release_keyboard();
+                }
                 let editor = self.with_group(group, |workbench| workbench.editors.take_editor(index));
                 self.insert_moved_editor(editor);
-                // A delayed Settings open must not close the group the user switched to; the modal still closes when empty.
-                if later_group != Some(group) || group == crate::editor::MODAL_GROUP {
+                if !keep_group {
                     self.close_group_if_empty(group);
                 }
             }
