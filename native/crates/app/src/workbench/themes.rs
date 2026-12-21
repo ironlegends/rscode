@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::{Context, Task, Window};
 use config::service::Settings;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::Workbench;
 use super::quick_access::show_failure;
@@ -80,28 +80,69 @@ pub fn color_theme_setting_id(settings: &Settings, host: HostColorScheme) -> &'s
 pub(crate) fn resolve_configured_color_theme(
     themes: &[ColorThemeEntry], settings: &Settings, host: HostColorScheme,
 ) -> Theme {
-    configured_color_theme_resolver(settings, host)(themes)
+    let plan = ConfiguredColorTheme::snapshot(settings, host);
+    plan.named(themes).or_else(|| plan.alternates(themes).find_map(|entry| entry.load().ok()))
+        .unwrap_or_else(|| Theme::registry_defaults(plan.kind))
 }
 
-/// Snapshot the selected setting before touching theme assets.
-fn configured_color_theme_resolver(settings: &Settings, host: HostColorScheme) -> impl FnOnce(&[ColorThemeEntry]) -> Theme + use<> {
-    let key = color_theme_setting_id(settings, host);
-    let configured = settings.get_value(Some(key), &Default::default());
-    let default = settings.registry.property(key).expect("the color theme settings are registered").default.as_str().map(str::to_owned);
-    let kind = match key {
-        "workbench.preferredLightColorTheme" => ThemeKind::Light,
-        "workbench.preferredHighContrastColorTheme" => ThemeKind::HighContrastDark,
-        "workbench.preferredHighContrastLightColorTheme" => ThemeKind::HighContrastLight,
-        _ => ThemeKind::Dark,
-    };
-    move |themes| {
-        let chosen = [configured.as_ref().and_then(|id| id.as_str()), default.as_deref()].into_iter().flatten().find_map(|id| {
+struct ConfiguredColorTheme {
+    configured: Option<Value>,
+    default: Option<String>,
+    kind: ThemeKind,
+}
+
+impl ConfiguredColorTheme {
+    /// Own the selection so a settings guard can be dropped before reading any assets.
+    fn snapshot(settings: &Settings, host: HostColorScheme) -> Self {
+        let key = color_theme_setting_id(settings, host);
+        let configured = settings.get_value(Some(key), &Default::default());
+        let default = settings.registry.property(key).expect("the color theme settings are registered").default.as_str().map(str::to_owned);
+        let kind = match key {
+            "workbench.preferredLightColorTheme" => ThemeKind::Light,
+            "workbench.preferredHighContrastColorTheme" => ThemeKind::HighContrastDark,
+            "workbench.preferredHighContrastLightColorTheme" => ThemeKind::HighContrastLight,
+            _ => ThemeKind::Dark,
+        };
+        Self { configured, default, kind }
+    }
+
+    fn named(&self, themes: &[ColorThemeEntry]) -> Option<Theme> {
+        [self.configured.as_ref().and_then(Value::as_str), self.default.as_deref()].into_iter().flatten().find_map(|id| {
             themes.iter().find(|entry| entry.settings_id == id).and_then(|entry| entry.load().ok())
-        });
-        if let Some(theme) = chosen { return theme }
+        })
+    }
+
+    fn alternates<'a>(&self, themes: &'a [ColorThemeEntry]) -> impl Iterator<Item = &'a ColorThemeEntry> + use<'a> {
+        let kind = self.kind;
         let mut seen = std::collections::HashSet::new();
-        themes.iter().filter(|&entry| seen.insert(entry.settings_id.as_str()) && entry.kind == kind)
-            .find_map(|entry| entry.load().ok()).unwrap_or_else(|| Theme::registry_defaults(kind))
+        themes.iter().filter(move |&entry| seen.insert(entry.settings_id.as_str()) && entry.kind == kind)
+    }
+}
+
+/// One live alternate read per workbench. A new restore replaces the queued job, not the running read.
+#[derive(Default)]
+pub(super) struct AutomaticColorRestore {
+    revision: u64,
+    running: bool,
+    queued: Option<(ThemeKind, Vec<ColorThemeEntry>)>,
+}
+
+impl AutomaticColorRestore {
+    fn supersede(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.queued = None;
+    }
+
+    fn take_next(&mut self) -> Option<(u64, ThemeKind, Vec<ColorThemeEntry>)> {
+        if self.running { return None; }
+        let (kind, candidates) = self.queued.take()?;
+        self.running = true;
+        Some((self.revision, kind, candidates))
+    }
+
+    fn finished(&mut self, revision: u64) -> bool {
+        self.running = false;
+        self.revision == revision
     }
 }
 
@@ -245,6 +286,7 @@ impl Workbench {
     fn preview_picker_theme(&mut self, theme_type: ThemeType, id: &str, original_color: Option<Arc<Theme>>, cx: &mut Context<Self>) {
         if let Some(theme) = original_color {
             if self.color_theme_matches(&theme) { return; }
+            self.automatic_color_restore.supersede();
             let mut theme = Arc::unwrap_or_clone(theme);
             theme.set_extension_colors(&self.extensions);
             self.apply_color_theme(theme, cx);
@@ -396,11 +438,45 @@ impl Workbench {
 
     /// `restoreColorTheme`: applies the theme the settings name for the host scheme, without writing it back.
     pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) {
-        let resolve = configured_color_theme_resolver(&self.settings.lock().unwrap(), self.host_colors);
-        let theme = resolve(&self.color_themes);
+        self.automatic_color_restore.supersede();
+        let plan = ConfiguredColorTheme::snapshot(&self.settings.lock().unwrap(), self.host_colors);
+        if let Some(theme) = plan.named(&self.color_themes) {
+            return self.finish_color_theme_restore(theme, cx);
+        }
+        let candidates: Vec<_> = plan.alternates(&self.color_themes).cloned().collect();
+        if candidates.is_empty() {
+            return self.finish_color_theme_restore(Theme::registry_defaults(plan.kind), cx);
+        }
+        self.refresh_color_picker_snapshot();
+        self.automatic_color_restore.queued = Some((plan.kind, candidates));
+        self.start_automatic_color_restore(cx);
+    }
+
+    fn start_automatic_color_restore(&mut self, cx: &mut Context<Self>) {
+        let Some((revision, kind, candidates)) = self.automatic_color_restore.take_next() else { return };
+        let read = cx.background_executor().spawn(async move {
+            candidates.into_iter().find_map(|entry| entry.read_assets().ok().map(|data| (entry, data)))
+        });
+        cx.spawn(async move |workbench, cx| {
+            let resolved = read.await;
+            let _ = workbench.update(cx, |w, cx| {
+                if w.automatic_color_restore.finished(revision) {
+                    let theme = resolved.map(|(entry, data)| entry.build_from_assets(data)).unwrap_or_else(|| Theme::registry_defaults(kind));
+                    w.finish_color_theme_restore(theme, cx);
+                }
+                w.start_automatic_color_restore(cx);
+            });
+        }).detach();
+    }
+
+    fn finish_color_theme_restore(&mut self, theme: Theme, cx: &mut Context<Self>) {
         if !self.color_theme_matches(&theme) {
             self.apply_color_theme(theme, cx);
         }
+        self.refresh_color_picker_snapshot();
+    }
+
+    fn refresh_color_picker_snapshot(&mut self) {
         // A live host/configuration change supersedes a picker snapshot and any queued preview.
         if let Some(id) = self.quick_inputs.current().map(|input| input.id)
             && let Some(Owner::ColorThemes(picker)) = self.quick_inputs.owner_mut(id)
@@ -456,7 +532,10 @@ impl Workbench {
                     return;
                 }
             };
+            self.automatic_color_restore.supersede();
             self.apply_color_theme(theme, cx);
+        } else if target == SettingTarget::Auto {
+            self.automatic_color_restore.supersede();
         }
         if target == SettingTarget::Preview {
             return;

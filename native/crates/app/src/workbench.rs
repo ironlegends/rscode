@@ -358,6 +358,7 @@ pub struct Workbench {
     pub theme: Theme,
     /// The contributed color themes the theme picker offers.
     pub color_themes: Vec<ColorThemeEntry>,
+    automatic_color_restore: themes::AutomaticColorRestore,
     /// The extensions the host runs, whose contributions the workbench reads.
     pub extensions: Vec<exthost::scan::ScannedExtension>,
     /// The repo root: codicon SVGs are read from upstream's own files under it.
@@ -875,6 +876,7 @@ impl Workbench {
         let mut workbench = Workbench {
             theme,
             color_themes: Vec::new(),
+            automatic_color_restore: themes::AutomaticColorRestore::default(),
             extensions: Vec::new(),
             app_root,
             folder: workspace.map(|workspace| FileTree::new(workspace, settings.clone())),

@@ -85,6 +85,49 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[gpui::test]
+fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut TestAppContext) {
+    use super::{HostColorScheme, SettingTarget, ThemeKind};
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let dir = std::env::temp_dir().join(format!("rscode-automatic-color-theme-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.json");
+    let original = r#"{ "window.autoDetectColorScheme": false, "workbench.colorTheme": "missing-color" }"#;
+    std::fs::write(&settings_path, original).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.clone(), None)));
+    let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
+        { "id": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
+        { "id": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" }
+    ]);
+    let (workbench, cx) = cx.add_window_view(|_, cx| {
+        let registry = crate::theme::Theme::registry_defaults(ThemeKind::Dark);
+        let mut workbench = Workbench::new(registry, app_root, None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.color_themes = color_themes(&[extension]).unwrap();
+        workbench.host_colors = HostColorScheme { dark: true, high_contrast: false };
+        workbench
+    });
+    let color = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.theme.settings_id.clone());
+    workbench.update(cx, |w, cx| {
+        w.restore_color_theme(cx);
+        assert!(w.theme.registry_fallback, "the UI callback finishes before the alternate is applied");
+    });
+    cx.run_until_parked();
+    assert_eq!(color(cx), "Fixture Dark");
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
+    workbench.update(cx, |w, cx| {
+        w.apply_color_theme(crate::theme::Theme::registry_defaults(ThemeKind::Dark), cx);
+        w.restore_color_theme(cx);
+        w.set_color_theme("Fixture Light", SettingTarget::Auto, cx);
+    });
+    let chosen = std::fs::read(&settings_path).unwrap();
+    cx.run_until_parked();
+    assert_eq!(color(cx), "Fixture Light");
+    assert_eq!(std::fs::read(&settings_path).unwrap(), chosen);
+    assert_eq!(serde_json::from_slice::<Value>(&chosen).unwrap()["workbench.colorTheme"], json!("Fixture Light"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn rows(workbench: &Workbench, _: &gpui::App) -> Vec<String> {
     let input = workbench.quick_inputs.current().expect("a visible quick input");
     let mut rows = Vec::new();
