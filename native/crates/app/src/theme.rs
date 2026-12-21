@@ -117,6 +117,14 @@ pub struct ColorThemeEntry {
     extension_colors: Arc<ExtensionColors>,
 }
 
+/// The file's declarations, separate from TextMate's thread-local caches.
+pub(crate) struct ParsedColorThemeAssets {
+    colors: HashMap<String, Rgba>,
+    token_colors: Vec<Value>,
+    semantic_rules: Vec<SemanticTokenRule>,
+    file_semantic_highlighting: bool,
+}
+
 impl ColorThemeEntry {
     pub fn load(&self) -> anyhow::Result<Theme> {
         #[cfg(test)]
@@ -136,12 +144,21 @@ impl ColorThemeEntry {
     }
 
     fn load_uncached(&self) -> anyhow::Result<Theme> {
+        self.read_assets().map(|assets| self.build_from_assets(assets))
+    }
+
+    pub(crate) fn read_assets(&self) -> anyhow::Result<ParsedColorThemeAssets> {
         let (mut colors, mut token_colors) = (HashMap::new(), Vec::new());
         let (mut semantic_rules, mut file_semantic_highlighting) = (Vec::new(), false);
         match &self.zed_theme {
             Some(name) => read_zed_colors(&self.path, name, &mut colors, &mut token_colors)?,
             None => read_colors(&self.path, &mut colors, &mut token_colors, &mut semantic_rules, &mut file_semantic_highlighting, 0)?,
         }
+        Ok(ParsedColorThemeAssets { colors, token_colors, semantic_rules, file_semantic_highlighting })
+    }
+
+    pub(crate) fn build_from_assets(&self, assets: ParsedColorThemeAssets) -> Theme {
+        let ParsedColorThemeAssets { colors, token_colors, semantic_rules, file_semantic_highlighting } = assets;
         let semantic = SemanticTheme::new(TokenClassificationRegistry::new(), self.kind, semantic_rules.clone(), Vec::new(), &[]);
         let mut theme = Theme {
             kind: self.kind,
@@ -159,7 +176,7 @@ impl ColorThemeEntry {
         };
         theme.tokens = crate::syntax::token_theme(&theme, &theme.token_rules);
         theme.set_semantic_customizations(&Value::Null, &Value::Null);
-        Ok(theme)
+        theme
     }
 }
 
@@ -1987,6 +2004,23 @@ mod tests {
     fn builtin_theme(id: &str) -> Theme {
         let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
         load_theme(&[scan_extension(&folder, true).unwrap()], id).unwrap()
+    }
+
+    #[test]
+    fn color_theme_asset_data_can_be_prepared_off_the_ui_thread() {
+        let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
+        let defaults = scan_extension(&folder, true).unwrap();
+        let entry = color_themes(&[defaults]).unwrap().into_iter().find(|entry| entry.settings_id == "Dark Modern").unwrap();
+        let reader = entry.clone();
+        let data = std::thread::spawn(move || reader.read_assets().unwrap()).join().unwrap();
+        let theme = entry.build_from_assets(data);
+        let direct = entry.load().unwrap();
+        assert_eq!(theme.settings_id, direct.settings_id);
+        assert_eq!(theme.colors, direct.colors);
+        assert_eq!(theme.token_rules, direct.token_rules);
+        assert_eq!(theme.semantic_rules, direct.semantic_rules);
+        assert_eq!(theme.file_semantic_highlighting, direct.file_semantic_highlighting);
+        assert_eq!(hex(theme.color("editor.background").unwrap()), "#1f1f1fff");
     }
 
     #[test]
