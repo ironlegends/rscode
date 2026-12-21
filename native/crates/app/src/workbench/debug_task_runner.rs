@@ -230,6 +230,10 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
             },
         }
     };
+    if cancel_pending.get() {
+        drop(done);
+        on_workbench(this, cx, |workbench, _, _| workbench.prune_cancelled_debug_waiters(&task.id))?;
+    }
     if let Some(key) = slow_notification {
         on_workbench(this, cx, |workbench, window, cx| {
             workbench.notifications.replies.remove(&key);

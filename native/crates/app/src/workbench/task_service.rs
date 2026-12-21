@@ -982,6 +982,15 @@ impl Workbench {
         DebugTaskWait::Inactive(receiver)
     }
 
+    pub(super) fn prune_cancelled_debug_waiters(&mut self, id: &str) {
+        if let Some(waiters) = self.tasks.inactive_waiters.get_mut(id) {
+            waiters.retain(|waiter| !waiter.is_canceled());
+            if waiters.is_empty() {
+                self.tasks.inactive_waiters.remove(id);
+            }
+        }
+    }
+
     /// Whether a launched task fired `Active` (debugTaskRunner.ts `taskStarted`), `None` before it launched.
     pub(super) fn debug_task_started(&self, id: &str) -> Option<bool> {
         self.tasks.active.iter().find(|active| active.task.id == id).map(|active| active.started)
@@ -1190,10 +1199,14 @@ mod tests {
             exit
         });
         cx.run_until_parked();
-        let messages: Vec<_> = host.try_iter().collect();
+        let mut messages: Vec<_> = host.try_iter().collect();
         let accepted = messages.iter().find(|message| message.method == "$onWillStartTask").unwrap();
         let start = accepted.args[1].clone();
-        let pending = messages.into_iter().find(|message| message.method == "$provideTasks").unwrap();
+        for activation in messages.iter_mut().filter(|message| message.method == "$activateByEvent") {
+            activation.reply.take().unwrap().send(Ok(Value::Null)).unwrap();
+        }
+        cx.run_until_parked();
+        let pending = messages.into_iter().chain(host.try_iter()).find(|message| message.method == "$provideTasks").unwrap();
         assert_eq!(exit.try_recv(), Ok(None));
         cancelled.set(true);
         pending.reply.unwrap().send(Ok(json!({ "tasks": [] }))).unwrap();
