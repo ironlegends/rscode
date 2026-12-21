@@ -31,6 +31,84 @@ fn settings_editor_window(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, 
     (workbench, cx)
 }
 
+fn contribute_custom_settings_editor(workbench: &mut Workbench) {
+    workbench.extensions.push(exthost::scan::ScannedExtension {
+        id: "port.settings-test".into(),
+        location: workbench.app_root.clone(),
+        description: json!({ "contributes": { "customEditors": [
+            { "viewType": "port.settings-test", "displayName": "Fixture JSON", "selector": [{ "filenamePattern": "settings.json" }], "priority": "default" }
+        ] } }).into(),
+    });
+}
+
+#[gpui::test]
+fn switch_to_json_routes_a_late_custom_editor_to_its_original_group(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    let (left, source) = workbench.update_in(cx, |w, window, cx| {
+        w.close_modal_editor(window, cx);
+        let left = w.editors.id;
+        let source = w.add_group_beside(crate::editor_grid::Direction::Right);
+        w.focus_group(source, window, cx);
+        drop(w.execute_command("workbench.action.openSettings2", Vec::new(), window, cx));
+        w.move_modal_editor_to_main(window, cx);
+        contribute_custom_settings_editor(w);
+        (left, source)
+    });
+    cx.run_until_parked();
+    let action = cx.debug_bounds("settings.switchToJSON").expect("Open Settings (JSON) in the source group");
+    cx.simulate_click(action.center(), gpui::Modifiers::default());
+    workbench.update_in(cx, |w, window, cx| {
+        let has_json = |w: &Workbench, group| w.editors.group_tabs(group).0.iter().any(|tab| tab.document().scheme == files::user_data::SCHEME && tab.document().path.ends_with("settings.json"));
+        assert!(!has_json(w, source), "wait for the registered resolver");
+        w.add_group_beside(crate::editor_grid::Direction::Left);
+        w.focus_group(left, window, cx);
+        let args = [json!({"id": "port.settings-test"}), json!("port.settings-test"), json!({}), json!({})];
+        drop(w.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        assert!(has_json(w, source));
+        assert!(!has_json(w, left));
+        assert_eq!(w.editors.id, left, "the later focus change stands");
+    });
+}
+
+#[gpui::test]
+fn switch_to_json_does_not_redirect_a_late_document_editor_from_a_locked_source(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    let outcome = workbench.update_in(cx, |w, window, cx| {
+        w.move_modal_editor_to_main(window, cx);
+        contribute_custom_settings_editor(w);
+        let tab = w.editors.active_tab().unwrap().model_id;
+        let groups = w.groups_in_grid_order();
+        let outcome = w.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx);
+        w.editors.locked.insert(w.editors.id);
+        let args = [json!({"id": "port.settings-test"}), json!("port.settings-test"), json!({}), json!({})];
+        drop(w.handle_custom_editors_request("$registerCustomEditorProvider", &args, window, cx));
+        assert_eq!(w.groups_in_grid_order(), groups);
+        assert_eq!(w.editors.active_tab().unwrap().model_id, tab);
+        assert!(w.webview_panels.panels.iter().all(|panel| panel.view_type != "port.settings-test"));
+        outcome
+    });
+    let crate::commands::Outcome::Pending(mut reply) = outcome else { panic!("expected the delayed open's result") };
+    let Some(Err(error)) = reply.try_recv().unwrap() else { panic!("expected refusal when the source group became locked") };
+    assert_eq!(error["message"], "The source editor group is locked");
+}
+
+#[gpui::test]
+fn split_settings_json_uses_the_file_not_the_settings_ui_with_a_custom_association(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    workbench.update_in(cx, |w, window, cx| {
+        w.move_modal_editor_to_main(window, cx);
+        w.update_user_setting("workbench.settings.useSplitJSON", json!(true));
+        contribute_custom_settings_editor(w);
+        let old = w.editors.active_tab().unwrap().model_id;
+        drop(w.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx));
+        let json = w.editors.active_tab().unwrap();
+        assert_ne!(json.model_id, old);
+        assert_eq!(json.document().scheme, files::user_data::SCHEME);
+        assert!(w.editors.side_by_sides.contains_key(&json.model_id));
+        assert!(!w.editors.side_by_sides.contains_key(&old));
+    });
+}
+
 /// terminalActions.ts `ConfigureTerminalSettings` forces the UI even with the JSON editor preference.
 #[gpui::test]
 fn configure_terminal_settings_opens_the_filtered_ui_with_the_json_preference(cx: &mut TestAppContext) {

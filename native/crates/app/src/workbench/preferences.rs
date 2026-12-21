@@ -317,9 +317,21 @@ impl Workbench {
             Target::Workspace | Target::WorkspaceFolder => "file",
             _ => files::user_data::SCHEME,
         };
+        let split_json = self.setting("workbench.settings.useSplitJSON") == json!(true) || self.setting("workbench.settings.openDefaultSettings") == json!(true);
         // `getEditorGroupFromOptions`: the modal group comes first, else SIDE_GROUP for `openToSide`.
-        if options.in_current_group {
-            self.open_file_in_active_group(scheme, path, true, window, cx);
+        if options.in_current_group && split_json {
+            // `doOpenSplitJSON` selects SplitSettingsEditorInput instead of the custom editor for the resource.
+            self.leave_panel_group();
+            self.detach_custom_editors(&crate::editor::uri_value(scheme, &path));
+            self.open_text_file(scheme, path, true, window, cx);
+        } else if options.in_current_group {
+            let source = self.editors.pane_editor().map(|editor| (self.editors.id, editor.model_id));
+            if source.is_some() && self.custom_editor_for(scheme, &path).is_some() {
+                let resource = crate::editor::uri_value(scheme, &path);
+                return self.open_with_resolver_in_group(&resource, None, json!({ "pinned": true }), source, window, cx);
+            } else {
+                self.open_file_in_active_group(scheme, path, true, window, cx);
+            }
         } else {
             if options.open_to_side && !self.uses_modal_group() {
                 self.activate_column(&json!(super::webview_panels::SIDE_GROUP), Some((scheme, &path)));
@@ -327,7 +339,7 @@ impl Workbench {
             self.open_preferences_file(scheme, path, window, cx);
         }
         // `doOpenSplitJSON`: the default settings of the target beside the file, read-only (`SplitSettingsEditorInput`).
-        if self.setting("workbench.settings.useSplitJSON") == json!(true) || self.setting("workbench.settings.openDefaultSettings") == json!(true) {
+        if split_json {
             self.show_side_by_side(Path::new(default_settings_resource(target)), window, cx);
         }
         if let Some((key, edit)) = options.reveal_setting {
@@ -364,14 +376,7 @@ impl Workbench {
             && edit
             && let Some(value) = default_value
         {
-            let text = editor.document().lines.join("\n");
-            let indentation = editor.document().indentation;
-            let options = FormattingOptions { tab_size: indentation.tab_size, insert_spaces: indentation.insert_spaces, eol: editor.document().eol.to_string() };
-            let edits: Vec<_> = set_property(&text, &path, Some(&value), &options)
-                .into_iter()
-                .map(|edit| (position_at(&text, edit.offset), position_at(&text, edit.offset + edit.length), edit.content.replace("\r\n", "\n"), false))
-                .collect();
-            self.run_indenting(|editor, _| editor.execute_edits(edits, None, EditReason::Unknown("jsonEditing")).into_iter().collect(), cx);
+            self.edit_active_json_property(&path, &value, cx);
             setting = setting_ranges(&self.editors.active().expect("still active").document().lines, &path);
         }
         let Some(setting) = setting else { return };
@@ -409,8 +414,21 @@ impl Workbench {
         }
     }
 
-    fn set_active_position(&mut self, position: Position) {
-        self.editors.active_mut().expect("an active settings editor").set_selections(vec![Selection::caret(position)]);
+    /// JSONEditingService edits on the open model, preserving unsaved text and the editor's undo history.
+    pub(super) fn edit_active_json_property(&mut self, path: &[Segment], value: &Value, cx: &mut Context<Self>) {
+        self.run_indenting(|editor, _| {
+            let document = editor.document();
+            let text = document.lines.join("\n");
+            let options = FormattingOptions { tab_size: document.indentation.tab_size, insert_spaces: document.indentation.insert_spaces, eol: document.eol.to_string() };
+            let edits = set_property(&text, path, Some(value), &options).into_iter()
+                .map(|edit| (position_at(&text, edit.offset), position_at(&text, edit.offset + edit.length), edit.content.replace("\r\n", "\n"), false)).collect();
+            drop(document);
+            editor.execute_edits(edits, None, EditReason::Unknown("jsonEditing")).into_iter().collect()
+        }, cx);
+    }
+
+    pub(super) fn set_active_position(&mut self, position: Position) {
+        self.editors.active_mut().expect("an active editor").set_selections(vec![Selection::caret(position)]);
     }
 
     /// workspaceCommands.ts `_workbench.pickWorkspaceFolder`: the workspace folders in a quick pick with `options`
