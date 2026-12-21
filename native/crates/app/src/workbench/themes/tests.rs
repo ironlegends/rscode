@@ -15,17 +15,22 @@ use crate::workbench::Workbench;
 
 #[gpui::test]
 fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut TestAppContext) {
+    use super::{HostColorScheme, SettingTarget, ThemeKind};
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-    let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
-    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
-        { "id": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" }
-    ]);
-    let extensions = vec![extension];
-    let original = crate::theme::Theme::registry_defaults(super::ThemeKind::Dark, &extensions);
     let dir = std::env::temp_dir().join(format!("rscode-fallback-picker-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let dark = dir.join("dark.json");
+    std::fs::write(&dark, r##"{ "colors": { "editor.background": "#123456" } }"##).unwrap();
+    let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
+        { "id": "Fixture Light", "label": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" },
+        { "id": "__registry-defaults", "label": "Contributed Fallback", "uiTheme": "vs", "path": "themes/light_plus.json" },
+        { "id": "Fixture Dark", "label": "Fixture Dark", "uiTheme": "vs-dark", "path": dark }
+    ]);
+    let extensions = vec![extension];
+    let original = crate::theme::Theme::registry_defaults(ThemeKind::Dark, &extensions);
     let settings_file = dir.join("settings.json");
-    let saved = r#"{ "workbench.colorTheme": "missing-color", "workbench.iconTheme": "missing-icons" }"#;
+    let saved = r#"{ "window.autoDetectColorScheme": true, "workbench.preferredLightColorTheme": "missing-light", "workbench.iconTheme": "missing-icons" }"#;
     std::fs::write(&settings_file, saved).unwrap();
     let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.clone(), None)));
     let (workbench, cx) = cx.add_window_view(|_, cx| {
@@ -33,23 +38,50 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
         workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
         workbench.color_themes = color_themes(&extensions).unwrap();
         workbench.extensions = extensions;
+        workbench.host_colors = HostColorScheme { dark: true, high_contrast: false };
         workbench
     });
     cx.run_until_parked();
-    let appearance = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.theme.kind, workbench.file_icons.as_ref().map(|theme| theme.id.clone())));
-    for (command, query, preview) in [
-        ("workbench.action.selectTheme", "Fixture Light", (super::ThemeKind::Light, None)),
-        ("workbench.action.selectIconTheme", "Minimal", (super::ThemeKind::Dark, Some("vs-minimal".to_string()))),
-    ] {
-        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+    let color = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| (w.theme.kind, w.theme.settings_id.clone(), w.theme.registry_fallback));
+    let icons = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.file_icons.as_ref().map(|theme| theme.id.clone()));
+    let preview = |cx: &mut gpui::VisualTestContext, command, query| {
+        workbench.update_in(cx, |w, window, cx| drop(w.execute_command(command, Vec::new(), window, cx)));
         cx.simulate_input(query);
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
-        assert_eq!(appearance(cx), preview);
-        cx.simulate_keystrokes("escape");
-        assert_eq!(appearance(cx), (super::ThemeKind::Dark, None));
-        assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), saved);
-    }
+    };
+    let light = (ThemeKind::Light, "Fixture Light".to_string(), false);
+    preview(cx, "workbench.action.selectTheme", "Fixture Light");
+    assert_eq!(color(cx), light);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(color(cx), (ThemeKind::Dark, "__registry-defaults".into(), true));
+    preview(cx, "workbench.action.selectIconTheme", "Minimal");
+    assert_eq!(icons(cx).as_deref(), Some("vs-minimal"));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(icons(cx), None);
+
+    workbench.update_in(cx, |w, _, cx| w.set_color_theme("Fixture Dark", SettingTarget::Preview, cx));
+    preview(cx, "workbench.action.selectTheme", "Fixture Light");
+    assert_eq!(color(cx), light);
+    std::fs::remove_file(&dark).unwrap();
+    cx.simulate_keystrokes("escape");
+    assert_eq!(color(cx), (ThemeKind::Dark, "Fixture Dark".into(), false));
+
+    preview(cx, "workbench.action.selectTheme", "Fixture Light");
+    workbench.update_in(cx, |w, _, cx| {
+        w.host_colors.dark = false;
+        w.restore_color_theme(cx);
+    });
+    cx.simulate_keystrokes("escape");
+    assert_eq!(color(cx), light);
+    assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), saved);
+
+    workbench.update(cx, |w, cx| {
+        w.apply_color_theme(crate::theme::Theme::registry_defaults(ThemeKind::Light, &w.extensions), cx);
+        w.set_color_theme("__registry-defaults", SettingTarget::Auto, cx);
+    });
+    assert_eq!(color(cx), (ThemeKind::Light, "__registry-defaults".into(), false));
+    workbench.read_with(cx, |w, _| assert_eq!(w.setting("workbench.preferredLightColorTheme"), json!("__registry-defaults")));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -392,12 +424,39 @@ fn moved(before: &(Vec<String>, Vec<String>), after: &(Vec<String>, Vec<String>)
     format!("\n  was {gone:?}\n  now {new:?}")
 }
 
+#[gpui::test]
+fn status_bar_items_stay_in_place_when_the_window_loses_focus(cx: &mut TestAppContext) {
+    let (workbench, cx, dir) = laid_out_workbench(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        window.activate_window();
+        workbench.theme.set_customizations(&json!({
+            "modernUI.shellBackground": "#0d1117",
+            "modernUI.inactiveShellBackground": "#010409",
+            "statusBar.background": "#0d1117"
+        }), &Value::Null);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let positions = |workbench: &Workbench, _: &gpui::App| workbench.status_entry_bounds.borrow().iter().map(|(.., bounds)| bounds.origin.y).collect::<Vec<_>>();
+    assert!(cx.update(|window, _| window.is_window_active()));
+    let active = workbench.read_with(cx, positions);
+    assert!(!active.is_empty());
+    workbench.read_with(cx, |workbench, _| workbench.status_entry_bounds.borrow_mut().clear());
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    assert_eq!(workbench.read_with(cx, positions), active);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // Upstream's parts keep their size and place across non-high-contrast themes: a border color a theme leaves
 // undefined still lays out, or is drawn as an outline that takes no space (workbench/browser/media/part.css).
 #[gpui::test]
 fn switching_the_color_theme_moves_nothing(cx: &mut TestAppContext) {
     use super::SettingTarget;
     let (workbench, cx, dir) = laid_out_workbench(cx);
+    let matches_shell = |workbench: &Workbench, _: &gpui::App| workbench.status_bar_matches_shell(workbench.color("statusBar.background"));
+    let dark_modern_matches = workbench.read_with(cx, matches_shell);
     let dark_modern = drawn_layout(cx);
     assert!(dark_modern.1.len() > 50, "{:?}", dark_modern.1);
     let status_bar_top = workbench.update_in(cx, |workbench, window, _| window.viewport_size().height - gpui::px(workbench.status_bar_height()));
@@ -408,7 +467,7 @@ fn switching_the_color_theme_moves_nothing(cx: &mut TestAppContext) {
         workbench.update(cx, |workbench, cx| workbench.set_color_theme(theme, SettingTarget::Preview, cx));
         cx.run_until_parked();
         // floatingPanels.css `.matches-shell-background` (#350004): a status bar of the shell's color centers its items in its band and the gap above it.
-        let status_bar_moves = workbench.update_in(cx, |workbench, window, _| workbench.status_bar_matches_shell(workbench.color("statusBar.background"), window.is_window_active()));
+        let status_bar_moves = workbench.read_with(cx, matches_shell) != dark_modern_matches;
         let diff = match status_bar_moves {
             true => moved(&dark_modern_above_status_bar, &drawn_layout_above(cx, status_bar_top)),
             false => moved(&dark_modern, &drawn_layout(cx)),
