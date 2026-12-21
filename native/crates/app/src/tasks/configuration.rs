@@ -179,9 +179,10 @@ impl Task {
     pub fn configures_task(&self, provided: &Task) -> bool {
         let scope = &provided.source["scope"];
         self.configures && self.definition["_key"] == provided.definition["_key"]
-            && (!scope.is_object() || self.from_workspace_file || self.is_user()
-                || self.workspace_folder.as_deref().zip(crate::debug::configuration_folder(scope).as_deref())
-                    .is_some_and(|(configured, provided)| local_folder_key(configured) == local_folder_key(provided)))
+            && (!scope.is_object() || crate::debug::configuration_folder(scope).is_some_and(|folder| {
+                self.from_workspace_file || self.is_user()
+                    || self.workspace_folder.as_deref().is_some_and(|configured| local_folder_key(configured) == local_folder_key(&folder))
+            }))
     }
 }
 
@@ -436,6 +437,9 @@ mod tests {
         configuration.from_workspace_file = false;
         configuration.source = json!({ "label": "User" });
         assert!(configuration.configures_task(&provided));
+        let mut unsupported = provided;
+        unsupported.source["scope"]["scheme"] = json!("vscode-remote");
+        assert!(!configuration.configures_task(&unsupported));
     }
 
     #[test]
