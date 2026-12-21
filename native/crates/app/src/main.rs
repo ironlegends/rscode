@@ -716,7 +716,7 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
     let color_themes = theme::color_themes(&extensions)?;
     let theme = match flag_value("--theme") {
         Some(theme_id) => load_theme(&extensions, &theme_id)?,
-        None => workbench::themes::resolve_configured_color_theme(&extensions, &color_themes, &settings, workbench::themes::host_color_scheme(cx)),
+        None => workbench::themes::resolve_configured_color_theme(&color_themes, &settings, workbench::themes::host_color_scheme(cx)),
     };
     let file_icons = settings_file_icons_reporting_errors(&extensions, &settings, |error| {
         eprintln!("loading the file icon theme: {error:#}");
@@ -1074,18 +1074,23 @@ fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
         id: "fixture.themes".into(),
         location: Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"),
         description: json!({ "contributes": { "themes": [
-            { "id": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" },
+            { "id": "Shared ID", "uiTheme": "vs", "path": "themes/light_plus.json" },
+            { "id": "Shared ID", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
             { "id": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" }
-        ] } }).into(),
+        ], "colors": [{ "id": "fixture.accent", "defaults": { "dark": "#123456" } }] } }).into(),
     };
     let extensions = [alternative];
     let available = theme::color_themes(&extensions).unwrap();
     let host = |dark, high_contrast| HostColorScheme { dark, high_contrast };
-    let selected = resolve_configured_color_theme(&extensions, &available, &settings, host(true, false));
+    let selected = resolve_configured_color_theme(&available, &settings, host(true, false));
     assert_eq!(selected.settings_id, "Fixture Dark");
-    let fallback = resolve_configured_color_theme(&[], &[], &settings, host(true, false));
+    let mut fallback = resolve_configured_color_theme(&available[..2], &settings, host(true, false));
     assert_eq!((fallback.kind, fallback.registry_fallback), (theme::ThemeKind::Dark, true));
     assert!(fallback.color("editor.foreground").is_some() && fallback.color("editor.background").is_some());
+    assert!(selected.color("fixture.accent").is_some());
+    assert!(fallback.color("fixture.accent").is_none());
+    fallback.set_extension_colors(&extensions);
+    assert!(fallback.color("fixture.accent").is_none());
 }
 
 /// workbenchThemeService.ts `initializeFileIconTheme`: `null` is the built-in "no icons" theme, an unknown id the default.

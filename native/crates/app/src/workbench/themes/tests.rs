@@ -28,7 +28,7 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
         { "id": "Fixture Dark", "label": "Fixture Dark", "uiTheme": "vs-dark", "path": dark }
     ]);
     let extensions = vec![extension];
-    let original = crate::theme::Theme::registry_defaults(ThemeKind::Dark, &extensions);
+    let original = crate::theme::Theme::registry_defaults(ThemeKind::Dark);
     let settings_file = dir.join("settings.json");
     let saved = r#"{ "window.autoDetectColorScheme": true, "workbench.preferredLightColorTheme": "missing-light", "workbench.iconTheme": "missing-icons" }"#;
     std::fs::write(&settings_file, saved).unwrap();
@@ -77,7 +77,7 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), saved);
 
     workbench.update(cx, |w, cx| {
-        w.apply_color_theme(crate::theme::Theme::registry_defaults(ThemeKind::Light, &w.extensions), cx);
+        w.apply_color_theme(crate::theme::Theme::registry_defaults(ThemeKind::Light), cx);
         w.set_color_theme("__registry-defaults", SettingTarget::Auto, cx);
     });
     assert_eq!(color(cx), (ThemeKind::Light, "__registry-defaults".into(), false));
@@ -154,6 +154,11 @@ fn the_picker_previews_the_focused_theme_writes_the_accepted_one_and_escape_rest
     });
     assert_eq!(placeholder.as_deref(), Some("Select Color Theme (detect system color mode disabled)"));
     assert_eq!(active, [6], "the current theme is focused");
+    let _ = sent();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(sent().is_empty(), "closing without a preview does not reload the theme");
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-k secondary-t"));
 
     cx.simulate_keystrokes("down");
     cx.executor().advance_clock(Duration::from_millis(199));

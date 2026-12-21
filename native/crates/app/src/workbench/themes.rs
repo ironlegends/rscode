@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use gpui::{Context, Task, Window};
 use config::service::Settings;
-use exthost::scan::ScannedExtension;
 use serde_json::json;
 
 use super::Workbench;
@@ -79,7 +78,7 @@ pub fn color_theme_setting_id(settings: &Settings, host: HostColorScheme) -> &'s
 /// `workbenchThemeService.ts` `initialize`: configured theme, registered default, enabled theme of the
 /// active kind (dark in manual mode), then the color registry. Never writes settings.
 pub(crate) fn resolve_configured_color_theme(
-    extensions: &[ScannedExtension], themes: &[ColorThemeEntry], settings: &Settings, host: HostColorScheme,
+    themes: &[ColorThemeEntry], settings: &Settings, host: HostColorScheme,
 ) -> Theme {
     let key = color_theme_setting_id(settings, host);
     let configured = settings.get_value(Some(key), &Default::default());
@@ -94,8 +93,9 @@ pub(crate) fn resolve_configured_color_theme(
         "workbench.preferredHighContrastLightColorTheme" => ThemeKind::HighContrastLight,
         _ => ThemeKind::Dark,
     };
-    themes.iter().filter(|entry| entry.kind == kind).find_map(|entry| entry.load().ok())
-        .unwrap_or_else(|| Theme::registry_defaults(kind, extensions))
+    let mut seen = std::collections::HashSet::new();
+    themes.iter().filter(|&entry| seen.insert(entry.settings_id.as_str()) && entry.kind == kind)
+        .find_map(|entry| entry.load().ok()).unwrap_or_else(|| Theme::registry_defaults(kind))
 }
 
 /// `ThemeSettingTarget`: `Preview` shows the theme without writing `workbench.colorTheme`.
@@ -237,6 +237,7 @@ impl Workbench {
 
     fn preview_picker_theme(&mut self, theme_type: ThemeType, id: &str, original_color: Option<Arc<Theme>>, cx: &mut Context<Self>) {
         if let Some(theme) = original_color {
+            if self.color_theme_matches(&theme) { return; }
             let mut theme = Arc::unwrap_or_clone(theme);
             theme.set_extension_colors(&self.extensions);
             self.apply_color_theme(theme, cx);
@@ -388,8 +389,8 @@ impl Workbench {
 
     /// `restoreColorTheme`: applies the theme the settings name for the host scheme, without writing it back.
     pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) {
-        let theme = resolve_configured_color_theme(&self.extensions, &self.color_themes, &self.settings.lock().unwrap(), self.host_colors);
-        if theme.settings_id != self.theme.settings_id || theme.kind != self.theme.kind || theme.registry_fallback != self.theme.registry_fallback {
+        let theme = resolve_configured_color_theme(&self.color_themes, &self.settings.lock().unwrap(), self.host_colors);
+        if !self.color_theme_matches(&theme) {
             self.apply_color_theme(theme, cx);
         }
         // A live host/configuration change supersedes a picker snapshot and any queued preview.
@@ -459,6 +460,10 @@ impl Workbench {
             Ok(_) => {}
             Err(error) => eprintln!("writing {key}: {error}"),
         }
+    }
+
+    fn color_theme_matches(&self, theme: &Theme) -> bool {
+        self.theme.settings_id == theme.settings_id && self.theme.kind == theme.kind && self.theme.registry_fallback == theme.registry_fallback
     }
 
     fn apply_color_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {

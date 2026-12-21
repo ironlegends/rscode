@@ -1091,7 +1091,7 @@ mod tests {
             (ThemeKind::HighContrastDark, "__hc-black"),
             (ThemeKind::HighContrastLight, "__hc-light"),
         ] {
-            let theme = Theme::registry_defaults(kind, &[]);
+            let theme = Theme::registry_defaults(kind);
             let data = theme_data(&theme, &theme.settings_id, &Value::Null, false, false);
             assert_eq!((&data["themeId"], &data["themeLabel"]), (&json!(id), &json!("")));
         }

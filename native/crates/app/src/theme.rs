@@ -362,8 +362,8 @@ const ANSI_SETTINGS: [&str; 16] = [
 ];
 
 impl Theme {
-    /// `ColorThemeData.createUnloadedThemeForThemeType`: draw with registry defaults without loading a theme extension.
-    pub fn registry_defaults(kind: ThemeKind, extensions: &[ScannedExtension]) -> Self {
+    /// `ColorThemeData.createUnloadedThemeForThemeType`: draw a last-resort palette from the built-in registry.
+    pub fn registry_defaults(kind: ThemeKind) -> Self {
         let mut theme = Self {
             kind,
             settings_id: "__registry-defaults".into(),
@@ -376,7 +376,7 @@ impl Theme {
             file_semantic_highlighting: false,
             semantic: SemanticTheme::new(TokenClassificationRegistry::new(), kind, Vec::new(), Vec::new(), &[]),
             semantic_highlighting: false,
-            extension_colors: Arc::new(extension_colors(extensions)),
+            extension_colors: Arc::default(),
         };
         theme.tokens = crate::syntax::token_theme(&theme, &[]);
         theme.set_semantic_customizations(&Value::Null, &Value::Null);
@@ -609,7 +609,9 @@ impl Theme {
 
     /// colorExtensionPoint.ts: reloads the `contributes.colors` defaults from the running extensions.
     pub fn set_extension_colors(&mut self, extensions: &[ScannedExtension]) {
-        self.extension_colors = Arc::new(extension_colors(extensions));
+        if !self.registry_fallback {
+            self.extension_colors = Arc::new(extension_colors(extensions));
+        }
     }
 
     /// `ColorThemeData.setCustomColors` and `setCustomTokenColors`: the settings' values, then those of every
@@ -2004,8 +2006,8 @@ mod tests {
         let exceeding = entries[1].load();
         std::fs::remove_dir_all(folder).unwrap();
         let within = within.unwrap();
-        assert_eq!(hex(within.color("editor.background").unwrap()), "#123456");
-        assert_eq!(hex(within.color("editor.foreground").unwrap()), "#eeeeee");
+        assert_eq!(hex(within.color("editor.background").unwrap()), "#123456ff");
+        assert_eq!(hex(within.color("editor.foreground").unwrap()), "#eeeeeeff");
         assert!(exceeding.is_err(), "65 included JSON files must return a recoverable load error");
     }
 
