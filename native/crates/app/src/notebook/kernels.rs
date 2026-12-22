@@ -168,6 +168,11 @@ impl Kernels {
         })
     }
 
+    /// After an explicit pick its binding wins, even if it vanished. Source actions can supply a sole, unbound kernel.
+    pub fn resolve_after_pick(&self, view_type: &str, notebook: &str) -> Option<&Kernel> {
+        if self.bindings.contains_key(&binding_key(view_type, notebook)) { self.matching(view_type, notebook).1 } else { self.resolve(view_type, notebook) }
+    }
+
     /// `selectKernelForNotebook`: the old kernel and the new one hear of the change.
     pub fn select(&mut self, kernel_id: Option<&str>, view_type: &str, notebook_uri: &Value) -> Vec<Association> {
         let notebook = super::uri_string(notebook_uri);

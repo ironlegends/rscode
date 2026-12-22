@@ -139,6 +139,9 @@ impl Workbench {
             return outcome;
         }
         let (sender, receiver) = oneshot::channel();
+        // A deferred notebook shortcut must not edit a different cell. Keep extension overrides' arguments intact.
+        let notebook_target = (args.is_empty() && self.keybindings.dispatching.as_deref() == Some(id)
+            && matches!(id, "notebook.cell.executeAndSelectBelow" | "notebook.cell.executeAndInsertBelow")).then(|| self.focused_notebook_cell());
         let id = id.to_owned();
         let start = self.extension_host_starts;
         cx.spawn_in(window, async move |workbench, cx| {
@@ -149,6 +152,7 @@ impl Workbench {
             }
             let outcome = workbench.update_in(cx, |workbench, window, cx| match workbench.commands.get(&id) {
                 _ if !workbench.is_current_host(start) => Outcome::error("Canceled"),
+                Some(_) if notebook_target.is_some_and(|before| !workbench.extension_commands.contains_key(&id) && before != workbench.focused_notebook_cell()) => Outcome::done(),
                 Some(handler) => workbench.run_handler(&id, &handler, args, window, cx),
                 None => Outcome::error(format!("command '{id}' not found")),
             });

@@ -21,7 +21,7 @@ use crate::backups;
 use crate::commands::Outcome;
 use crate::editor::{OpenEditor, TextDocument};
 use crate::host_sync::FileJob;
-use crate::notebook::kernels::{ExecutionState, association_args};
+use crate::notebook::kernels::{ExecutionState, Kernel, association_args};
 use crate::notebook::{self, Applied, CELL_SCHEME, NOTEBOOK_EDITOR_SCHEME, NewCellText, NotebookEditor, NotebookModel, Serializer};
 
 type NotebookResult = Result<Value, Value>;
@@ -944,6 +944,12 @@ impl Workbench {
         self.host.notebooks.editor(tab_model_id)
     }
 
+    pub(crate) fn focused_notebook_cell(&self) -> Option<(u32, u64)> {
+        let editor = self.active_notebook_editor()?;
+        let cell = self.host.notebooks.model(&editor.notebook)?.cells.get(editor.focus)?;
+        Some((editor.tab_model_id, cell.handle))
+    }
+
     /// `getEditorFromArgsOrActivePane`: the notebook of a URI argument, else the active editor's.
     fn notebook_from_args(&self, uri: Option<&Value>) -> Option<String> {
         match uri.filter(|uri| uri.is_object()) {
@@ -986,8 +992,7 @@ impl Workbench {
             return true;
         }
         let Some(kernel_id) = all.iter().find(|kernel| kernel.id.eq_ignore_ascii_case(&wanted)).map(|kernel| kernel.id.clone()) else { return false };
-        self.select_picked_kernel(&view_type, &uri, &kernel_id, cx);
-        true
+        self.select_picked_kernel(&view_type, &uri, &kernel_id, cx)
     }
 
     /// notebookExecutionServiceImpl.ts `executeNotebookCells`: each cell without an execution gets one, the
@@ -1003,17 +1008,21 @@ impl Workbench {
                 self.initialize_cell_execution(key, handle, cx);
             }
         }
-        if self.host.notebooks.kernels.resolve(&view_type, key).is_some() {
-            return self.run_cells_on_kernel(key, started, cx);
+        if let Some(kernel) = self.host.notebooks.kernels.resolve(&view_type, key).cloned() {
+            return self.run_cells_on_kernel(key, started, Some(kernel), cx);
         }
         let picked = self.show_kernel_picker(false, window, cx);
         let key = key.to_owned();
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
-            if let Outcome::Pending(picked) = picked {
-                let _ = picked.await;
-            }
-            let Ok(outcome) = workbench.update(cx, |workbench, cx| workbench.run_cells_on_kernel(&key, started, cx)) else { return };
+            let picked = match picked {
+                Outcome::Ready(result) => result.ok(),
+                Outcome::Pending(result) => result.await.ok().and_then(Result::ok),
+            };
+            let Ok(outcome) = workbench.update(cx, |workbench, cx| {
+                let kernel = if matches!(picked, Some(Value::Bool(true))) { workbench.host.notebooks.kernels.resolve_after_pick(&view_type, &key).cloned() } else { None };
+                workbench.run_cells_on_kernel(&key, started, kernel, cx)
+            }) else { return };
             let _ = sender.send(match outcome {
                 Outcome::Ready(result) => result,
                 Outcome::Pending(pending) => pending.await.unwrap_or(Ok(Value::Null)),
@@ -1024,10 +1033,10 @@ impl Workbench {
     }
 
     /// The rest of `executeNotebookCells` once the kernel is resolved; without one the executions complete.
-    fn run_cells_on_kernel(&mut self, key: &str, started: Vec<u64>, cx: &mut Context<Self>) -> Outcome {
+    fn run_cells_on_kernel(&mut self, key: &str, started: Vec<u64>, kernel: Option<Kernel>, cx: &mut Context<Self>) -> Outcome {
         let Some(model) = self.host.notebooks.model(key) else { return Outcome::done() };
         let (view_type, uri) = (model.view_type.clone(), model.uri.clone());
-        let Some(kernel) = self.host.notebooks.kernels.resolve(&view_type, key).cloned() else {
+        let Some(kernel) = kernel else {
             for handle in started {
                 self.complete_cell_execution(key, handle, &json!({}), cx);
             }

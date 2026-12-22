@@ -110,10 +110,7 @@ impl Workbench {
             let Ok(Ok(handle)) = choice.await else { return drop(sender.send(Ok(json!(false)))) };
             let Some(handle) = handle.as_i64() else { return drop(sender.send(Ok(json!(false)))) };
             let outcome = workbench.update_in(cx, |workbench, window, cx| match ids.get(handle as usize) {
-                Some(id) => {
-                    workbench.select_picked_kernel(&view_type, &uri, id, cx);
-                    Outcome::Ready(Ok(json!(true)))
-                }
+                Some(id) => Outcome::Ready(Ok(json!(workbench.select_picked_kernel(&view_type, &uri, id, cx)))),
                 None => workbench.show_kernel_source_picker(false, window, cx),
             });
             let _ = sender.send(match outcome {
@@ -127,9 +124,13 @@ impl Workbench {
     }
 
     /// `KernelPickerMRUStrategy._selecteKernel`: the kernel bound before and the picked one become the most recent.
-    pub(super) fn select_picked_kernel(&mut self, view_type: &str, uri: &Value, kernel_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn select_picked_kernel(&mut self, view_type: &str, uri: &Value, kernel_id: &str, cx: &mut Context<Self>) -> bool {
         let key = crate::notebook::uri_string(uri);
-        if let Some(bound) = self.host.notebooks.kernels.matching(view_type, &key).1.map(|kernel| kernel.id.clone()) {
+        let (all, bound) = self.host.notebooks.kernels.matching(view_type, &key);
+        if !all.iter().any(|kernel| kernel.id == kernel_id) {
+            return false;
+        }
+        if let Some(bound) = bound.map(|kernel| kernel.id.clone()) {
             self.add_most_recent_kernel(view_type, &bound);
         }
         for association in self.host.notebooks.kernels.select(Some(kernel_id), view_type, uri) {
@@ -137,6 +138,7 @@ impl Workbench {
         }
         self.add_most_recent_kernel(view_type, kernel_id);
         cx.notify();
+        true
     }
 
     /// `displaySelectAnotherQuickPick`: the matching kernels grouped by extension (Jupyter's left out), or with none
@@ -163,10 +165,7 @@ impl Workbench {
                 }
                 let Some((_, pick)) = handle.as_i64().and_then(|handle| picks.get(handle as usize)) else { return Outcome::Ready(Ok(json!(false))) };
                 match pick.clone() {
-                    SourcePick::Kernel(id) => {
-                        workbench.select_picked_kernel(&view_type, &uri, &id, cx);
-                        Outcome::Ready(Ok(json!(true)))
-                    }
+                    SourcePick::Kernel(id) => Outcome::Ready(Ok(json!(workbench.select_picked_kernel(&view_type, &uri, &id, cx)))),
                     SourcePick::Group { source, kernels } => workbench.show_extension_kernel_picker(&source, &kernels, &view_type, &uri, window, cx),
                     SourcePick::Marketplace => workbench.show_kernel_extensions(&view_type, &[], window, cx),
                     SourcePick::Install(ids) => workbench.show_kernel_extensions(&view_type, &ids, window, cx),
@@ -278,7 +277,7 @@ impl Workbench {
                 Ok(Ok(handle)) => handle.as_u64().and_then(|handle| ids.get(handle as usize)),
                 _ => None,
             };
-            let selected = picked.is_some_and(|id| workbench.update(cx, |workbench, cx| workbench.select_picked_kernel(&view_type, &uri, id, cx)).is_ok());
+            let selected = picked.is_some_and(|id| workbench.update(cx, |workbench, cx| workbench.select_picked_kernel(&view_type, &uri, id, cx)).unwrap_or(false));
             let _ = sender.send(Ok(json!(selected)));
         })
         .detach();

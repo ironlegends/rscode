@@ -55,7 +55,7 @@ pub struct Keybindings {
     /// `_logging`, toggled by Toggle Keyboard Shortcuts Troubleshooting.
     pub(super) logging: bool,
     /// `_currentlyDispatchingCommandId`: the command a keybinding runs, while it runs.
-    dispatching: Option<String>,
+    pub(crate) dispatching: Option<String>,
     hold_mode: Option<HoldMode>,
     /// `_currentSingleModifier`: the modifier pressed alone once, waiting 300 ms for its second press.
     single_modifier: Option<&'static str>,

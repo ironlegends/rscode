@@ -101,6 +101,30 @@ fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut
         let cells = &w.host.notebooks.models[0].cells;
         (cells[0].handle, cells[1].handle)
     });
+    let alt = "notebook.cell.executeAndInsertBelow";
+    let registration = |method: &str, cx: &mut VisualTestContext| workbench.update_in(cx, |w, window, cx| {
+        let req = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadCommands", method: method.into(), args: vec![json!(alt)] };
+        drop(w.handle_host_request(req, window, cx));
+    });
+    workbench.update_in(cx, |w, window, cx| {
+        w.host.installed_extensions_registered = true;
+        w.focus_notebook_cell(w.active_notebook_editor().unwrap().tab_model_id, markup, false, window, cx);
+    });
+    for (id, key, target, focus) in [("notebook.cell.executeAndSelectBelow", "shift-enter", code, 1), (alt, "alt-enter", markup, 0)] {
+        let event = format!("onCommand:{id}");
+        workbench.update(cx, |w, _| w.host.activation_events.insert(event.clone()));
+        cx.simulate_keystrokes(key);
+        let activation = host.try_iter().find(|msg| msg.method == "$activateByEvent" && msg.args[0] == event).expect("key requested activation");
+        workbench.update_in(cx, |w, window, cx| w.focus_notebook_cell(w.active_notebook_editor().unwrap().tab_model_id, target, false, window, cx));
+        if id == alt { registration("$registerCommand", cx); }
+        activation.reply.unwrap().send(Ok(json!(null))).unwrap();
+        cx.run_until_parked();
+        let forwarded: Vec<_> = host.try_iter().filter(|msg| msg.method == "$executeContributedCommand").map(|msg| msg.args).collect();
+        assert_eq!(forwarded, (id == alt).then(|| vec![json!(id)]).into_iter().collect::<Vec<_>>());
+        assert_eq!(workbench.read_with(cx, |w, _| w.active_notebook_editor().unwrap().focus), focus);
+    }
+    registration("$unregisterCommand", cx);
+    assert_eq!(sources(&workbench, cx).len(), 3);
     run(&workbench, "notebook.fold", cx);
     assert!(workbench.read_with(cx, |w, _| w.notebook_views.views[&w.active_notebook_editor().unwrap().tab_model_id].collapsed.contains(&markup)));
     run(&workbench, "notebook.cell.edit", cx);
@@ -971,19 +995,27 @@ fn the_kernel_picker_recommends_groups_and_remembers_kernels(cx: &mut TestAppCon
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    workbench.update_in(cx, |workbench, window, cx| {
-        for (handle, id, label) in [(1, "a", "A"), (2, "b", "B")] {
+    let add = |handle: u64, id: &str, label: &str, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| {
             let kernel = json!({ "id": format!("pub.ext/{id}"), "extensionId": { "value": "pub.ext" }, "notebookType": "jupyter-notebook", "label": label, "supportedLanguages": ["python"], "extensionLocation": { "scheme": "file", "path": "/ext" }, "preloads": [] });
             workbench.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(handle), kernel], window, cx);
+        });
+    };
+    add(1, "a", "A", cx);
+    for stale in [true, false] {
+        add(2, "b", "B", cx);
+        run(&workbench, if stale { "notebook.cell.execute" } else { "notebook.cell.executeAndSelectBelow" }, cx);
+        assert_eq!(rows(cx), ("Select Kernel".to_owned(), vec!["pub.ext ".to_owned()]));
+        pick("pub.ext", cx);
+        assert_eq!(rows(cx), ("Select Kernel from pub.ext".to_owned(), vec!["A ".to_owned(), "B ".to_owned()]));
+        assert!(!host.try_iter().any(|msg| msg.method == "$executeCells"));
+        if stale {
+            workbench.update_in(cx, |w, window, cx| drop(w.handle_notebook_request("MainThreadNotebookKernels", "$removeKernel", &[json!(2)], window, cx)));
         }
-    });
-    run(&workbench, "notebook.cell.executeAndSelectBelow", cx);
-    assert_eq!(rows(cx), ("Select Kernel".to_owned(), vec!["pub.ext ".to_owned()]));
-    pick("pub.ext", cx);
-    assert_eq!(rows(cx), ("Select Kernel from pub.ext".to_owned(), vec!["A ".to_owned(), "B ".to_owned()]));
-    assert!(!host.try_iter().any(|msg| msg.method == "$executeCells"));
-    pick("B", cx);
-    assert_eq!(host.try_iter().filter(|msg| msg.method == "$executeCells").map(|msg| (msg.args[0].clone(), msg.args[2].clone())).collect::<Vec<_>>(), [(json!(2), json!([0]))]);
+        pick("B", cx);
+        let calls: Vec<_> = host.try_iter().filter(|msg| msg.method == "$executeCells").map(|msg| (msg.args[0].clone(), msg.args[2].clone())).collect();
+        assert_eq!(calls, (!stale).then(|| (json!(2), json!([0]))).into_iter().collect::<Vec<_>>());
+    }
     let bound = workbench.read_with(cx, |workbench, _| {
         let model = &workbench.host.notebooks.models[0];
         workbench.host.notebooks.kernels.matching(&model.view_type, &model.uri_string()).1.map(|kernel| kernel.id.clone())
