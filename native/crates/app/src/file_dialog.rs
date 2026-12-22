@@ -33,6 +33,30 @@ pub struct FileDialog {
     pub multiple: bool,
     /// `treatPackageAsDirectory`, which `doPick` adds on macOS.
     pub packages_as_directories: bool,
+    #[cfg(target_os = "linux")]
+    pub on_save_portal_error: OnSavePortalError,
+}
+
+/// Automatic fallback only. A configured simple dialog does not use the portal.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
+pub enum OnSavePortalError {
+    #[default]
+    Fallback,
+    Cancel,
+}
+
+#[cfg(target_os = "linux")]
+impl OnSavePortalError {
+    fn apply(self, save: bool, picked: anyhow::Result<Vec<PathBuf>>) -> anyhow::Result<Vec<PathBuf>> {
+        match picked {
+            Err(error) if save && self == Self::Cancel => {
+                eprintln!("[DialogMainService]: the file dialog failed: {error:#}");
+                Ok(Vec::new())
+            }
+            picked => picked,
+        }
+    }
 }
 
 /// The picked paths, empty when cancelled or when the same dialog already shows for this window.
@@ -54,12 +78,13 @@ pub fn show_open_dialog(dialog: FileDialog, cx: &App) -> oneshot::Receiver<Vec<P
 /// A portal chooser result, preserving backend failure separately from cancellation.
 #[cfg(target_os = "linux")]
 pub fn try_show_portal_dialog(dialog: FileDialog, save: bool, cx: &App) -> oneshot::Receiver<anyhow::Result<Vec<PathBuf>>> {
+    let on_save_portal_error = dialog.on_save_portal_error;
     let picked = if save { linux::prompt_for_new_path(dialog, cx) } else { linux::prompt_for_paths(dialog, cx) };
     let (sender, receiver) = oneshot::channel();
     let open = crate::dialog::OpenDialog::new();
     cx.foreground_executor()
         .spawn(async move {
-            let picked = portal_picked(picked.await);
+            let picked = on_save_portal_error.apply(save, portal_picked(picked.await));
             drop(open);
             let _ = sender.send(picked);
         })
@@ -214,6 +239,18 @@ mod tests {
         assert!(FileDialogLock::acquire(None, &dialog).is_some() && FileDialogLock::acquire(None, &dialog).is_some());
         drop(lock);
         assert!(FileDialogLock::acquire(Some(1), &dialog).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_shutdown_skips_only_automatic_save_fallback() {
+        let fail = || Err(anyhow::anyhow!("synthetic unavailable portal"));
+        let selected = vec![PathBuf::from("fixture.code-workspace")];
+        assert_eq!(OnSavePortalError::Cancel.apply(true, Ok(selected.clone())).unwrap(), selected);
+        assert!(OnSavePortalError::Cancel.apply(true, Ok(Vec::new())).unwrap().is_empty());
+        assert!(OnSavePortalError::Cancel.apply(true, fail()).unwrap().is_empty());
+        assert!(OnSavePortalError::Cancel.apply(false, fail()).is_err());
+        assert!(OnSavePortalError::default().apply(true, fail()).is_err());
     }
 
     /// With no xdg-desktop-portal backend the request fails: that is no cancel, or Open Folder does nothing.

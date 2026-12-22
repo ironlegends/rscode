@@ -18,6 +18,8 @@ use super::lifecycle::ShutdownReason;
 use crate::commands::Outcome;
 use crate::dialog;
 use crate::file_dialog::FileDialog;
+#[cfg(target_os = "linux")]
+use crate::file_dialog::OnSavePortalError;
 use crate::quick_input::{Entry, Item, Kind, QuickInput, path_label};
 use crate::{WindowRequest, open_window_or_log};
 
@@ -64,7 +66,7 @@ impl Workbench {
             Outcome::done()
         });
         self.commands.register("workbench.action.saveWorkspaceAs", |workbench, _, window, cx| {
-            let picked = workbench.pick_new_workspace_path(cx);
+            let picked = workbench.pick_new_workspace_path(None, cx);
             cx.spawn_in(window, async move |workbench, cx| {
                 let Ok(Some(target)) = picked.await else { return };
                 let _ = workbench.update_in(cx, |workbench, window, cx| workbench.save_workspace_as(target, window, cx));
@@ -461,10 +463,18 @@ impl Workbench {
     }
 
     /// `pickNewWorkspacePath`: the save dialog with the workspace filter, the extension added when missing.
-    fn pick_new_workspace_path(&mut self, cx: &mut Context<Self>) -> futures::channel::oneshot::Receiver<Option<PathBuf>> {
+    fn pick_new_workspace_path(&mut self, _shutdown: Option<ShutdownReason>, cx: &mut Context<Self>) -> futures::channel::oneshot::Receiver<Option<PathBuf>> {
         let default_path = Some(self.default_workspace_path().join(self.new_workspace_name()));
         let filters = vec![(WORKSPACE_FILTER.0.into(), vec![WORKSPACE_FILTER.1.into()])];
-        let picked = self.show_save_dialog(FileDialog { title: Some(crate::nls::localize_key(Some("vs/workbench/services/workspaces/browser/abstractWorkspaceEditingService#saveWorkspace"), "Save Workspace").into_owned()), button_label: Some(crate::nls::localize_key(Some("vs/workbench/services/workspaces/browser/abstractWorkspaceEditingService#save"), "Save").into_owned()), filters, default_path, ..FileDialog::default() }, cx);
+        let picked = self.show_save_dialog(FileDialog {
+            title: Some(crate::nls::localize_key(Some("vs/workbench/services/workspaces/browser/abstractWorkspaceEditingService#saveWorkspace"), "Save Workspace").into_owned()),
+            button_label: Some(crate::nls::localize_key(Some("vs/workbench/services/workspaces/browser/abstractWorkspaceEditingService#save"), "Save").into_owned()),
+            filters,
+            default_path,
+            #[cfg(target_os = "linux")]
+            on_save_portal_error: if matches!(_shutdown, Some(ShutdownReason::Load | ShutdownReason::Close)) { OnSavePortalError::Cancel } else { OnSavePortalError::Fallback },
+            ..FileDialog::default()
+        }, cx);
         let (sender, receiver) = futures::channel::oneshot::channel();
         cx.spawn(async move |_, _| {
             let picked = picked.await.ok().flatten().map(|path| match path.extension().is_some_and(|extension| extension == WORKSPACE_FILTER.1) {
@@ -569,7 +579,7 @@ pub(super) async fn save_untitled_before_shutdown(workbench: &WeakEntity<Workben
     }
     match button {
         0 => {
-            let Ok(picked) = workbench.update(cx, |workbench, cx| workbench.pick_new_workspace_path(cx)) else { return true };
+            let Ok(picked) = workbench.update(cx, |workbench, cx| workbench.pick_new_workspace_path(Some(reason), cx)) else { return true };
             let Ok(Some(target)) = picked.await else { return true };
             let saved = workbench.update(cx, |workbench, cx| workbench.save_workspace_file_as(&untitled, &target, cx).map(|()| target));
             if let Ok(Ok(target)) = saved {

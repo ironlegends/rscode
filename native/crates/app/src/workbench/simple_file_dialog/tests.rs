@@ -76,7 +76,13 @@ fn the_simple_dialog_lists_a_folder_and_picks_a_typed_file(cx: &mut gpui::TestAp
     assert_eq!(futures::executor::block_on(picked), Ok(vec![dir.join("sub/f.txt")]));
     assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().is_none()));
 
-    let dialog = FileDialog { title: Some("Save As".into()), default_path: Some(dir.join("a.txt")), ..FileDialog::default() };
+    let dialog = FileDialog {
+        title: Some("Save As".into()),
+        default_path: Some(dir.join("a.txt")),
+        #[cfg(target_os = "linux")]
+        on_save_portal_error: crate::file_dialog::OnSavePortalError::Cancel,
+        ..FileDialog::default()
+    };
     let saved = workbench.update(cx, |workbench, cx| workbench.show_save_dialog(dialog, cx));
     cx.run_until_parked();
     assert_eq!(shown(&workbench, cx).0, format!("{folder}{separator}a.txt"));
