@@ -182,6 +182,7 @@ pub(super) struct ActiveTask {
 pub(super) struct DebugTaskRun {
     pub(super) cancelled: Cell<bool>,
     observed: RefCell<Weak<Cell<bool>>>,
+    owns_instance: Cell<bool>,
 }
 
 impl DebugTaskRun {
@@ -217,6 +218,7 @@ impl TaskLaunch {
         match self {
             Self::Debug { run, inactive } => {
                 run.observe(active);
+                run.owns_instance.set(!existing);
                 if let Some(waiter) = inactive {
                     if active.busy || !existing {
                         active.inactive_waiters.push(waiter);
@@ -378,7 +380,8 @@ impl Workbench {
             }
             "$terminateTask" => {
                 let id = arg(0).as_str().unwrap_or_default().to_owned();
-                if let Some(request) = self.tasks.requested.get(&id).and_then(|requests| requests.last()) {
+                if let Some(requests) = self.tasks.requested.get(&id) {
+                    let Some(request) = requests.iter().rfind(|request| !request.cancelled.get()) else { return Outcome::done() };
                     request.cancelled.set(true);
                     if let Some(terminal) = self.observed_task_terminal(&request.observed) {
                         self.kill_terminal(terminal, window, cx);
@@ -1099,7 +1102,7 @@ impl Workbench {
 
     pub(super) fn stop_debug_task(&mut self, run: &DebugTaskRun, window: &mut Window, cx: &mut Context<Self>) {
         run.cancelled.set(true);
-        if let Some(terminal) = self.observed_task_terminal(&run.observed) {
+        if run.owns_instance.get() && let Some(terminal) = self.observed_task_terminal(&run.observed) {
             self.kill_terminal(terminal, window, cx);
         }
     }
@@ -1334,11 +1337,22 @@ mod tests {
         second.send(Ok(json!(true))).unwrap();
         cx.run_until_parked();
         workbench.update_in(cx, |workbench, window, cx| {
-            let terminals: Vec<_> = workbench.tasks.active.iter().map(|active| active.terminal).collect();
-            assert_eq!(terminals.len(), 2, "two accepted requests with the same ID can run");
-            for terminal in terminals {
-                workbench.task_process_exited(terminal, Some(0), window, cx);
+            assert_eq!(workbench.tasks.active.len(), 2, "two accepted requests with the same ID can run");
+            let task = workbench.tasks.active[0].task.clone();
+            let borrowed = Rc::<DebugTaskRun>::default();
+            drop(workbench.run_task_for_debug(task.clone(), borrowed.clone(), window, cx));
+            workbench.stop_debug_task(&borrowed, window, cx);
+            assert_eq!(workbench.tasks.active.len(), 2, "Stop Debug must leave a borrowed instance running");
+            for left in [1, 0] {
+                let stop = ForwardedRequest { req: 1, proxy: "MainThreadTask", method: "$terminateTask".into(), args: vec![json!(task.id)] };
+                assert!(matches!(workbench.handle_task_request(stop, window, cx), Outcome::Ready(Ok(_))));
+                assert_eq!(workbench.tasks.active.len(), left, "each Stop reaches a different request before cleanup");
             }
+            let owned = Rc::<DebugTaskRun>::default();
+            drop(workbench.run_task_for_debug(task, owned.clone(), window, cx));
+            assert_eq!(workbench.tasks.active.len(), 1);
+            workbench.stop_debug_task(&owned, window, cx);
+            assert!(workbench.tasks.active.is_empty(), "Stop Debug ends its own prerequisite");
         });
         cx.run_until_parked();
         assert!(!workbench.read_with(cx, |workbench, _| workbench.tasks.requested.contains_key("fixture")));
