@@ -116,7 +116,7 @@ pub struct NotebookViews {
     cell_line_numbers: HashMap<String, bool>,
     /// notebookKernelServiceImpl.ts `getRunningSourceActions`: the label of the kernel source action running, by
     /// notebook.
-    pub(super) running_sources: HashMap<String, String>,
+    pub(super) running_sources: HashMap<String, super::kernel_picker::RunningSource>,
     heading_levels: std::cell::RefCell<HashMap<u32, (u32, Option<u8>)>>,
     base_context: std::cell::RefCell<Option<crate::contextkey::KeyContext>>,
 }
@@ -1307,7 +1307,7 @@ impl Workbench {
         // kernel, else the only one.
         let kernel = self.host.notebooks.kernels.resolve(&model.view_type, &model.uri_string()).map(|kernel| kernel.label.clone());
         let (kernel_icon, kernel_label) = match self.notebook_views.running_sources.get(&model.uri_string()) {
-            Some(action) => ("sync~spin", action.clone()),
+            Some(action) => ("sync~spin", action.title.clone()),
             None => ("server-environment", kernel.unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/contrib/notebook/browser/viewParts/notebookKernelQuickPickStrategy#select"), "Select Kernel").into_owned())),
         };
         let toolbar = div().h(px(TOOLBAR_HEIGHT)).flex_none().px(px(8.)).flex().items_center().gap(px(4.)).text_size(px(13.)).text_color(foreground);

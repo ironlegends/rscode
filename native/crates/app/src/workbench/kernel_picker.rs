@@ -19,6 +19,12 @@ const JUPYTER_EXTENSION_ID: &str = "ms-toolsai.jupyter";
 /// The title bar back button's handle (`quickInputService.backButton`).
 const BACK: i64 = -1;
 
+pub(super) struct RunningSource {
+    id: String,
+    pub(super) title: String,
+    waiting: Vec<futures::channel::oneshot::Sender<Result<Value, Value>>>,
+}
+
 /// An item of the kernel sources picker.
 #[derive(Clone)]
 enum SourcePick {
@@ -110,7 +116,7 @@ impl Workbench {
             let Ok(Ok(handle)) = choice.await else { return drop(sender.send(Ok(json!(false)))) };
             let Some(handle) = handle.as_i64() else { return drop(sender.send(Ok(json!(false)))) };
             let outcome = workbench.update_in(cx, |workbench, window, cx| match ids.get(handle as usize) {
-                Some(id) => Outcome::Ready(Ok(workbench.select_picked_kernel(&view_type, &uri, id, cx))),
+                Some(id) => Outcome::Ready(Ok(json!(id))),
                 None => workbench.show_kernel_source_picker(false, window, cx),
             });
             let _ = sender.send(match outcome {
@@ -124,21 +130,20 @@ impl Workbench {
     }
 
     /// `KernelPickerMRUStrategy._selecteKernel`: the kernel bound before and the picked one become the most recent.
-    pub(super) fn select_picked_kernel(&mut self, view_type: &str, uri: &Value, kernel_id: &str, cx: &mut Context<Self>) -> Value {
-        let key = crate::notebook::uri_string(uri);
-        let (all, bound) = self.host.notebooks.kernels.matching(view_type, &key);
-        if !all.iter().any(|kernel| kernel.id == kernel_id) {
-            return Value::Bool(false);
-        }
+    pub(super) fn select_picked_kernel(&mut self, key: &str, kernel_id: &str, cx: &mut Context<Self>) -> Option<Kernel> {
+        let model = self.host.notebooks.model(key)?;
+        let (view_type, uri) = (model.view_type.clone(), model.uri.clone());
+        let (all, bound) = self.host.notebooks.kernels.matching(&view_type, key);
+        let kernel = all.into_iter().find(|kernel| kernel.id == kernel_id)?.clone();
         if let Some(bound) = bound.map(|kernel| kernel.id.clone()) {
-            self.add_most_recent_kernel(view_type, &bound);
+            self.add_most_recent_kernel(&view_type, &bound);
         }
-        for association in self.host.notebooks.kernels.select(Some(kernel_id), view_type, uri) {
+        for association in self.host.notebooks.kernels.select(Some(kernel_id), &view_type, &uri) {
             self.host.send("ExtHostNotebookKernels", "$acceptNotebookAssociation", association_args(&association));
         }
-        self.add_most_recent_kernel(view_type, kernel_id);
+        self.add_most_recent_kernel(&view_type, kernel_id);
         cx.notify();
-        json!(kernel_id)
+        Some(kernel)
     }
 
     /// `displaySelectAnotherQuickPick`: the matching kernels grouped by extension (Jupyter's left out), or with none
@@ -165,7 +170,7 @@ impl Workbench {
                 }
                 let Some((_, pick)) = handle.as_i64().and_then(|handle| picks.get(handle as usize)) else { return Outcome::Ready(Ok(json!(false))) };
                 match pick.clone() {
-                    SourcePick::Kernel(id) => Outcome::Ready(Ok(workbench.select_picked_kernel(&view_type, &uri, &id, cx))),
+                    SourcePick::Kernel(id) => Outcome::Ready(Ok(json!(id))),
                     SourcePick::Group { source, kernels } => workbench.show_extension_kernel_picker(&source, &kernels, &view_type, &uri, window, cx),
                     SourcePick::Marketplace => workbench.show_kernel_extensions(&view_type, &[], window, cx),
                     SourcePick::Install(ids) => workbench.show_kernel_extensions(&view_type, &ids, window, cx),
@@ -215,16 +220,20 @@ impl Workbench {
     }
 
     /// `SourceAction.runAction`: the command with the notebook (`MarshalledId.NotebookActionContext`); while it runs
-    /// the kernel status shows its label; a second pick does not start or claim the pending run.
+    /// the kernel status shows its label; cells choosing the same source await a single command.
     fn run_kernel_source_action(&mut self, key: &str, uri: &Value, id: &str, title: &str, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        if self.notebook_views.running_sources.contains_key(key) {
-            return Outcome::Ready(Ok(json!(false)));
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        if let Some(source) = self.notebook_views.running_sources.get_mut(key) {
+            let notebooks = &self.host.notebooks;
+            if notebooks.model(key).is_some_and(|model| notebooks.kernels.resolve(&model.view_type, key).is_some()) { return Outcome::Ready(Ok(json!(true))); }
+            if source.id != id { return Outcome::Ready(Ok(json!(false))); }
+            source.waiting.push(sender);
+            return Outcome::Pending(receiver);
         }
-        self.notebook_views.running_sources.insert(key.to_owned(), title.to_owned());
+        self.notebook_views.running_sources.insert(key.to_owned(), RunningSource { id: id.into(), title: title.into(), waiting: vec![sender] });
         cx.notify();
         let run = self.execute_command(id, vec![json!({ "uri": uri, "$mid": 14 })], window, cx);
         let key = key.to_owned();
-        let (sender, receiver) = futures::channel::oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let result = match run {
                 Outcome::Ready(result) => Some(result),
@@ -234,10 +243,11 @@ impl Workbench {
                 eprintln!("Kernel source command failed: {error}");
             }
             let _ = workbench.update(cx, |workbench, cx| {
-                workbench.notebook_views.running_sources.remove(&key);
+                if let Some(source) = workbench.notebook_views.running_sources.remove(&key) {
+                    for waiter in source.waiting { let _ = waiter.send(Ok(json!(matches!(result, Some(Ok(_)))))); }
+                }
                 cx.notify();
             });
-            let _ = sender.send(Ok(json!(matches!(result, Some(Ok(_))))));
         })
         .detach();
         Outcome::Pending(receiver)
@@ -271,15 +281,10 @@ impl Workbench {
         input.set_items(kernels.iter().enumerate().map(|(index, kernel)| Entry::Item(kernel_item(index as i64, kernel, None))).collect());
         let ids: Vec<String> = kernels.iter().map(|kernel| kernel.id.clone()).collect();
         let choice = self.choose(input, window, cx);
-        let (view_type, uri) = (view_type.to_owned(), uri.clone());
         let (sender, receiver) = futures::channel::oneshot::channel();
-        cx.spawn(async move |workbench, cx| {
-            let picked = match choice.await {
-                Ok(Ok(handle)) => handle.as_u64().and_then(|handle| ids.get(handle as usize)),
-                _ => None,
-            };
-            let selected = picked.and_then(|id| workbench.update(cx, |workbench, cx| workbench.select_picked_kernel(&view_type, &uri, id, cx)).ok());
-            let _ = sender.send(Ok(selected.unwrap_or(Value::Bool(false))));
+        cx.spawn(async move |_, _| {
+            let picked = choice.await.ok().and_then(Result::ok).and_then(|handle| handle.as_u64()).and_then(|i| ids.get(i as usize));
+            let _ = sender.send(Ok(picked.map_or(Value::Bool(false), |id| json!(id))));
         })
         .detach();
         Outcome::Pending(receiver)

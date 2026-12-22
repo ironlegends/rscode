@@ -123,6 +123,10 @@ impl Workbench {
     /// `CommandService.executeCommand`: runs the command at once when `onCommand:<id>` is done or the host is not up yet,
     /// else waits for that activation first, registered or not, as an extension may override the command (issue #71471).
     pub fn execute_command(&mut self, id: &str, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.execute_command_from(id, args, false, window, cx)
+    }
+
+    pub(crate) fn execute_command_from(&mut self, id: &str, args: Vec<Value>, from_keybinding: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         self.welcome_command_executed(id);
         self.record_terminal_command(id);
         let side = self.leave_side_group_for(id);
@@ -140,7 +144,7 @@ impl Workbench {
         }
         let (sender, receiver) = oneshot::channel();
         // A deferred notebook shortcut must not edit a different cell. Keep extension overrides' arguments intact.
-        let notebook_target = (args.is_empty() && self.keybindings.dispatching.as_deref() == Some(id)
+        let notebook_target = (from_keybinding && args.first().is_none_or(|arg| arg["ui"] != true || !arg["start"].is_u64())
             && matches!(id, "notebook.cell.executeAndSelectBelow" | "notebook.cell.executeAndInsertBelow")).then(|| self.focused_notebook_cell());
         let id = id.to_owned();
         let start = self.extension_host_starts;

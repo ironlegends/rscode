@@ -438,7 +438,7 @@ impl Workbench {
                 }
                 self.log_keybinding(&format!("+ Invoking command {command}."));
                 self.keybindings.dispatching = Some(command.clone());
-                let outcome = self.execute_command(&command, args.into_iter().collect(), window, cx);
+                let outcome = self.execute_command_from(&command, args.into_iter().collect(), true, window, cx);
                 self.keybindings.dispatching = None;
                 report_failure(outcome, cx);
             }
@@ -1031,7 +1031,7 @@ fn run_system_wide_press(system_wide: &RefCell<SystemWide>, id: u32, cx: &mut Ap
     let Some((target_owner, binding)) = system_wide.borrow().pressed_target(id, &open_owners) else { return };
     let Some((_, window)) = windows.into_iter().find(|(owner, _)| *owner == target_owner) else { return };
     let _ = window.update(cx, |workbench, window, cx| {
-        let outcome = workbench.execute_command(&binding.command, binding.args.into_iter().collect(), window, cx);
+        let outcome = workbench.execute_command_from(&binding.command, binding.args.into_iter().collect(), true, window, cx);
         report_failure(outcome, cx);
     });
 }
