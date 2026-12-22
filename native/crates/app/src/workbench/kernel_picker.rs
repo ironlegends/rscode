@@ -272,13 +272,17 @@ impl Workbench {
         let ids: Vec<String> = kernels.iter().map(|kernel| kernel.id.clone()).collect();
         let choice = self.choose(input, window, cx);
         let (view_type, uri) = (view_type.to_owned(), uri.clone());
+        let (sender, receiver) = futures::channel::oneshot::channel();
         cx.spawn(async move |workbench, cx| {
-            let Ok(Ok(handle)) = choice.await else { return };
-            let Some(id) = handle.as_i64().and_then(|handle| ids.get(handle as usize)) else { return };
-            let _ = workbench.update(cx, |workbench, cx| workbench.select_picked_kernel(&view_type, &uri, id, cx));
+            let picked = match choice.await {
+                Ok(Ok(handle)) => handle.as_u64().and_then(|handle| ids.get(handle as usize)),
+                _ => None,
+            };
+            let selected = picked.is_some_and(|id| workbench.update(cx, |workbench, cx| workbench.select_picked_kernel(&view_type, &uri, id, cx)).is_ok());
+            let _ = sender.send(Ok(json!(selected)));
         })
         .detach();
-        Outcome::Ready(Ok(json!(true)))
+        Outcome::Pending(receiver)
     }
 
     /// `_showKernelExtension`: disabled ones are enabled and missing ones installed, then `onNotebook:<type>` activates

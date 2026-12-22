@@ -946,7 +946,7 @@ fn the_kernel_picker_recommends_groups_and_remembers_kernels(cx: &mut TestAppCon
         { "cellKind": 2, "language": "python", "source": "a", "outputs": [], "metadata": {} },
         { "cellKind": 2, "language": "python", "source": "b", "outputs": [], "metadata": {} },
     ]);
-    let (workbench, cx, _) = workbench_with_cells(cells, cx);
+    let (workbench, cx, host) = workbench_with_cells(cells, cx);
     let rows = |cx: &mut VisualTestContext| {
         workbench.read_with(cx, |workbench, _| {
             let input = workbench.quick_inputs.current().unwrap();
@@ -965,12 +965,7 @@ fn the_kernel_picker_recommends_groups_and_remembers_kernels(cx: &mut TestAppCon
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
     };
-    let select_kernel = |cx: &mut VisualTestContext| {
-        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_notebook.selectKernel", Vec::new(), window, cx)));
-        cx.run_until_parked();
-    };
-
-    select_kernel(cx);
+    run(&workbench, "_notebook.selectKernel", cx);
     let recommended = ["$(lightbulb) Install/Enable suggested extensions Python + Jupyter", "Browse marketplace for kernel extensions "];
     assert_eq!(rows(cx), ("Select Kernel".to_owned(), recommended.map(str::to_owned).to_vec()));
     cx.simulate_keystrokes("escape");
@@ -978,22 +973,24 @@ fn the_kernel_picker_recommends_groups_and_remembers_kernels(cx: &mut TestAppCon
 
     workbench.update_in(cx, |workbench, window, cx| {
         for (handle, id, label) in [(1, "a", "A"), (2, "b", "B")] {
-            let kernel = json!({ "id": format!("pub.ext/{id}"), "extensionId": { "value": "pub.ext" }, "notebookType": "jupyter-notebook", "label": label, "extensionLocation": { "scheme": "file", "path": "/ext" }, "preloads": [] });
+            let kernel = json!({ "id": format!("pub.ext/{id}"), "extensionId": { "value": "pub.ext" }, "notebookType": "jupyter-notebook", "label": label, "supportedLanguages": ["python"], "extensionLocation": { "scheme": "file", "path": "/ext" }, "preloads": [] });
             workbench.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(handle), kernel], window, cx);
         }
     });
-    select_kernel(cx);
+    run(&workbench, "notebook.cell.executeAndSelectBelow", cx);
     assert_eq!(rows(cx), ("Select Kernel".to_owned(), vec!["pub.ext ".to_owned()]));
     pick("pub.ext", cx);
     assert_eq!(rows(cx), ("Select Kernel from pub.ext".to_owned(), vec!["A ".to_owned(), "B ".to_owned()]));
+    assert!(!host.try_iter().any(|msg| msg.method == "$executeCells"));
     pick("B", cx);
+    assert_eq!(host.try_iter().filter(|msg| msg.method == "$executeCells").map(|msg| (msg.args[0].clone(), msg.args[2].clone())).collect::<Vec<_>>(), [(json!(2), json!([0]))]);
     let bound = workbench.read_with(cx, |workbench, _| {
         let model = &workbench.host.notebooks.models[0];
         workbench.host.notebooks.kernels.matching(&model.view_type, &model.uri_string()).1.map(|kernel| kernel.id.clone())
     });
     assert_eq!(bound.as_deref(), Some("pub.ext/b"));
 
-    select_kernel(cx);
+    run(&workbench, "_notebook.selectKernel", cx);
     assert_eq!(rows(cx), (String::new(), vec!["B Currently Selected".to_owned(), "----Select Another Kernel... ".to_owned()]));
 }
 
