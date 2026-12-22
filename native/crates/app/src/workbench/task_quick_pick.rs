@@ -1096,14 +1096,21 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(user_tasks).unwrap(), profile);
         let mut contents: Value = serde_json::from_str(&std::fs::read_to_string(&workspace_file).unwrap()).unwrap();
-        contents["tasks"].as_object_mut().unwrap().remove("inputs");
-        std::fs::write(&workspace_file, contents.to_string()).unwrap();
-        workbench.update(cx, |workbench, _| {
-            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, Some(workspace));
-            let shared = workbench.configured_tasks().into_iter().find(|task| task.from_workspace_file).unwrap();
-            let task = provider(&bravo, "workspace").customize(&shared);
-            assert_eq!(workbench.task_inputs(&task).unwrap()[0]["description"], "bravo", "merged fallback uses the provider resource, not the default cwd");
-        });
+        for (inputs, expected) in [(None, Some("bravo")), (Some(json!([])), None)] {
+            let tasks = contents["tasks"].as_object_mut().unwrap();
+            match inputs {
+                Some(inputs) => { tasks.insert("inputs".into(), inputs); }
+                None => { tasks.remove("inputs"); }
+            }
+            std::fs::write(&workspace_file, contents.to_string()).unwrap();
+            workbench.update(cx, |workbench, _| {
+                *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), Some(workspace.clone()));
+                let shared = workbench.configured_tasks().into_iter().find(|task| task.from_workspace_file).unwrap();
+                let task = provider(&bravo, "workspace").customize(&shared);
+                let resolved = workbench.task_inputs(&task).unwrap();
+                assert_eq!(resolved.first().and_then(|input| input["description"].as_str()), expected, "only an absent array falls back to the provider's resource");
+            });
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
