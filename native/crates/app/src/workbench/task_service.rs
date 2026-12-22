@@ -165,12 +165,13 @@ pub(super) struct ActiveTask {
 
 impl ActiveTask {
     fn signal_debug_waiters(&mut self, inactive: Option<bool>) {
-        for run in self.debug_waiters.drain(..).filter_map(|run| run.upgrade()) {
-            if let Some(waiter) = run.inactive_waiter.take() && let Some(inactive) = inactive && waiter.send(inactive).is_ok() && !inactive {
-                // A debug session just accepted this ready watch; pending starts no longer own it.
-                self.debug_owner = None;
-            }
-        }
+        // A readiness reply is not acceptance: keep the borrower until the diagnostics gate settles.
+        self.debug_waiters.retain(|run| {
+            let Some(run) = run.upgrade() else { return false };
+            let waiter = run.inactive_waiter.take();
+            let Some(inactive) = inactive else { return false };
+            waiter.is_none_or(|waiter| waiter.send(inactive).is_ok()) && !inactive
+        });
     }
 }
 
@@ -200,10 +201,8 @@ impl DebugTaskRun {
 
     fn observe(self: &Rc<Self>, active: &mut ActiveTask) {
         self.observed.replace(Some(Rc::downgrade(&active.started)));
-        if self.inactive_waiter.borrow().is_some() {
-            active.debug_waiters.retain(|run| run.strong_count() != 0);
-            active.debug_waiters.push(Rc::downgrade(self));
-        }
+        active.debug_waiters.retain(|run| run.strong_count() != 0);
+        active.debug_waiters.push(Rc::downgrade(self));
     }
 }
 
@@ -633,10 +632,9 @@ impl Workbench {
             }
             active.waiters.push((reply, debug.as_ref().map(|launch| Rc::downgrade(&launch.run))));
             if let Some(DebugTaskLaunch { run, root: true }) = &debug {
-                if active.busy {
-                    run.observe(active);
-                } else if let Some(waiter) = run.inactive_waiter.take() && waiter.send(false).is_ok() {
-                    active.debug_owner = None;
+                run.observe(active);
+                if !active.busy && let Some(waiter) = run.inactive_waiter.take() {
+                    let _ = waiter.send(false);
                 }
             }
             if let Some(start_id) = start_id {
@@ -1044,7 +1042,7 @@ impl Workbench {
     pub(super) fn run_task_for_debug(&mut self, task: Task, run: Rc<DebugTaskRun>, window: &mut Window, cx: &mut Context<Self>) -> DebugTaskWait {
         if let Some(active) = self.tasks.active.iter_mut().find(|active| active.task.id == task.id) {
             if !active.busy {
-                active.debug_owner = None;
+                run.observe(active);
                 return DebugTaskWait::Idle;
             }
             let (sender, receiver) = oneshot::channel();
@@ -1060,6 +1058,17 @@ impl Workbench {
         *run.inactive_waiter.borrow_mut() = Some(sender);
         let ended = self.run_task_with_cancel(task, Some(launch), window, cx);
         DebugTaskWait::Inactive(receiver, Some(ended))
+    }
+
+    pub(super) fn accept_debug_run(&mut self, run: &Rc<DebugTaskRun>) {
+        let borrower = Rc::downgrade(run);
+        for task in &mut self.tasks.active {
+            let pending = task.debug_waiters.len();
+            task.debug_waiters.retain(|run| !run.ptr_eq(&borrower));
+            if pending != task.debug_waiters.len() {
+                task.debug_owner = None;
+            }
+        }
     }
 
     pub(super) fn cancel_debug_run(&mut self, run: &Rc<DebugTaskRun>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1081,7 +1090,7 @@ impl Workbench {
             }
             let shared = task.waiters.iter().any(|(reply, _)| !reply.is_canceled())
                 || task.debug_waiters.iter().filter_map(Weak::upgrade).any(|waiter| {
-                    waiter.inactive_waiter.borrow().as_ref().is_some_and(|reply| !reply.is_canceled())
+                    waiter.cancel.borrow().is_some()
                 });
             if !shared {
                 terminals.push(task.terminal);
@@ -1388,10 +1397,49 @@ mod tests {
             workbench.task_output(terminal, "READY\n", cx);
             assert_eq!(ready.try_recv(), Ok(Some(false)), "the borrowing debug session can proceed");
             workbench.cancel_debug_run(&dependency, window, cx);
-            assert!(workbench.runs_task(terminal), "the ready watch remains available to that session");
+            assert!(workbench.runs_task(terminal), "a pending diagnostics decision still needs the watch");
+            workbench.accept_debug_run(&borrower);
+            workbench.cancel_debug_run(&borrower, window, cx);
+            assert!(workbench.runs_task(terminal), "the accepted session adopts the watch");
             workbench.kill_terminal(terminal, window, cx);
         });
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn rejected_debug_borrower_does_not_adopt_a_watch(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx, host) = with_task_host(cx);
+        let user = std::env::temp_dir().join(format!("rscode-{}-{}/User", crate::test_name(), std::process::id()));
+        let dto = json!({ "_id": "qa-watch", "name": "watch", "definition": { "type": "qa", "task": "watch" },
+            "source": { "label": "qa", "scope": 1 }, "execution": { "customExecution": "customExecution" }, "isBackground": true });
+        let owner = Rc::new(DebugTaskRun::default());
+        let (finish, mut result) = oneshot::channel();
+        let (terminal, _wait) = workbench.update_in(cx, |workbench, window, cx| {
+            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None);
+            workbench.update_setting("debug.onTaskErrors", json!("abort"));
+            assert_eq!(workbench.setting("debug.onTaskErrors"), "abort");
+            workbench.change_workbench_markers("qa", exthost::scan::file_uri(&user.join("watch.txt")), &[json!({
+                "severity": 8, "message": "fixture", "startLineNumber": 1, "endLineNumber": 1, "startColumn": 1, "endColumn": 2
+            })], cx);
+            workbench.tasks.providers.push((1, "qa".into()));
+            let watch = workbench.task_from_dto(&dto).unwrap();
+            let wait = workbench.run_task_for_debug(watch, owner.clone(), window, cx);
+            let terminal = workbench.tasks.active[0].terminal;
+            cx.spawn_in(window, async move |workbench, cx| {
+                let _ = finish.send(super::super::debug_task_runner::run_task_and_check_errors(&workbench, cx, &json!("qa: watch"), None).await);
+            }).detach();
+            (terminal, wait)
+        });
+        let (provider, _) = provider_request(cx, &host, "qa-watch");
+        provider.reply.unwrap().send(Ok(json!({ "tasks": [dto] }))).unwrap();
+        cx.run_until_parked();
+        assert_eq!(result.try_recv(), Ok(Some(Ok(false))), "live diagnostics reject the borrowing start");
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert!(workbench.runs_task(terminal), "the creator is still interested");
+            workbench.cancel_debug_run(&owner, window, cx);
+            assert!(!workbench.runs_task(terminal), "no successful session adopted the watch");
+        });
+        std::fs::remove_dir_all(user.parent().unwrap()).unwrap();
     }
 
     #[gpui::test]

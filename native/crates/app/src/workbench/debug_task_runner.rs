@@ -61,7 +61,14 @@ pub(super) async fn run_task_and_check_errors(this: &WeakEntity<Workbench>, cx: 
     if no_task(task_id) {
         return Ok(true);
     }
-    let summary = match run_task(this, cx, task_id, folder).await {
+    let run = Rc::new(DebugTaskRun::default());
+    let result = check_task_errors(this, cx, task_id, folder, &run).await;
+    settle_run(this, cx, &run, result == Ok(true));
+    result
+}
+
+async fn check_task_errors(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, run: &Rc<DebugTaskRun>) -> Result<bool, String> {
+    let summary = match wait_for_task(this, cx, task_id, folder, run).await {
         Ok(summary) => summary,
         Err(message) => return task_error_choice(this, cx, message, task_id, folder).await,
     };
@@ -141,6 +148,24 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     if no_task(task_id) {
         return Ok(None);
     }
+    let run = Rc::new(DebugTaskRun::default());
+    let result = wait_for_task(this, cx, task_id, folder, &run).await;
+    let accepted = result.as_ref().is_ok_and(|summary| summary.as_ref().is_none_or(|summary| summary.exit_code.is_some() && !summary.cancelled));
+    settle_run(this, cx, &run, accepted);
+    result
+}
+
+fn settle_run(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, run: &Rc<DebugTaskRun>, accepted: bool) {
+    let _ = on_workbench(this, cx, |workbench, window, cx| {
+        if accepted {
+            workbench.accept_debug_run(run);
+        } else {
+            workbench.cancel_debug_run(run, window, cx);
+        }
+    });
+}
+
+async fn wait_for_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, run: &Rc<DebugTaskRun>) -> Result<Option<TaskSummary>, String> {
     let fetched = on_workbench(this, cx, |workbench, _, cx| workbench.fetch_tasks(None, cx))?;
     let tasks = fetched.await.unwrap_or_default();
     let Some(task) = find_debug_task(&tasks, task_id, folder) else {
@@ -158,7 +183,6 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     if !trusted {
         return Ok(None);
     }
-    let run = Rc::new(DebugTaskRun::default());
     let (wait, mut cancelled) = on_workbench(this, cx, |workbench, window, cx| {
         let (cancel, cancelled) = oneshot::channel();
         workbench.debug.task_cancels.retain(|cancel| !cancel.is_canceled());
@@ -214,7 +238,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     let mut slow_notification = None;
     let terminate = |this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, configure: bool| {
         on_workbench(this, cx, |workbench, window, cx| {
-            workbench.cancel_debug_run(&run, window, cx);
+            workbench.cancel_debug_run(run, window, cx);
             if configure {
                 workbench.open_task_entry(&task, window, cx);
             }
@@ -276,17 +300,21 @@ fn find_debug_task(tasks: &[Task], reference: &Value, folder: Option<&Path>) -> 
     });
     if let Some(task) = find_task_in(local, reference) { return Some(task); }
     for user in [false, true] {
-        let shared = tasks.iter().filter(|task| if user { task.is_user() } else { task.from_workspace_file });
+        let mut shared = tasks.iter().filter(|task| if user { task.is_user() } else { task.from_workspace_file });
         let preferred = shared.clone().filter(|task| task.provider.as_ref().is_some_and(|(path, _)| in_folder(path)));
         if let Some(task) = find_task_in(preferred, reference).or_else(|| find_task_in(shared.clone().filter(|task| task.provider.is_none()), reference)) {
             return Some(task);
         }
-        // An explicitly shared alias may use its sole provider; never choose between sibling providers by order.
-        if let Some(task) = find_task_in(shared.clone(), reference) && find_task_in(shared.filter(|other| other.id != task.id), reference).is_none() {
-            return Some(task);
+        // A shared alias can explicitly name a bound task ID, but its label cannot choose a sibling by inference.
+        if let Some(task) = shared.find(|task| reference.as_str() == Some(task.id.as_str())) {
+            return Some(task.clone());
         }
     }
-    None
+    // A qualified global label or ID already addresses a folderless contribution, not a sibling.
+    let name = reference.as_str()?;
+    let mut globals = tasks.iter().filter(|task| task.source["scope"] == 1 && (task.id == name || (task.label == name && task.label != task.name)));
+    let task = globals.next()?;
+    globals.next().is_none().then(|| task.clone())
 }
 
 /// `!taskId`.
@@ -407,6 +435,11 @@ mod tests {
         assert_eq!((scoped(&tasks), scoped(&elsewhere[..2]), scoped(&elsewhere[..3]), scoped(&elsewhere)), (Some("bravo".into()), None, Some("user".into()), Some("shared".into())));
         assert_eq!(find_debug_task(&tasks, &reference, Some(Path::new("BRAVO"))).is_some(), !cfg!(target_os = "linux"));
         assert_eq!(find_debug_task(&tasks, &reference, None).unwrap().id, "alpha");
+        let global = Task { label: "fixture: build".into(), ..elsewhere[1].clone() };
+        let global_lookup = |tasks: &[Task], name: &str| find_debug_task(tasks, &json!(name), Some(Path::new("bravo"))).map(|task| task.id);
+        assert_eq!(global_lookup(&[elsewhere[0].clone(), global.clone()], "fixture: build").as_deref(), Some("global"));
+        let other_global = Task { id: "other-global".into(), ..global.clone() };
+        assert_eq!(global_lookup(&[global, other_global], "fixture: build"), None, "an ambiguous provider label is not a fallback");
 
         let dto = json!({
             "name": "build", "definition": { "type": "fixture" },
@@ -430,7 +463,8 @@ mod tests {
             }
             let both = super::super::task_service::merge_tasks(vec![shared.clone()], vec![alpha.clone(), bravo.clone()]);
             assert_eq!(scoped(&both), Some(both[1].id.clone()));
-            assert_eq!(scoped(&both[..1]), Some(both[0].id.clone()), "an explicitly shared alias can use its sole provider");
+            assert_eq!(scoped(&both[..1]), None, "a shared label does not explicitly bind the sibling provider");
+            assert_eq!(find_debug_task(&both[..1], &json!(both[0].id), Some(Path::new("bravo"))).unwrap().id, both[0].id, "an exact shared alias ID can address its bound provider");
             assert!(find_debug_task(&both, &reference, Some(Path::new("charlie"))).is_none(), "never guess between multiple remote providers");
         }
         let decision = |folder| task_error_choice_key("Missing build", &reference, Some(Path::new(folder)));

@@ -48,6 +48,8 @@ pub struct Task {
     pub workspace_folder: Option<PathBuf>,
     /// The provider's scope is independent of the task's configuration source and default cwd.
     pub provider: Option<(PathBuf, String)>,
+    // Only needed by a folderless custom execution after its configuration replaces its local ID.
+    pub(crate) folderless_callback: Option<String>,
     /// Configured in the workspace file, even when its execution directory is the first folder.
     pub from_workspace_file: bool,
     /// A tasks.json entry for a contributed type (`ConfiguringTask`), merged with the provided task when run.
@@ -116,6 +118,7 @@ impl Task {
         };
         Some(Task {
             provider: folder.map(|folder| (folder, id.clone())),
+            folderless_callback: None,
             id,
             label: format!("{}: {name}", source["label"].as_str().unwrap_or_default()),
             name: name.to_owned(),
@@ -143,6 +146,9 @@ impl Task {
     pub fn customize(&self, configuration: &Task) -> Task {
         let mut task = self.clone();
         task.id = self.configuration_id(configuration);
+        if task.provider.is_none() && task.execution.as_ref().is_some_and(|execution| execution["customExecution"] == "customExecution") {
+            task.folderless_callback = Some(self.custom_execution_id().to_owned());
+        }
         task.name = configuration.name.clone();
         task.label = configuration.label.clone();
         task.source = configuration.source.clone();
@@ -191,7 +197,7 @@ impl Task {
 
     pub(crate) fn custom_execution_id(&self) -> &str {
         // The extension registered its callback under the provider ID, not the configured alias.
-        self.provider.as_ref().map_or(&self.id, |(_, id)| id)
+        self.provider.as_ref().map(|(_, id)| id.as_str()).or(self.folderless_callback.as_deref()).unwrap_or(&self.id)
     }
 
     /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
@@ -317,6 +323,7 @@ fn common_properties(external: &Value, globals: &Map<String, Value>) -> Task {
         run_options: external["runOptions"].clone(),
         workspace_folder: None,
         provider: None,
+        folderless_callback: None,
         from_workspace_file: false,
         configures: false,
     }
@@ -466,6 +473,15 @@ mod tests {
         configuration.source = json!({ "label": "User" });
         assert!(configuration.configures_task(&provided));
         assert_ne!(provided.customize(&configuration).id, merged.id, "a user override is not a workspace-file override");
+        let mut global_dto = dto.clone();
+        global_dto["_id"] = json!("registered-global-callback");
+        global_dto["source"]["scope"] = json!(1);
+        global_dto["execution"] = json!({ "customExecution": "customExecution" });
+        let global = Task::from_dto(&global_dto, definitions.first(), Some(Path::new("/alpha"))).unwrap();
+        let global_alias = global.customize(&configuration);
+        assert_ne!(global_alias.id, global.id);
+        assert_eq!(global_alias.custom_execution_id(), "registered-global-callback");
+        assert!(global_alias.provider.is_none(), "the callback identity does not imply a local provider");
         let mut unsupported = provided;
         unsupported.source["scope"]["scheme"] = json!("vscode-remote");
         assert!(!configuration.configures_task(&unsupported));
