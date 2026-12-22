@@ -28,18 +28,20 @@ impl Workbench {
     }
 
     pub(super) fn with_task_trust(&mut self, window: &mut Window, cx: &mut Context<Self>, run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> Outcome + 'static) -> Outcome {
+        self.after_task_trust(window, cx, move |trusted, workbench, window, cx| {
+            if trusted { run(workbench, window, cx) } else { Outcome::done() }
+        })
+    }
+
+    pub(super) fn after_task_trust(&mut self, window: &mut Window, cx: &mut Context<Self>, decide: impl FnOnce(bool, &mut Self, &mut Window, &mut Context<Self>) -> Outcome + 'static) -> Outcome {
         let answer = match self.request_task_trust(window, cx) {
-            Outcome::Ready(Ok(Value::Bool(true))) => return run(self, window, cx),
-            Outcome::Ready(_) => return Outcome::done(),
+            Outcome::Ready(answer) => return decide(answer == Ok(Value::Bool(true)), self, window, cx),
             Outcome::Pending(answer) => answer,
         };
         let (reply, receiver) = oneshot::channel();
         cx.spawn_in(window, async move |workbench, cx| {
-            if !matches!(answer.await, Ok(Ok(Value::Bool(true)))) {
-                let _ = reply.send(Ok(Value::Null));
-                return;
-            }
-            let outcome = workbench.update_in(cx, |workbench, window, cx| run(workbench, window, cx));
+            let trusted = matches!(answer.await, Ok(Ok(Value::Bool(true))));
+            let outcome = workbench.update_in(cx, |workbench, window, cx| decide(trusted, workbench, window, cx));
             let result = match outcome {
                 Ok(Outcome::Ready(result)) => result,
                 Ok(Outcome::Pending(pending)) => pending.await.unwrap_or(Ok(Value::Null)),

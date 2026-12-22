@@ -115,7 +115,7 @@ pub struct DebugService {
     /// breakpointsView.ts `hintDelayer`, pending.
     pub breakpoints_hint_delay: Option<gpui::Task<()>>,
     /// debugTaskRunner.ts `globalCancellation`: each task run a start waits for.
-    pub(super) task_cancels: Vec<(std::rc::Rc<super::task_service::DebugTaskRun>, oneshot::Sender<()>)>,
+    pub(super) task_cancels: Vec<(std::rc::Rc<super::task_service::TaskRun>, oneshot::Sender<()>)>,
 }
 
 impl DebugService {

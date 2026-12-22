@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::Workbench;
 use super::debug_service::on_workbench;
 use super::problems_view::MARKERS_VIEW_ID;
-use super::task_service::{DebugTaskRun, DebugTaskWait, find_task, find_task_in};
+use super::task_service::{TaskRun, DebugTaskWait, find_task, find_task_in};
 use crate::commands::Outcome;
 use crate::markers::{ERROR, ReadOptions};
 use crate::notifications::{Action, Notification, Progress, Run, Severity};
@@ -23,12 +23,10 @@ use crate::tasks::configuration::Task;
 const DEBUG_TASK_ERROR_CHOICE_KEY: &str = "debug.taskerrorchoice";
 /// `IRunnerTaskSummary`.
 #[derive(Debug, PartialEq)]
-pub(super) struct TaskSummary {
-    pub exit_code: Option<i32>,
-    pub cancelled: bool,
+pub(super) enum TaskSummary {
+    Exit(Option<i32>),
+    Cancelled,
 }
-
-const CANCELLED: TaskSummary = TaskSummary { exit_code: None, cancelled: true };
 
 /// Which tasks a start runs before the launch.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,7 +46,7 @@ pub(super) async fn run_debug_tasks(this: &WeakEntity<Workbench>, cx: &mut Async
         DebugTasks::Restart => {
             for hook in ["preRestartTask", "postDebugTask"] {
                 // Upstream does not gate these hooks on errors, but an explicit Stop still ends the restart.
-                if run_task(this, cx, &config[hook], folder).await?.is_some_and(|summary| summary.cancelled) {
+                if run_task(this, cx, &config[hook], folder).await? == Some(TaskSummary::Cancelled) {
                     return Ok(false);
                 }
             }
@@ -65,20 +63,17 @@ pub(super) async fn run_task_and_check_errors(this: &WeakEntity<Workbench>, cx: 
     if no_task(task_id) {
         return Ok(true);
     }
-    let summary = match run_task(this, cx, task_id, folder).await {
-        Ok(summary) => summary,
+    let exit_code = match run_task(this, cx, task_id, folder).await {
+        Ok(None) => None,
+        Ok(Some(TaskSummary::Exit(Some(code)))) => Some(code),
+        Ok(Some(_)) => return Ok(false),
         Err(message) => return task_error_choice(this, cx, message, task_id, folder).await,
     };
-    if summary.as_ref().is_some_and(|summary| summary.exit_code.is_none() || summary.cancelled) {
-        return Ok(false);
-    }
     let (error_count, on_task_errors) = on_workbench(this, cx, |workbench, _, _| {
         let errors = workbench.diagnostics.service.read(ReadOptions { severities: Some(ERROR), take: Some(2), ..Default::default() }).len();
         (errors, workbench.setting("debug.onTaskErrors"))
     })?;
-    let exit_code = summary.as_ref().and_then(|summary| summary.exit_code);
-    let failure_exit_code = summary.is_some() && exit_code != Some(0);
-    if exit_code == Some(0) || on_task_errors == "debugAnyway" || (error_count == 0 && !failure_exit_code) {
+    if exit_code == Some(0) || on_task_errors == "debugAnyway" || (error_count == 0 && exit_code.is_none()) {
         return Ok(true);
     }
     if on_task_errors == "showErrors" {
@@ -164,7 +159,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     if no_task(task_id) {
         return Ok(None);
     }
-    let run = Rc::new(DebugTaskRun::default());
+    let run = Rc::new(TaskRun::default());
     let mut cancelled = on_workbench(this, cx, |workbench, _, _| {
         let (cancel, cancelled) = oneshot::channel();
         workbench.debug.task_cancels.retain(|(_, cancel)| !cancel.is_canceled());
@@ -175,7 +170,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
         let preparation = prepare_task(this, cx, task_id, folder).fuse();
         futures::pin_mut!(preparation);
         select_biased! {
-            _ = cancelled => return Ok(Some(CANCELLED)),
+            _ = cancelled => return Ok(Some(TaskSummary::Cancelled)),
             task = preparation => task?,
         }
     };
@@ -184,10 +179,10 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     let mut done = async move {
         match wait {
             DebugTaskWait::Idle => None,
-            DebugTaskWait::Exit(ended) => Some(TaskSummary { exit_code: ended.await.ok().flatten(), cancelled: false }),
+            DebugTaskWait::Exit(ended) => Some(TaskSummary::Exit(ended.await.ok().flatten())),
             DebugTaskWait::Inactive(inactive) => match inactive.await {
                 Ok(false) => None,
-                Ok(true) => Some(TaskSummary { exit_code: None, cancelled: false }),
+                Ok(true) => Some(TaskSummary::Exit(None)),
                 // A background task that ended with an exit code and never went inactive: upstream waits on.
                 Err(_) => std::future::pending().await,
             },
@@ -214,7 +209,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
         select_biased! {
             _ = cancelled => {
                 terminate(this, cx, false)?;
-                break Ok(Some(CANCELLED));
+                break Ok(Some(TaskSummary::Cancelled));
             }
             summary = done => break Ok(summary),
             _ = not_tracked => match run.started() {
@@ -235,11 +230,11 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
                 }
             }
             choice = slow_choice => match choice.ok().and_then(Result::ok).and_then(|choice| choice.as_u64()) {
-                Some(0) => break Ok(Some(TaskSummary { exit_code: Some(0), cancelled: false })),
+                Some(0) => break Ok(Some(TaskSummary::Exit(Some(0)))),
                 Some(choice) => {
                     let can_configure = !super::task_configure::is_contributed(&task);
                     terminate(this, cx, can_configure && choice == 1)?;
-                    break Ok(Some(CANCELLED));
+                    break Ok(Some(TaskSummary::Cancelled));
                 }
                 None => {}
             },
@@ -302,7 +297,7 @@ fn task_label(task_id: &Value) -> String {
 }
 
 impl Workbench {
-    /// `DebugTaskRunner.cancel`: every task run a debug start waits for ends as cancelled.
+    /// `TaskRunner.cancel`: every task run a debug start waits for ends as cancelled.
     pub(super) fn cancel_debug_tasks(&mut self) {
         for (run, cancel) in self.debug.task_cancels.drain(..) {
             run.cancelled.set(true);
@@ -343,7 +338,7 @@ mod tests {
     /// The error a start reaches past the tasks: no adapter is registered for `mock`.
     const PAST_THE_TASKS: &str = "Configured debug type 'mock' is not supported.";
 
-    fn start_with_pre_launch_task(cx: &mut TestAppContext) -> (Entity<Workbench>, &mut VisualTestContext, Receiver<HostMessage>) {
+    fn start_with_pre_launch_task(cx: &mut TestAppContext, before_reply: impl FnOnce(&Entity<Workbench>, &mut VisualTestContext, &mut oneshot::Receiver<Result<Value, Value>>)) -> (Entity<Workbench>, &mut VisualTestContext, Receiver<HostMessage>) {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
         let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
@@ -352,19 +347,19 @@ mod tests {
         let user = std::env::temp_dir().join(format!("rscode-{}-{}/User", crate::test_name(), std::process::id()));
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, None)));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
-        workbench.update_in(cx, |workbench, window, cx| {
+        let mut result = workbench.update_in(cx, |workbench, window, cx| {
             workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
             workbench.tasks.providers.push((1, "gulp".into()));
             let config = json!({ "type": "mock", "request": "launch", "name": "Mock", "preLaunchTask": "gulp: build" });
-            drop(workbench.start_debugging(None, config, json!({}), DebugTasks::PreLaunch, window, cx));
+            workbench.start_debugging(None, config, json!({}), DebugTasks::PreLaunch, window, cx)
         });
-        let dto = json!({ "_id": "gulp-build", "name": "build", "definition": { "type": "gulp", "task": "build" }, "source": { "label": "gulp" }, "execution": { "customExecution": "customExecution" }, "problemMatchers": [] });
-        for _ in 0..4 {
+        let provider = (0..4).find_map(|_| {
             cx.run_until_parked();
-            for message in receiver.try_iter().filter(|message| message.method == "$provideTasks") {
-                let _ = message.reply.unwrap().send(Ok(json!({ "tasks": [dto.clone()] })));
-            }
-        }
+            receiver.try_iter().find(|message| message.method == "$provideTasks")?.reply
+        }).expect("debug waits for provider");
+        before_reply(&workbench, cx, &mut result);
+        let dto = json!({ "_id": "gulp-build", "name": "build", "definition": { "type": "gulp", "task": "build" }, "source": { "label": "gulp" }, "execution": { "customExecution": "customExecution" }, "problemMatchers": [] });
+        let _ = provider.send(Ok(json!({ "tasks": [dto] })));
         cx.run_until_parked();
         (workbench, cx, receiver)
     }
@@ -418,6 +413,13 @@ mod tests {
         let merged = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo")], vec![provided.clone()]);
         assert_eq!(scoped(&merged).as_deref(), Some("bravo"));
         assert_eq!(merged[0].workspace_folder.as_deref(), Some(Path::new("alpha")), "choosing Bravo does not change the default execution folder");
+        let mut global = dto.clone();
+        global["source"]["scope"] = json!(1);
+        let global = Task::from_dto(&global, None, Some(Path::new("alpha"))).unwrap();
+        let aliases = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo"), configure("bravo")], vec![global]);
+        assert_eq!(aliases.len(), 2, "one entry per authored ID");
+        assert_eq!(scoped(&aliases).as_deref(), Some("bravo"), "one folderless contribution can have two authored aliases");
+        assert_eq!(find_debug_task(&aliases, &reference, Some(Path::new("alpha"))).unwrap().id, "alpha");
         let mut alpha_dto = dto.clone();
         alpha_dto["source"]["scope"]["path"] = json!("alpha");
         let alpha = Task::from_dto(&alpha_dto, None, Some(Path::new("alpha"))).unwrap();
@@ -481,77 +483,66 @@ mod tests {
         std::fs::create_dir_all(dir.join(".vscode")).unwrap();
         std::fs::write(dir.join(".vscode/tasks.json"), json!({
             "version": "2.0.0",
-            "tasks": [{"label": "compile", "type": "shell", "command": "echo ${input:word}"}],
+            "tasks": [{"label": "compile", "type": "shell", "command": "echo ${input:word} ${command:fixture.gate} ${command:fixture.next}"}],
             "inputs": [{"id": "word", "type": "promptString", "description": "Build word", "default": "fixture"}]
         }).to_string()).unwrap();
         let workspace = config::workspace::Workspace::folder(dir.clone());
-        let (reply, mut result) = oneshot::channel();
-        workbench.update_in(cx, |workbench, window, cx| {
+        let (release, pending) = oneshot::channel();
+        let pending = Rc::new(std::cell::RefCell::new(Some(pending)));
+        workbench.update(cx, |workbench, _| {
             *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()));
             workbench.folder = Some(crate::explorer::FileTree::new(workspace, workbench.settings.clone()));
-            let folder = dir.clone();
-            cx.spawn_in(window, async move |workbench, cx| {
-                let config = json!({"preRestartTask": "compile"});
-                let _ = reply.send(run_debug_tasks(&workbench, cx, DebugTasks::Restart, &config, Some(&folder)).await);
-            }).detach();
+            let pending = pending.clone();
+            workbench.commands.register("fixture.gate", move |_, _, _, _| Outcome::Pending(pending.take().unwrap()));
+            workbench.commands.register("fixture.next", |_, _, _, _| panic!("Stop admitted another input command"));
         });
-        cx.run_until_parked();
-        let before = workbench.update_in(cx, |workbench, window, cx| {
-            let before = workbench.terminal_view.instances.len();
-            let input = workbench.quick_inputs.current().expect("real task input prompt");
-            let id = input.id;
-            assert_eq!(input.prompt.as_deref(), Some("Build word"));
-            workbench.cancel_debug_tasks();
-            workbench.quick_inputs.get_mut(id).unwrap().accept_from_ui();
-            workbench.flush_quick_input_events(window, cx);
-            before
-        });
-        cx.run_until_parked();
-        assert_eq!(result.try_recv(), Ok(Some(Ok(false))));
-        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.instances.len()), before);
+        let before = workbench.read_with(cx, |workbench, _| workbench.terminal_view.instances.len());
+        let mut release = Some(release);
+        for stop_at_prompt in [true, false] {
+            let (reply, mut result) = oneshot::channel();
+            workbench.update_in(cx, |_, window, cx| {
+                let folder = dir.clone();
+                cx.spawn_in(window, async move |workbench, cx| {
+                    let _ = reply.send(run_debug_tasks(&workbench, cx, DebugTasks::Restart, &json!({"preRestartTask": "compile"}), Some(&folder)).await);
+                }).detach();
+            });
+            cx.run_until_parked();
+            workbench.update_in(cx, |workbench, window, cx| {
+                let input = workbench.quick_inputs.current().expect("real task input");
+                let id = input.id;
+                assert_eq!(input.prompt.as_deref(), Some("Build word"));
+                if stop_at_prompt { workbench.cancel_debug_tasks(); }
+                workbench.quick_inputs.get_mut(id).unwrap().accept_from_ui();
+                workbench.flush_quick_input_events(window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(pending.borrow().is_some(), stop_at_prompt);
+            if !stop_at_prompt {
+                workbench.update(cx, |workbench, _| workbench.cancel_debug_tasks());
+                release.take().unwrap().send(Ok(json!("completed normally"))).unwrap();
+                cx.run_until_parked();
+            }
+            assert_eq!(result.try_recv(), Ok(Some(Ok(false))));
+            assert_eq!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.instances.len()), before);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
     fn stopping_during_task_provider_lookup_discards_the_late_task(cx: &mut TestAppContext) {
-        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("debug-stop-provider", &[], cx);
-        let (sender, host) = std::sync::mpsc::channel();
-        let (reply, mut result) = oneshot::channel();
-        workbench.update_in(cx, |workbench, window, cx| {
-            workbench.host = crate::host_sync::HostSync::new(sender);
-            workbench.tasks.providers.push((1, "gulp".into()));
-            cx.spawn_in(window, async move |workbench, cx| {
-                let _ = reply.send(run_task_and_check_errors(&workbench, cx, &json!("gulp: build"), None).await);
-            }).detach();
-        });
-        let mut provider = None;
-        for _ in 0..3 {
+        let (workbench, cx, host) = start_with_pre_launch_task(cx, |workbench, cx, result| {
+            assert_eq!(result.try_recv(), Ok(None));
+            workbench.update(cx, |workbench, _| workbench.cancel_debug_tasks());
             cx.run_until_parked();
-            for msg in host.try_iter() {
-                match (msg.method, msg.reply) {
-                    ("$activateByEvent", Some(reply)) => drop(reply.send(Ok(Value::Null))),
-                    ("$provideTasks", Some(reply)) => provider = Some(reply),
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(result.try_recv(), Ok(None));
-        let provider = provider.expect("task provider request still pending");
-        workbench.update(cx, |workbench, _| workbench.cancel_debug_tasks());
-        cx.run_until_parked();
-        assert_eq!(result.try_recv(), Ok(Some(Ok(false))), "Stop settles without waiting on the provider");
-        drop(provider.send(Ok(json!({"tasks": [{"_id": "late-build", "name": "build",
-            "definition": {"type": "gulp", "task": "build"}, "source": {"label": "gulp"},
-            "execution": {"customExecution": "customExecution"}}]}))));
-        cx.run_until_parked();
-        assert!(!host.try_iter().any(|msg| msg.method == "$onDidStartTask"));
+            assert_eq!(result.try_recv(), Ok(Some(Ok(json!(false)))), "Stop settles before provider reply");
+        });
+        assert!(!host.try_iter().any(|message| message.method == "$onDidStartTask"));
         assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
     fn the_session_starts_after_its_pre_launch_task_ends(cx: &mut TestAppContext) {
-        let (workbench, cx, _host) = start_with_pre_launch_task(cx);
+        let (workbench, cx, _host) = start_with_pre_launch_task(cx, |_, _, _| {});
         assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the task");
         end_task(&workbench, cx, 0);
         assert!(notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
@@ -559,7 +550,7 @@ mod tests {
 
     #[gpui::test]
     fn a_failed_pre_launch_task_aborts_the_start_with_on_task_errors_abort(cx: &mut TestAppContext) {
-        let (workbench, cx, _host) = start_with_pre_launch_task(cx);
+        let (workbench, cx, _host) = start_with_pre_launch_task(cx, |_, _, _| {});
         workbench.update(cx, |workbench, _| workbench.update_setting("debug.onTaskErrors", json!("abort")));
         end_task(&workbench, cx, 3);
         assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));

@@ -1041,12 +1041,21 @@ mod tests {
             assert_eq!(workbench.editors.active().unwrap().document().path, workspace_file);
         });
         workbench.update_in(cx, |workbench, window, cx| {
-            let configuration = workbench.configured_tasks().into_iter().find(Task::is_user).unwrap();
-            let mut raw = provider(&bravo, "profile").to_dto();
-            raw["source"]["scope"] = json!(2);
-            raw["_id"] = json!("");
-            let global = Task::from_dto(&raw, definitions.first(), Some(&alpha)).unwrap().customize(&configuration);
-            assert!(global.provider.is_none());
+            let folderless = |target: &str| {
+                let mut raw = provider(&bravo, target).to_dto();
+                raw["source"]["scope"] = json!(1);
+                raw["_id"] = json!("");
+                Task::from_dto(&raw, definitions.first(), Some(&alpha)).unwrap()
+            };
+            let configured = workbench.configured_tasks();
+            let aliases = super::super::task_service::merge_tasks(configured.clone(), vec![folderless("compile")]);
+            assert_eq!(aliases.len(), 2);
+            for (alias, origin) in aliases.iter().zip(["alpha", "bravo"]) {
+                assert_eq!(workbench.task_inputs(alias).unwrap()[0]["description"], origin);
+                assert_eq!(alias.workspace_folder.as_deref(), Some(alpha.as_path()));
+                assert!(alias.provider.is_none());
+            }
+            let global = folderless("profile").customize(configured.iter().find(|task| task.is_user()).unwrap());
             workbench.store_recent_tasks(vec![json!({
                 "key": legacy_recent_key(&global), "label": global.label, "definition": global.definition, "folder": global.workspace_folder,
             })]);

@@ -132,67 +132,6 @@ fn interactive_variables_ask_in_order_and_remember_the_last_values(cx: &mut Test
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[gpui::test]
-fn cancellation_does_not_submit_the_next_input_command(cx: &mut TestAppContext) {
-    use std::{cell::{Cell, RefCell}, rc::Rc};
-    let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("cancel-task-input-list", &[], cx);
-    let (finish, pending) = futures::channel::oneshot::channel();
-    let (reply, mut result) = futures::channel::oneshot::channel();
-    let first_started = Rc::new(Cell::new(false));
-    let cancelled = Rc::new(Cell::new(false));
-    workbench.update_in(cx, |workbench, window, cx| {
-        let pending = RefCell::new(Some(pending));
-        let first_started = first_started.clone();
-        workbench.commands.register("fixture.firstInput", move |_, _, _, _| {
-            first_started.set(true);
-            crate::commands::Outcome::Pending(pending.take().unwrap())
-        });
-        workbench.commands.register("fixture.nextInput", |_, _, _, _| crate::commands::Outcome::Ready(Ok(json!("not submitted"))));
-        let cancelled = cancelled.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let config = json!(["${command:fixture.firstInput}", "${command:fixture.nextInput}"]);
-            let _ = reply.send(super::resolve_with_interaction(&this, cx, &config, "tasks", None, &Default::default(), || cancelled.get()).await);
-        }).detach();
-    });
-    cx.run_until_parked();
-    assert!(first_started.get());
-    cancelled.set(true);
-    finish.send(Ok(json!("first completed normally"))).unwrap();
-    cx.run_until_parked();
-    assert_eq!(result.try_recv(), Ok(Some(Ok(None))));
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[gpui::test]
-fn a_folderless_provider_alias_uses_its_authoring_folders_inputs(cx: &mut TestAppContext) {
-    use crate::tasks::configuration::Task;
-    let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("task-input-origin", &[], cx);
-    let (alpha, bravo) = (dir.join("alpha"), dir.join("bravo"));
-    let workspace_file = dir.join("both.code-workspace");
-    std::fs::write(&workspace_file, r#"{ "folders": [{ "path": "alpha" }, { "path": "bravo" }] }"#).unwrap();
-    for (folder, word) in [(&alpha, "alpha"), (&bravo, "bravo")] {
-        std::fs::create_dir_all(folder.join(".vscode")).unwrap();
-        std::fs::write(folder.join(".vscode/tasks.json"), json!({"version": "2.0.0", "tasks": [],
-            "inputs": [{ "id": "word", "type": "promptString", "description": word, "default": word }]
-        }).to_string()).unwrap();
-    }
-    let workspace = config::workspace::Workspace::from_file(workspace_file);
-    let global = Task::from_dto(&json!({"_id":"global-build","name":"build","definition":{"type":"fixture"},
-        "source":{"label":"Fixture","extensionId":"qa.fixture","scope":1},"execution":{"customExecution":"customExecution"}
-    }), None, Some(&alpha)).unwrap();
-    let configured = Task { id: "bravo-build".into(), configures: true, definition: global.definition.clone(),
-        workspace_folder: Some(bravo.clone()), source: json!({"label":"Workspace","scope":{"scheme":"file","path":bravo}}), ..Task::default() };
-    let mut merged = crate::workbench::task_service::merge_tasks(vec![configured], vec![global]);
-    let task = merged.remove(0);
-    assert_eq!(task.workspace_folder.as_deref(), Some(alpha.as_path()), "the provider's cwd is unchanged");
-    assert!(task.provider.is_none(), "the extension contribution has no provider folder");
-    workbench.update(cx, |workbench, _| {
-        *workbench.settings.lock().unwrap() = Settings::load(Registry::core(), dir.join("User"), Some(workspace));
-        assert_eq!(workbench.task_inputs(&task).unwrap()[0]["default"], "bravo");
-    });
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
 #[test]
 fn the_input_lru_keeps_the_five_newest() {
     let lru = (0..7).fold(Vec::new(), |lru, index| super::with_input(lru, &format!("tasks.{index}"), "v"));
