@@ -565,51 +565,69 @@ impl Workbench {
     }
 }
 
+pub(super) struct UntitledShutdown {
+    source: PathBuf,
+    target: Option<PathBuf>,
+    always_discard: bool,
+}
+
+impl UntitledShutdown {
+    /// Commit once the working copies are saved and no participant vetoed.
+    pub(super) fn commit(self, workbench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> bool {
+        if let Some(target) = self.target {
+            if !workbench.is_valid_target_workspace_path(&target, window, cx) {
+                return false;
+            }
+            if let Err(error) = workbench.save_workspace_file_as(&self.source, &target, cx) {
+                workbench.notify_error(error.to_string());
+                cx.notify();
+                return false;
+            }
+            let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, &target, None);
+            crate::recently_opened::add(&mut workbench.shared_storage.lock().unwrap(), vec![entry]);
+            if self.always_discard {
+                // Resolve the preference against the surviving workspace, not the temporary file.
+                workbench.settings.lock().unwrap().set_workspace(Workspace::open(target));
+            }
+        }
+        if self.always_discard {
+            workbench.update_setting("window.confirmSaveUntitledWorkspace", json!(false));
+        }
+        delete_untitled_workspace(&cx.global::<crate::AppState>().user_data, &self.source);
+        true
+    }
+}
+
 /// NativeWorkspaceEditingService `saveUntitledBeforeShutdown`: closing or leaving an untitled workspace asks to save
 /// it. A veto keeps the file; otherwise the caller discards it only after every other participant agrees.
-pub(super) async fn save_untitled_before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReason, cx: &mut AsyncWindowContext) -> Result<Option<impl FnOnce(&mut Workbench) + use<>>, ()> {
+pub(super) async fn pick_untitled_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReason, cx: &mut AsyncWindowContext) -> Result<Option<UntitledShutdown>, ()> {
     if reason != ShutdownReason::Load && reason != ShutdownReason::Close {
         return Ok(None);
     }
     let asked = workbench.update_in(cx, |workbench, window, cx| {
         let file = workbench.workspace().and_then(|workspace| workspace.file.clone())?;
-        let user_data = cx.global::<crate::AppState>().user_data.clone();
-        let untitled = Some(file).filter(|file| is_own_untitled_workspace(&user_data, file))?;
+        let untitled = Some(file).filter(|file| is_own_untitled_workspace(&cx.global::<crate::AppState>().user_data, file))?;
         if workbench.settings.lock().unwrap().get_value(Some("window.confirmSaveUntitledWorkspace"), &Overrides::default()) == Some(json!(false)) {
-            return Some((untitled, user_data, None));
+            return Some((untitled, None));
         }
         let message = &crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#saveWorkspaceMessage"), "Do you want to save your workspace configuration as a file?");
         let answer = dialog::show_message_box(window, crate::dialog::InTests::Refuse, PromptLevel::Warning, message, Some(&crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#saveWorkspaceDetail"), "Save your workspace if you plan to open it again.")), &[&crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#save"), "&&Save"), &crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#doNotSave"), "Do&&n't Save"), &crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel")], Some(&crate::nls::localize_key(Some("vs/workbench/services/workspaces/electron-browser/workspaceEditingService#doNotAskAgain"), "Always discard untitled workspaces without asking")), cx);
-        Some((untitled, user_data, Some(answer)))
+        Some((untitled, Some(answer)))
     });
-    let Some((untitled, user_data, answer)) = asked.map_err(|_| ())? else { return Ok(None) };
+    let Some((source, answer)) = asked.map_err(|_| ())? else { return Ok(None) };
     let (button, checked) = match answer {
         Some(answer) => answer.await.map_err(|_| ())?,
         None => (1, false), // Always discard is already enabled.
     };
-    match button {
+    let target = match button {
         0 => {
             let picked = workbench.update(cx, |workbench, cx| workbench.pick_new_workspace_path(cx)).map_err(|_| ())?;
-            let target = picked.await.ok().flatten().ok_or(())?;
-            workbench.update(cx, |workbench, cx| {
-                workbench.save_workspace_file_as(&untitled, &target, cx).map_err(|error| {
-                    workbench.notify_error(error.to_string());
-                    cx.notify();
-                })?;
-                let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, &target, None);
-                crate::recently_opened::add(&mut workbench.shared_storage.lock().unwrap(), vec![entry]);
-                Ok::<(), ()>(())
-            }).map_err(|_| ())??;
+            Some(picked.await.ok().flatten().ok_or(())?)
         }
-        1 => {}
+        1 => None,
         _ => return Err(()),
-    }
-    Ok(Some(move |workbench: &mut Workbench| {
-        if checked {
-            workbench.update_setting("window.confirmSaveUntitledWorkspace", json!(false));
-        }
-        delete_untitled_workspace(&user_data, &untitled);
-    }))
+    };
+    Ok(Some(UntitledShutdown { source, target, always_discard: checked }))
 }
 
 /// workspacesManagementMainService.ts `createUntitledWorkspace`: `Workspaces/<Date.now() + random>/workspace.json`
@@ -634,15 +652,15 @@ fn create_untitled_workspace(user_data: &Path, folders: &[FolderToAdd]) -> std::
     Ok(file)
 }
 
-/// `deleteUntitledWorkspace`: its folder goes and its workspace storage is marked obsolete.
+/// Remove only the owned configuration: the user may have saved other files beside it.
 fn delete_untitled_workspace(user_data: &Path, file: &Path) {
     if !is_own_untitled_workspace(user_data, file) {
         return;
     }
-    if let Some(folder) = file.parent()
-        && let Err(error) = std::fs::remove_dir_all(folder)
-    {
+    if let Err(error) = std::fs::remove_file(file) {
         eprintln!("[workspaces] Unable to delete untitled workspace {} ({error}).", file.display());
+    } else if let Some(folder) = file.parent() {
+        let _ = std::fs::remove_dir(folder); // Only if empty; never remove the saved workspace.
     }
     let storage = user_data.join("User/workspaceStorage").join(exthost::session::workspace_id(&Workspace { file: Some(file.to_path_buf()), folders: Vec::new(), transient: false }));
     if storage.exists() {

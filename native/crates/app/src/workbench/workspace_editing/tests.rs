@@ -233,21 +233,9 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     let stored = storage::Storage::open(&user_data.join("User/workspaceStorage").join(&id).join("state.vscdb"));
     assert_eq!(stored.get("memento/sample"), Some("kept"), "the workspace storage moved with its data");
 
-    let close = |button, cx: &mut gpui::VisualTestContext| {
-        workbench.update_in(cx, |workbench, window, cx| {
-            workbench.skip_dialogs = false;
-            let _ = workbench.execute_command("workbench.action.closeWindow", vec![], window, cx);
-        });
-        cx.run_until_parked();
-        workbench.update(cx, |workbench, cx| {
-            workbench.dialogs[0].checked = true;
-            workbench.close_custom_dialog(button, cx);
-        });
-        cx.run_until_parked();
-    };
     let discard = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.setting("window.confirmSaveUntitledWorkspace"));
     for target in [None, Some(user_data.join("User/settings.json/saved.code-workspace"))] {
-        close(0, cx);
+        answer_workspace_close(&workbench, 0, cx);
         #[cfg(debug_assertions)]
         assert!(cx.debug_bounds("notification-toasts").is_none());
         cx.simulate_new_path_selection(|_| target);
@@ -266,7 +254,7 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     });
     cx.run_until_parked();
     workbench.update_in(cx, |w, window, cx| _ = w.execute_command("type", vec![json!({ "text": "x" })], window, cx));
-    close(1, cx); // Don't Save the workspace, then cancel at the dirty-editor prompt.
+    answer_workspace_close(&workbench, 1, cx); // Don't Save the workspace, then cancel at the dirty-editor prompt.
     workbench.update(cx, |w, cx| w.close_custom_dialog(2, cx));
     cx.run_until_parked();
     assert_eq!(Workspace::open(untitled.clone()).folders.len(), 2);
@@ -279,6 +267,56 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.window_title()), "dirty.txt \u{2014} saved (Workspace)");
     assert!(!untitled.exists(), "entering the saved workspace deletes the untitled one");
     assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
+}
+
+fn answer_workspace_close(workbench: &gpui::Entity<Workbench>, button: usize, cx: &mut gpui::VisualTestContext) {
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.skip_dialogs = false;
+        let _ = workbench.execute_command("workbench.action.closeWindow", vec![], window, cx);
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| {
+        workbench.dialogs[0].checked = true;
+        workbench.close_custom_dialog(button, cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn shutdown_saves_the_final_workspace_without_overwriting_another_window(cx: &mut TestAppContext) {
+    let (dir, other, cx) = workbench_with_folders("shutdown-save", &["a"], json!({
+        "window.dialogStyle": "custom", "window.confirmBeforeClose": "never", "files.hotExit": "off"
+    }), cx);
+    let (occupied, theme) = other.read_with(cx, |w, _| (w.workspace().unwrap().file.clone().unwrap(), w.theme.clone()));
+    let original = std::fs::read(&occupied).unwrap();
+    let source = dir.join("Workspaces/closing/workspace.json");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, r#"{"folders":[],"settings":{"window.confirmSaveUntitledWorkspace":true}}"#).unwrap();
+    let workspace = Workspace::open(source.clone());
+    let settings = Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()));
+    cx.update(|_, cx| cx.set_global(crate::AppState { args: vec![], runtime: exthost::Runtime::Bun, user_data: dir.clone(), app_root: dir.clone(), builtins: vec![], user_extensions_folder: dir.join("extensions"), shared_storage: Arc::new(Mutex::new(storage::Storage::in_memory())) }));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, Path::new(env!("VSCODE_SRC")).into(), Some(workspace), Languages::new(&[]), Arc::new(Mutex::new(settings)), HostSync::new(std::sync::mpsc::channel().0), cx));
+    answer_workspace_close(&workbench, 0, cx);
+    cx.simulate_new_path_selection(|_| Some(occupied.clone()));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(occupied).unwrap(), original);
+    assert!(source.exists());
+    workbench.update(cx, |w, cx| w.close_custom_dialog(0, cx)); // Dismiss the other-window warning.
+    workbench.update_in(cx, |w, window, cx| w.open_file(source.clone(), true, window, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, window, cx| _ = w.execute_command("type", vec![json!({ "text": "// final edit\n" })], window, cx));
+    answer_workspace_close(&workbench, 0, cx);
+    let target = source.with_file_name("saved.code-workspace"); // The picker defaults to this directory.
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    assert!(!target.exists(), "wait for the dirty workspace editor");
+    workbench.update(cx, |w, cx| w.close_custom_dialog(0, cx)); // Save the dirty editor.
+    cx.run_until_parked();
+    let saved = std::fs::read_to_string(&target).unwrap();
+    assert!(saved.contains("// final edit"));
+    let saved_settings = Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(Workspace::open(target)));
+    assert_eq!(saved_settings.configuration.inspect("window.confirmSaveUntitledWorkspace", &Default::default()).workspace.value, Some(json!(false)));
+    assert!(!source.exists());
 }
 
 /// abstractWorkspaceEditingService.ts `updateFolders`: replacing the folder of a single-folder window (one of any
