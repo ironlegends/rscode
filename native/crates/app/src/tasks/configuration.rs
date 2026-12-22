@@ -176,7 +176,7 @@ impl Task {
         task
     }
 
-    fn configuration_id(&self, configuration: &Task) -> String {
+    pub(crate) fn configuration_id(&self, configuration: &Task) -> String {
         match self.provider.as_ref() {
             Some((folder, _)) if configuration.from_workspace_file => folder_task_id(&format!("configured-workspace:{}", configuration.id), folder),
             Some((folder, _)) if configuration.is_user() => folder_task_id(&format!("configured-user:{}", configuration.id), folder),
