@@ -1351,22 +1351,23 @@ mod tests {
             exit
         });
         cx.run_until_parked();
-        let messages: Vec<_> = host.try_iter().collect();
+        let mut messages: Vec<_> = host.try_iter().collect();
         let start = messages.iter().find(|message| message.method == "$onWillStartTask" && message.args[0] == "waiting").unwrap().args[1].clone();
-        for activation in messages.into_iter().filter(|message| message.method == "$activateByEvent") {
-            activation.reply.unwrap().send(Ok(Value::Null)).unwrap();
+        for activation in messages.iter_mut().filter(|message| message.method == "$activateByEvent") {
+            activation.reply.take().unwrap().send(Ok(Value::Null)).unwrap();
         }
         cx.run_until_parked();
-        let provider = host.try_iter().find(|message| message.method == "$provideTasks").unwrap();
+        // This provider can already be in the first batch when activation is cached.
+        let provider = messages.into_iter().chain(host.try_iter()).find(|message| message.method == "$provideTasks").unwrap();
         provider.reply.unwrap().send(Ok(json!({ "tasks": [dependency] }))).unwrap();
         cx.run_until_parked();
         assert_eq!(exit.try_recv(), Ok(None));
+        assert!(workbench.read_with(cx, |workbench, _| workbench.tasks.active.iter().any(|active| active.task.id == "owned-prep" && active.waiters.len() == 2)), "the debug run is waiting on the independent terminal");
         workbench.update_in(cx, |workbench, window, cx| workbench.cancel_debug_run(&waiting, window, cx));
         cx.run_until_parked();
         assert_eq!(exit.try_recv(), Ok(Some(None)), "cancellation does not wait for the independent dependency");
         assert!(host.try_iter().any(|message| message.method == "$OnDidEndTask" && message.args[1] == start), "the pending custom callback is released");
         assert!(workbench.read_with(cx, |workbench, _| workbench.tasks.active.iter().any(|active| active.task.id == "owned-prep" && active.waiters.len() == 1)), "only the debug waiter was removed");
-
     }
 
     /// terminalTaskSystem.test.ts `stops a task whose terminate was requested before its terminal was attached` with
