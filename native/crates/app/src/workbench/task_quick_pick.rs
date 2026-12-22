@@ -687,14 +687,10 @@ impl Workbench {
                 }
                 continue;
             }
-            if entry["label"].is_null() {
-                continue;
-            }
-            let label = entry["label"].as_str().unwrap_or_default().to_owned();
-            recent.push(Task {
+            if entry["label"].is_null() { continue; }
+            let stored_label = entry["label"].as_str().unwrap_or_default();
+            let task = Task {
                 id: key.to_owned(),
-                name: label.clone(),
-                label,
                 definition: entry["definition"].clone(),
                 workspace_folder: entry["folder"].as_str().map(PathBuf::from),
                 provider: serde_json::from_value(entry["provider"].clone()).ok(),
@@ -703,7 +699,10 @@ impl Workbench {
                 from_workspace_file: entry["origin"][1] == true,
                 configures: true,
                 ..Task::default()
-            });
+            };
+            let (name, label) = configured.iter().find(|current| recent_configures(&task, current))
+                .map_or((stored_label, stored_label), |current| (current.name.as_str(), current.label.as_str()));
+            recent.push(Task { name: name.to_owned(), label: label.to_owned(), ..task });
         }
         recent
     }
@@ -1012,7 +1011,7 @@ mod tests {
                 assert_eq!(task.workspace_folder.as_deref(), Some(alpha.as_path()), "input scope does not change the execution cwd");
             }
             workbench.run_picked_task(tasks[0].clone(), window, cx);
-            workbench.run_picked_task(tasks[2].clone(), window, cx);
+            workbench.run_picked_task(Task { label: "Previous profile label".into(), ..tasks[2].clone() }, window, cx);
 
             workbench.tasks = service();
             assert_eq!(workbench.stored_recent_tasks()[0]["origin"][0], json!({ "label": "User" }));
@@ -1025,6 +1024,7 @@ mod tests {
             let restored = picks[0].clone();
             assert!(restored.is_user());
             let fresh = merge(workbench);
+            assert_eq!((&restored.name, &restored.label), (&fresh[2].name, &fresh[2].label));
             assert_eq!(resolve_picked_task(&fresh, &restored), Some(&fresh[2]));
             let Entry::Item(first) = &workbench.quick_inputs.get(id).unwrap().items()[1] else { unreachable!() };
             let (handle, gear) = (first.handle, first.buttons.iter().position(|button| button.handle == CONFIGURE_BUTTON).unwrap());
