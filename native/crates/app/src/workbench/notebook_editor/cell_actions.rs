@@ -565,8 +565,8 @@ impl Workbench {
         }
     }
 
-    /// insertCellActions.ts `insertNewCell` above or below the command's cell: a code cell gets the language of the
-    /// code cell above it, else of the first code cell; a markdown cell starts in edit mode.
+    /// insertCellActions.ts `insertNewCell`: use a neighboring code language if supported, otherwise the first
+    /// supported language or plaintext. A new markdown cell starts in edit mode.
     pub(in crate::workbench) fn insert_toolbar_cell(&mut self, args: &[Value], kind: u64, above: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         if let Some((key, handle)) = self.cell_from_args(args)
             && let Some(inserted) = self.insert_notebook_cell(&key, handle, kind, above, true, cx)
@@ -583,8 +583,13 @@ impl Workbench {
         let model = self.host.notebooks.model(key).expect("an open notebook");
         let index = model.index_of_handle(handle).expect("a cell of the notebook") + usize::from(!above);
         let language = match kind {
-            CODE => model.cells[..index].iter().rev().chain(&model.cells).find(|cell| cell.kind == CODE).map_or("plaintext".to_owned(), |cell| cell.language.clone()),
-            _ => "markdown".to_owned(),
+            CODE => {
+                let supported = self.host.notebooks.kernels.resolve(&model.view_type, key).map(|kernel| kernel.supported_languages.as_slice())
+                    .filter(|ids| !ids.is_empty()).unwrap_or(self.languages.ids());
+                model.cells[..index].iter().rev().chain(&model.cells).find(|cell| cell.kind == CODE).map(|cell| &cell.language)
+                    .filter(|id| supported.contains(id)).or_else(|| supported.first()).map_or("plaintext", String::as_str)
+            }
+            _ => "markdown",
         };
         let cell = json!({ "cellKind": kind, "language": language, "source": "", "outputs": [], "metadata": {} });
         self.edit_notebook_cells(key, vec![json!({ "editType": 1, "index": index, "count": 0, "cells": [cell] })], focus.then_some(index), cx)

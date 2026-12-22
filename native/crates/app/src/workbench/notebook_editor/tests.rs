@@ -143,9 +143,13 @@ fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut
     assert_eq!(sources(&workbench, cx).len(), 5);
     run(&workbench, "undo", cx);
     assert_eq!(sources(&workbench, cx), ["# note", tall.as_str(), "", "tail"]);
-    workbench.read_with(cx, |w, _| {
+    workbench.update_in(cx, |w, window, cx| {
         let editor = w.active_notebook_editor().unwrap();
         assert_eq!((editor.focus, editor.selections.as_slice()), (3, &[(3, 4)][..]), "Undo restores a valid final cell");
+        w.focus_notebook_cell(editor.tab_model_id, code, false, window, cx);
+        w.host.notebooks.kernels.update(3, &json!({"supportedLanguages": ["julia"]}));
+        drop(w.execute_command("notebook.cell.executeAndInsertBelow", Vec::new(), window, cx));
+        assert_eq!(w.host.notebooks.models[0].cells[2].language, "julia", "a kernel that no longer supports the source language supplies the new cell language");
     });
 }
 
