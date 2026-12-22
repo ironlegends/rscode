@@ -1013,6 +1013,11 @@ impl Workbench {
     /// The task's end: problem matchers finish, the host hears `$OnDidEndTask`, the waiters get the exit code.
     fn task_ended(&mut self, index: usize, code: Option<i32>, _window: &mut Window, cx: &mut Context<Self>) {
         let mut active = self.tasks.active.remove(index);
+        if let Some(requests) = self.tasks.requested.get_mut(&active.task.id) {
+            let ended = Rc::downgrade(&active.started);
+            requests.retain(|request| !request.observed.borrow().ptr_eq(&ended));
+            if requests.is_empty() { self.tasks.requested.remove(&active.task.id); }
+        }
         let presentation = active.task.presentation.clone();
         self.tasks.keep_terminal(active.key.clone(), active.terminal, presentation["panel"].as_u64().unwrap_or(PANEL_SHARED));
         let execution = json!({ "id": active.task.id, "task": active.task.to_dto() });
@@ -1070,7 +1075,7 @@ impl Workbench {
     pub(super) fn stop_debug_task(&mut self, run: &TaskRun, window: &mut Window, cx: &mut Context<Self>) {
         run.cancelled.set(true);
         let Some(terminal) = self.observed_task(run).filter(|active| active.debug_owned).map(|active| active.terminal) else { return };
-        let shared = self.debug.task_cancels.iter().any(|(other, cancel)| {
+        let shared = self.debug.task_cancels.iter().any(|(other, _, cancel)| {
             !other.cancelled.get() && !cancel.is_canceled() && other.observed.borrow().ptr_eq(&run.observed.borrow())
         });
         if !shared {
@@ -1179,7 +1184,6 @@ pub(super) fn merge_tasks(configured: Vec<Task>, provided: Vec<Task>) -> Vec<Tas
                 None => result.push(task.customize(configuration)),
                 _ => {}
             }
-            if task.provider.is_some() { break; }
         }
         if !matched { result.push(task); }
     }
@@ -1293,17 +1297,15 @@ mod tests {
         assert_eq!(admitted.get(), 2);
         assert!(!workbench.read_with(cx, |workbench, _| workbench.tasks.requested.contains_key("fixture")));
 
-        let (first, second) = workbench.update_in(cx, |workbench, window, cx| {
-            let executable = Task { definition: json!({"type": "fixture"}), run_options: json!({"instanceLimit": 2}), ..task() };
-            let (_, first) = queue(workbench, window, cx, executable.clone());
-            let (_, second) = queue(workbench, window, cx, executable);
-            (first, second)
+        let replies = workbench.update_in(cx, |workbench, window, cx| {
+            let executable = Task { definition: json!({"type": "fixture"}), run_options: json!({"instanceLimit": 3}), ..task() };
+            [(); 3].map(|_| queue(workbench, window, cx, executable.clone()).1)
         });
-        first.send(Ok(json!(true))).unwrap();
-        second.send(Ok(json!(true))).unwrap();
+        for reply in replies { reply.send(Ok(json!(true))).unwrap(); }
         cx.run_until_parked();
         workbench.update_in(cx, |workbench, window, cx| {
-            assert_eq!(workbench.tasks.active.len(), 2, "two accepted requests with the same ID can run");
+            assert_eq!(workbench.tasks.active.len(), 3);
+            workbench.task_ended(2, Some(0), window, cx); // Natural exit, before its asynchronous request cleanup.
             let task = workbench.tasks.active[0].task.clone();
             let borrowed = Rc::<TaskRun>::default();
             let DebugTaskWait::Inactive(mut observed) = workbench.run_task_for_debug(task.clone(), borrowed.clone(), window, cx) else { panic!("busy task") };
@@ -1319,7 +1321,7 @@ mod tests {
             let mut start = |task: Task| {
                 let run = Rc::<TaskRun>::default();
                 let (cancel, pending) = oneshot::channel();
-                workbench.debug.task_cancels.push((run.clone(), cancel));
+                workbench.debug.task_cancels.push((run.clone(), None, cancel));
                 let wait = workbench.run_task_for_debug(task, run.clone(), window, cx);
                 (run, wait, pending)
             };

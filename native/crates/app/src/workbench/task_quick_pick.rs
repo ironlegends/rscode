@@ -754,7 +754,7 @@ fn resolve_picked_task<'a>(tasks: &'a [Task], selected: &Task) -> Option<&'a Tas
     if selected.source.is_null() { return None; }
     match selected.id.strip_prefix(RECENT_ID_PREFIX) {
         Some(id) => tasks.iter().find(|candidate| candidate.id == id && candidate.definition["_key"] == selected.definition["_key"]
-            && candidate.source == selected.source && candidate.from_workspace_file == selected.from_workspace_file),
+            && candidate.source == selected.source && candidate.from_workspace_file == selected.from_workspace_file && candidate.provider == selected.provider),
         None => tasks.iter().find(|candidate| candidate.matches_picked_configuration(selected)),
     }
 }
@@ -1048,6 +1048,10 @@ mod tests {
                 assert_eq!(alias.workspace_folder.as_deref(), Some(alpha.as_path()));
                 assert!(alias.provider.is_none());
             }
+            workbench.add_recent_task(&aliases[1]);
+            let restored = workbench.recent_tasks(&configured).remove(0);
+            let rebound = super::super::task_service::merge_tasks(configured.clone(), vec![folderless("compile"), provider(&bravo, "compile")]);
+            assert!(resolve_picked_task(&rebound, &restored).is_none(), "a changed provider requires a fresh pick");
             let global = folderless("profile").customize(configured.iter().find(|task| task.is_user()).unwrap());
             workbench.store_recent_tasks(vec![json!({
                 "key": legacy_recent_key(&global), "label": global.label, "definition": global.definition, "folder": global.workspace_folder,

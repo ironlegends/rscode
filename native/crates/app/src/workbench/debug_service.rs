@@ -115,7 +115,7 @@ pub struct DebugService {
     /// breakpointsView.ts `hintDelayer`, pending.
     pub breakpoints_hint_delay: Option<gpui::Task<()>>,
     /// debugTaskRunner.ts `globalCancellation`: each task run a start waits for.
-    pub(super) task_cancels: Vec<(std::rc::Rc<super::task_service::TaskRun>, oneshot::Sender<()>)>,
+    pub(super) task_cancels: Vec<(std::rc::Rc<super::task_service::TaskRun>, Option<u32>, oneshot::Sender<()>)>,
 }
 
 impl DebugService {
@@ -1210,7 +1210,12 @@ impl Workbench {
             None => self.debug.sessions.iter().map(|session| session.id.clone()).collect(),
         };
         if ids.is_empty() {
-            self.cancel_debug_tasks();
+            self.cancel_debug_tasks(None);
+        }
+        for id in &ids {
+            if let Some(handle) = self.debug.session(id).map(|session| session.handle) {
+                self.cancel_debug_tasks(Some(handle));
+            }
         }
         let (sender, receiver) = oneshot::channel();
         let stops: Vec<Reply> = ids.into_iter().map(|id| if disconnect { self.disconnect_session(id, false, if suspend { Debuggee::Suspend } else { Debuggee::Keep }, window, cx) } else { self.terminate_session(id, false, window, cx) }).collect();
@@ -1464,7 +1469,7 @@ impl Workbench {
             false => {
                 let folder = session.folder_uri.as_ref().and_then(crate::debug::configuration_folder);
                 cx.spawn_in(window, async move |this, cx| {
-                    if let Err(message) = run_task(&this, cx, &post_debug_task, folder.as_deref()).await {
+                    if let Err(message) = run_task(&this, cx, &post_debug_task, folder.as_deref(), None).await {
                         let _ = on_workbench(&this, cx, |workbench, _, _| workbench.notify_error(message));
                     }
                     tell_waiters(waiters);
@@ -1677,7 +1682,7 @@ async fn start_compound(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     let Some(names) = compound["configurations"].as_array() else {
         return Err(crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugService#compoundMustHaveConfigurations"), "Compound must have \"configurations\" attribute set in order to start multiple configurations.").into_owned());
     };
-    if !run_task_and_check_errors(this, cx, &compound["preLaunchTask"], folder.as_deref()).await? {
+    if !run_task_and_check_errors(this, cx, &compound["preLaunchTask"], folder.as_deref(), None).await? {
         return Ok(false);
     }
     let mut all = true;
@@ -2027,11 +2032,11 @@ async fn finish_session(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
 
 async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, session_id: &str, restart_data: Option<Value>) -> Result<(), String> {
     // debugSession.ts `saveBeforeRestart`: `options.saveBeforeRestart ?? !options.parentSession`.
-    let save_before_restart = on_workbench(this, cx, |workbench, _, _| {
+    let Some((handle, save_before_restart)) = on_workbench(this, cx, |workbench, _, _| {
         let session = workbench.debug.session(session_id)?;
-        Some(session.options["suppressSaveBeforeStart"].as_bool().map_or(session.parent.is_none(), |suppress| !suppress))
-    })?;
-    if save_before_restart == Some(true) {
+        Some((session.handle, session.options["suppressSaveBeforeStart"].as_bool().map_or(session.parent.is_none(), |suppress| !suppress)))
+    })? else { return Ok(()) };
+    if save_before_restart {
         save_all_before_debug_start(this, cx).await?;
     }
     on_workbench(this, cx, |workbench, _, _| {
@@ -2039,7 +2044,7 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
             breakpoint.sessions_did_trigger.retain(|id| id != session_id);
         }
     })?;
-    let tasks = if restart_data.is_some() { DebugTasks::None } else { DebugTasks::Restart };
+    let tasks = if restart_data.is_some() { DebugTasks::None } else { DebugTasks::Restart(handle) };
     // An extension host session reloads its development window instead.
     let extension_host = on_workbench(this, cx, |workbench, _, _| {
         let session = workbench.debug.session(session_id)?;
