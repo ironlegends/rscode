@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::super::Workbench;
 use super::super::hover::{HoverContent, HoverOptions};
-use super::CellRow;
+use super::{CellReveal, CellRow};
 use crate::commands::Outcome;
 use crate::menus::{CommandIcon, MenuAction, MenuId, menu_group_actions};
 use crate::notebook::{self, CODE, MARKUP, NotebookModel, layout, outline};
@@ -336,6 +336,9 @@ impl Workbench {
                 workbench.execute_notebook_cells(&key, handles, window, cx)
             });
         }
+        for (id, insert) in [("notebook.cell.executeAndSelectBelow", false), ("notebook.cell.executeAndInsertBelow", true)] {
+            self.commands.register(id, move |workbench, args, window, cx| workbench.execute_cell_and_advance(&args, insert, window, cx));
+        }
         self.commands.register("notebook.cell.split", |workbench, args, window, cx| {
             workbench.split_notebook_cell(&args, window, cx);
             Outcome::done()
@@ -400,6 +403,40 @@ impl Workbench {
         // layoutActions.ts: forwards its arguments, which from the editor title have no `ui`, so it changes nothing.
         self.commands.register("notebook.toggleCellToolbarPositionFromEditorTitle", |workbench, args, window, cx| workbench.execute_command("notebook.toggleCellToolbarPosition", args, window, cx));
         self.commands.register("workbench.notebook.layout.configure", |workbench, _, window, cx| workbench.execute_command("workbench.notebook.layout.configure.editorTitle", Vec::new(), window, cx));
+    }
+
+    /// executeActions.ts: render markup or execute the original code cell after moving its notebook focus.
+    fn execute_cell_and_advance(&mut self, args: &[Value], insert: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let Some((key, handle)) = self.cell_from_args(args) else { return Outcome::done() };
+        let Some(tab) = self.active_notebook_editor().filter(|editor| editor.notebook == key)
+            .or_else(|| self.host.notebooks.editors.iter().find(|editor| editor.notebook == key)).map(|editor| editor.tab_model_id)
+        else { return Outcome::done() };
+        let model = self.host.notebooks.model(&key).expect("found above");
+        let index = model.index_of_handle(handle).expect("found above");
+        let kind = model.cells[index].kind;
+        let next = model.cells.get(index + 1).map(|cell| cell.handle);
+        let adding = insert || next.is_none();
+        let editor = adding && (!insert || self.editor_focus.is_focused(window));
+        if kind == MARKUP && let Some(view) = self.notebook_views.views.get_mut(&tab) {
+            view.editing.remove(&handle);
+        }
+        let next = if adding {
+            if self.host.notebooks.interactives.iter().any(|interactive| interactive.notebook == key) {
+                None
+            } else {
+                self.insert_notebook_cell(&key, handle, kind, false, false, cx)
+            }
+        } else { next };
+        if let Some(next) = next {
+            if editor && kind == MARKUP {
+                self.notebook_views.views.entry(tab).or_default().editing.insert(next);
+            }
+            self.focus_notebook_cell(tab, next, editor, window, cx);
+            if insert || self.setting("notebook.scrollToRevealCell") != "none" {
+                self.reveal_notebook_cells(tab, index + 1, index + 2, CellReveal::InView, cx);
+            }
+        }
+        if kind == CODE { self.execute_notebook_cells(&key, vec![handle], window, cx) } else { Outcome::done() }
     }
 
     /// The notebook and the handle of the cell a cell command runs on: the toolbar's or API's range start, else the
@@ -522,13 +559,18 @@ impl Workbench {
     /// insertCellActions.ts `insertNewCell` above or below the command's cell: a code cell gets the language of the
     /// code cell above it, else of the first code cell; a markdown cell starts in edit mode.
     pub(in crate::workbench) fn insert_toolbar_cell(&mut self, args: &[Value], kind: u64, above: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        if let Some((key, handle)) = self.cell_from_args(args) {
-            self.insert_notebook_cell(&key, handle, kind, above, window, cx);
+        if let Some((key, handle)) = self.cell_from_args(args)
+            && let Some(inserted) = self.insert_notebook_cell(&key, handle, kind, above, true, cx)
+        {
+            if kind != CODE {
+                self.edit_markup_cell(inserted);
+            }
+            window.focus(&self.editor_focus, cx);
         }
         Outcome::done()
     }
 
-    fn insert_notebook_cell(&mut self, key: &str, handle: u64, kind: u64, above: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn insert_notebook_cell(&mut self, key: &str, handle: u64, kind: u64, above: bool, focus: bool, cx: &mut Context<Self>) -> Option<u64> {
         let model = self.host.notebooks.model(key).expect("an open notebook");
         let index = model.index_of_handle(handle).expect("a cell of the notebook") + usize::from(!above);
         let language = match kind {
@@ -536,14 +578,8 @@ impl Workbench {
             _ => "markdown".to_owned(),
         };
         let cell = json!({ "cellKind": kind, "language": language, "source": "", "outputs": [], "metadata": {} });
-        if !self.edit_notebook_cells(key, vec![json!({ "editType": 1, "index": index, "count": 0, "cells": [cell] })], Some(index), cx) {
-            return;
-        }
-        let inserted = self.host.notebooks.model(key).expect("still open").cells[index].handle;
-        if kind != CODE {
-            self.edit_markup_cell(inserted);
-        }
-        window.focus(&self.editor_focus, cx);
+        self.edit_notebook_cells(key, vec![json!({ "editType": 1, "index": index, "count": 0, "cells": [cell] })], focus.then_some(index), cx)
+            .then(|| self.host.notebooks.model(key).expect("still open").cells[index].handle)
     }
 
     /// cellOperations.ts `changeCellToKind` from the toolbar: the cell replaced by one of `kind` with its text,

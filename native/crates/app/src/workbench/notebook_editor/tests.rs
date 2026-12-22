@@ -85,6 +85,45 @@ fn sources(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> V
     })
 }
 
+#[gpui::test]
+fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut TestAppContext) {
+    let (workbench, cx, host) = workbench_with_cells(json!([
+        { "cellKind": 1, "language": "markdown", "source": "# note", "outputs": [] },
+        { "cellKind": 2, "language": "python", "source": "x", "outputs": [] },
+        { "cellKind": 1, "language": "markdown", "source": "tail", "outputs": [] },
+    ]), cx);
+    let (markup, code) = workbench.update_in(cx, |w, window, cx| {
+        let kernel = json!({"id": "qa/run", "notebookType": "jupyter-notebook", "label": "QA",
+            "supportedLanguages": ["python"], "extensionLocation": {"scheme": "file", "path": "/ext"}});
+        drop(w.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(3), kernel], window, cx));
+        let uri = w.host.notebooks.models[0].uri.clone();
+        w.host.notebooks.kernels.select(Some("qa/run"), "jupyter-notebook", &uri);
+        let cells = &w.host.notebooks.models[0].cells;
+        (cells[0].handle, cells[1].handle)
+    });
+    run(&workbench, "notebook.cell.edit", cx);
+    cx.simulate_keystrokes("shift-enter");
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, window, _| {
+        let editor = w.active_notebook_editor().unwrap();
+        assert_eq!(editor.focus, 1, "Shift+Enter selects the already present next cell");
+        assert!(!w.notebook_views.views[&editor.tab_model_id].editing.contains(&markup));
+        assert!(w.notebook_views.list_focus.is_focused(window));
+    });
+    assert_eq!(sources(&workbench, cx), ["# note", "x", "tail"]);
+    assert!(!host.try_iter().any(|msg| msg.method == "$executeCells"), "Markdown was never sent to the kernel");
+
+    cx.simulate_keystrokes("alt-enter");
+    cx.run_until_parked();
+    assert_eq!(sources(&workbench, cx), ["# note", "x", "", "tail"]);
+    workbench.update_in(cx, |w, window, _| {
+        assert_eq!(w.active_notebook_editor().unwrap().focus, 2);
+        assert!(w.notebook_views.list_focus.is_focused(window), "Alt+Enter preserves container focus");
+    });
+    let execution = host.try_iter().find(|msg| msg.method == "$executeCells").expect("the original code cell executes");
+    assert_eq!(execution.args[2], json!([code]));
+}
+
 /// notebook.contribution.ts: with `notebook.undoRedoPerCell` off a cell's text edits go on the notebook's stack, so
 /// undo in a cell editor takes cell edits and text edits in the order they happened.
 #[gpui::test]
