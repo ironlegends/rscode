@@ -17,6 +17,14 @@ fn notebook_workbench(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut
     (workbench, cx)
 }
 
+fn show_test_notebook(w: &mut Workbench, uri: serde_json::Value, cells: &serde_json::Value, window: &mut gpui::Window, cx: &mut gpui::Context<Workbench>) {
+    let key = crate::notebook::uri_string(&uri);
+    w.host.notebooks.held.push(key.clone());
+    w.add_notebook(uri, "jupyter-notebook", &json!({ "cells": cells, "metadata": {} }), false, cx);
+    w.show_notebook(&key, &json!({}), window, cx).unwrap();
+    w.host.notebooks.held.clear();
+}
+
 /// An untitled notebook of `cells` shown in its editor, as `vscode.openNotebookDocument` and `showNotebookDocument`.
 fn workbench_with_cells(cells: serde_json::Value, cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext, std::sync::mpsc::Receiver<crate::host_sync::HostMessage>) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
@@ -32,15 +40,9 @@ fn workbench_with_cells(cells: serde_json::Value, cx: &mut TestAppContext) -> (g
     let (sender, receiver) = std::sync::mpsc::channel();
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), Arc::new(Mutex::new(settings)), HostSync::new(sender), cx));
     let uri = json!({ "scheme": "untitled", "authority": "", "path": "Untitled-1.ipynb", "query": "", "fragment": "" });
-    let data = json!({ "cells": cells, "metadata": {} });
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("User/keybindings.json"));
-        let key = crate::notebook::uri_string(&uri);
-        // As `open_notebook` holds a model until its editor shows it.
-        workbench.host.notebooks.held.push(key.clone());
-        workbench.add_notebook(uri.clone(), "jupyter-notebook", &data, false, cx);
-        workbench.show_notebook(&key, &json!({}), window, cx).unwrap();
-        workbench.host.notebooks.held.clear();
+        show_test_notebook(workbench, uri, &cells, window, cx);
     });
     cx.run_until_parked();
     (workbench, cx, receiver)
@@ -927,11 +929,13 @@ fn renderer_messages_wait_for_the_renderer_activation(cx: &mut TestAppContext) {
 #[gpui::test]
 fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
     let cell = json!({ "cellKind": 2, "language": "python", "source": "a", "outputs": [], "metadata": {} });
-    let (workbench, cx, host) = workbench_with_cells(json!([cell, cell]), cx);
+    let cells = json!([cell, cell]);
+    let (workbench, cx, host) = workbench_with_cells(cells.clone(), cx);
     let kernel = |id: &str| json!({ "id": id, "notebookType": "jupyter-notebook", "supportedLanguages": ["python"] });
     let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let (sender, receiver) = futures::channel::oneshot::channel();
-    let receiver = std::cell::RefCell::new(Some(receiver));
+    let (stale, old) = futures::channel::oneshot::channel();
+    let receivers = std::cell::RefCell::new([old, receiver].into_iter());
     workbench.update(cx, |workbench, _| {
         let notebooks = &mut workbench.host.notebooks;
         notebooks.kernels.add(1, &kernel("pub/old"));
@@ -945,7 +949,7 @@ fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
         let ran = ran.clone();
         workbench.commands.register("pub.connect", move |_, args, _, _| {
             ran.borrow_mut().push(args);
-            crate::commands::Outcome::Pending(receiver.borrow_mut().take().unwrap())
+            crate::commands::Outcome::Pending(receivers.borrow_mut().next().unwrap())
         });
     });
     let context = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window));
@@ -959,10 +963,25 @@ fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     let uri = workbench.read_with(cx, |workbench, _| workbench.host.notebooks.models[0].uri.clone());
-    run(&workbench, "notebook.cell.execute", cx); // another cell waits on the same action
+    workbench.update_in(cx, |w, window, cx| {
+        let key = crate::notebook::uri_string(&uri);
+        w.apply_notebook_edits(&key, &[json!({ "editType": 1, "index": 0, "count": 1, "cells": [] })], cx).unwrap();
+        assert!(w.host.notebooks.kernels.state(&key, 0).is_none(), "a removed cell cannot remain pending");
+        w.host.notebooks.models[0].dirty = false;
+        w.editors.close(0);
+        w.editors_changed(cx);
+        assert!(w.host.notebooks.model(&key).is_none());
+        show_test_notebook(w, uri.clone(), &cells, window, cx);
+    });
+    run(&workbench, "notebook.cell.executeAndSelectBelow", cx);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(*ran.borrow(), [vec![json!({ "uri": uri, "$mid": 14 })]]);
+    stale.send(Ok(json!(null))).unwrap();
+    cx.run_until_parked();
+    run(&workbench, "notebook.cell.execute", cx); // another cell waits on the new instance's action
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(*ran.borrow(), vec![vec![json!({ "uri": uri, "$mid": 14 })]; 2]);
     let running = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notebook_views.running_sources.values().map(|source| source.title.clone()).collect::<Vec<_>>());
     assert_eq!(running(cx), ["Connect to a Server"]);
     workbench.update(cx, |w, _| w.host.notebooks.kernels.add(2, &kernel("pub/new")));
@@ -1033,10 +1052,7 @@ fn the_kernel_picker_recommends_groups_and_remembers_kernels(cx: &mut TestAppCon
                 w.editors.close(0);
                 w.editors_changed(cx);
                 assert!(w.host.notebooks.model(&key).is_none());
-                w.host.notebooks.held.push(key.clone());
-                w.add_notebook(uri, "jupyter-notebook", &json!({"cells": cells}), false, cx);
-                w.show_notebook(&key, &json!({}), window, cx).unwrap();
-                w.host.notebooks.held.clear();
+                show_test_notebook(w, uri, &cells, window, cx);
                 let uri = w.host.notebooks.model(&key).unwrap().uri.clone();
                 w.host.notebooks.kernels.select(Some("pub.ext/a"), "jupyter-notebook", &uri);
                 drop(w.execute_notebook_cells(&key, vec![0], window, cx));
@@ -1068,6 +1084,19 @@ fn the_kernel_picker_recommends_groups_and_remembers_kernels(cx: &mut TestAppCon
 
     run(&workbench, "_notebook.selectKernel", cx);
     assert_eq!(rows(cx), (String::new(), vec!["B Currently Selected".to_owned(), "----Select Another Kernel... ".to_owned()]));
+    // A choice queued for the first notebook cannot reopen a subpicker for the second.
+    workbench.update_in(cx, |w, window, cx| {
+        let input = w.quick_inputs.find_mut(|owner| matches!(owner, crate::main_thread_quick_open::Owner::Choose(_))).unwrap();
+        let another = input.rows.iter().find(|r| r.item.label == "Select Another Kernel...").unwrap().item.handle;
+        input.set_active_items(&[another]);
+        input.accept_from_ui();
+        w.flush_quick_input_events(window, cx);
+        let mut uri = w.host.notebooks.models[0].uri.clone();
+        uri["path"] = json!("Untitled-2.ipynb");
+        show_test_notebook(w, uri, &cells, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |w, _| w.quick_inputs.current().is_none()));
 }
 
 /// editActions.ts `ChangeCellLanguageAction`: the status bar's language item opens the picker (Auto Detect, then
