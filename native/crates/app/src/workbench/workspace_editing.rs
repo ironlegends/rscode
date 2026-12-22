@@ -2,6 +2,8 @@
 //! `removeRootFolder` command of fileCommands.ts: adding and removing workspace folders, untitled workspaces in
 //! `<user data>/Workspaces`, Save Workspace As, Duplicate Workspace and `$updateWorkspaceFolders`.
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -284,7 +286,7 @@ impl Workbench {
         let user_data = cx.global::<crate::AppState>().user_data.clone();
         let result = create_untitled_workspace(&user_data, &folders).and_then(|untitled| match path {
             Some(path) => {
-                let saved = self.save_workspace_file_as(&untitled, &path, cx);
+                let saved = self.save_workspace_file_as(&untitled, &path, |text| std::fs::write(&path, text), cx);
                 delete_untitled_workspace(&user_data, &untitled);
                 saved.map(|()| path)
             }
@@ -312,7 +314,7 @@ impl Workbench {
         if !self.is_valid_target_workspace_path(&target, window, cx) {
             return;
         }
-        match self.save_workspace_file_as(&current, &target, cx) {
+        match self.save_workspace_file_as(&current, &target, |text| std::fs::write(&target, text), cx) {
             Ok(()) => self.enter_workspace(target, window, cx),
             Err(error) => self.notify_error(error.to_string()),
         }
@@ -344,15 +346,16 @@ impl Workbench {
 
     /// `saveWorkspaceAs`: a saved target takes this window's profile, then the workspace file's text with its folders
     /// rewritten for `target`, then the target trusted when this window is (`trustWorkspaceConfiguration`).
-    fn save_workspace_file_as(&mut self, source: &Path, target: &Path, cx: &mut Context<Self>) -> std::io::Result<()> {
+    fn save_workspace_file_as(&mut self, source: &Path, target: &Path, write: impl FnOnce(&str) -> io::Result<()>, cx: &mut Context<Self>) -> io::Result<()> {
+        let same = same_path(source, target);
+        if !same {
+            let content = std::fs::read_to_string(source)?;
+            write(&rewrite_for_new_location(&content, source, target))?;
+        }
         if !is_own_untitled_workspace(&cx.global::<crate::AppState>().user_data, target) {
             self.set_current_profile_for_workspace(target, cx);
         }
-        if same_path(source, target) {
-            return Ok(());
-        }
-        let content = std::fs::read_to_string(source)?;
-        std::fs::write(target, rewrite_for_new_location(&content, source, target))?;
+        if same { return Ok(()); }
         if self.workspace().is_some() && self.workspace_trust.is_trusted() {
             let empty_window_trusted = self.setting("security.workspace.trust.emptyWindow") == true;
             let target = crate::workspace_trust::TrustUri::File(target.to_path_buf());
@@ -567,21 +570,47 @@ impl Workbench {
 
 pub(super) struct UntitledShutdown {
     source: PathBuf,
-    target: Option<PathBuf>,
+    target: Option<(PathBuf, Option<[u8; 32]>)>,
     always_discard: bool,
+}
+
+/// A same-size edit during a modal prompt can have the same filesystem timestamp.
+fn workspace_digest(mut file: &File) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 { return Ok(hash.finalize().into()); }
+        hash.update(&buffer[..n]);
+    }
 }
 
 impl UntitledShutdown {
     /// Commit once the working copies are saved and no participant vetoed.
-    pub(super) fn commit(self, workbench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> bool {
-        if let Some(target) = self.target {
+    pub(super) fn save(self, workbench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Result<PathBuf, ()> {
+        if let Some((target, original)) = self.target {
             if !workbench.is_valid_target_workspace_path(&target, window, cx) {
-                return false;
+                return Err(());
             }
-            if let Err(error) = workbench.save_workspace_file_as(&self.source, &target, cx) {
-                workbench.notify_error(error.to_string());
+            let write = |text: &str| -> io::Result<()> {
+                let Some(original) = original else { return File::create_new(&target)?.write_all(text.as_bytes()) };
+                // Compare and update the same file handle; do not truncate a changed target.
+                let mut options = OpenOptions::new();
+                #[cfg(windows)]
+                std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+                let mut file = options.read(true).write(true).open(&target)?;
+                if workspace_digest(&file)? != original {
+                    return Err(io::Error::other("The selected workspace changed. Choose the save destination again."));
+                }
+                file.rewind()?;
+                file.write_all(text.as_bytes())?;
+                file.set_len(text.len() as u64)
+            };
+            if let Err(error) = workbench.save_workspace_file_as(&self.source, &target, write, cx) {
+                workbench.notify_error(format!("Unable to save workspace '{}': {error}", target.display()));
                 cx.notify();
-                return false;
+                return Err(());
             }
             let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, &target, None);
             crate::recently_opened::add(&mut workbench.shared_storage.lock().unwrap(), vec![entry]);
@@ -593,8 +622,7 @@ impl UntitledShutdown {
         if self.always_discard {
             workbench.update_setting("window.confirmSaveUntitledWorkspace", json!(false));
         }
-        delete_untitled_workspace(&cx.global::<crate::AppState>().user_data, &self.source);
-        true
+        Ok(self.source)
     }
 }
 
@@ -622,7 +650,16 @@ pub(super) async fn pick_untitled_shutdown(workbench: &WeakEntity<Workbench>, re
     let target = match button {
         0 => {
             let picked = workbench.update(cx, |workbench, cx| workbench.pick_new_workspace_path(cx)).map_err(|_| ())?;
-            Some(picked.await.ok().flatten().ok_or(())?)
+            let path = picked.await.ok().flatten().ok_or(())?;
+            let original = workbench.update_in(cx, |workbench, window, cx| {
+                if !workbench.is_valid_target_workspace_path(&path, window, cx) { return Err(()); }
+                match File::open(&path).and_then(|file| workspace_digest(&file)) {
+                    Ok(digest) => Ok(Some(digest)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => { workbench.notify_error(error.to_string()); cx.notify(); Err(()) }
+                }
+            }).map_err(|_| ())??;
+            Some((path, original))
         }
         1 => None,
         _ => return Err(()),
@@ -653,7 +690,7 @@ fn create_untitled_workspace(user_data: &Path, folders: &[FolderToAdd]) -> std::
 }
 
 /// Remove only the owned configuration: the user may have saved other files beside it.
-fn delete_untitled_workspace(user_data: &Path, file: &Path) {
+pub(super) fn delete_untitled_workspace(user_data: &Path, file: &Path) {
     if !is_own_untitled_workspace(user_data, file) {
         return;
     }

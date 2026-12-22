@@ -296,15 +296,29 @@ fn shutdown_saves_the_final_workspace_without_overwriting_another_window(cx: &mu
     let settings = Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()));
     cx.update(|_, cx| cx.set_global(crate::AppState { args: vec![], runtime: exthost::Runtime::Bun, user_data: dir.clone(), app_root: dir.clone(), builtins: vec![], user_extensions_folder: dir.join("extensions"), shared_storage: Arc::new(Mutex::new(storage::Storage::in_memory())) }));
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, Path::new(env!("VSCODE_SRC")).into(), Some(workspace), Languages::new(&[]), Arc::new(Mutex::new(settings)), HostSync::new(std::sync::mpsc::channel().0), cx));
+    workbench.update_in(cx, |w, window, cx| w.open_file(source.clone(), true, window, cx));
+    cx.run_until_parked();
+    workbench.update_in(cx, |w, window, cx| _ = w.execute_command("type", vec![json!({ "text": "// final edit\n" })], window, cx));
     answer_workspace_close(&workbench, 0, cx);
     cx.simulate_new_path_selection(|_| Some(occupied.clone()));
     cx.run_until_parked();
     assert_eq!(std::fs::read(occupied).unwrap(), original);
-    assert!(source.exists());
-    workbench.update(cx, |w, cx| w.close_custom_dialog(0, cx)); // Dismiss the other-window warning.
-    workbench.update_in(cx, |w, window, cx| w.open_file(source.clone(), true, window, cx));
-    cx.run_until_parked();
-    workbench.update_in(cx, |w, window, cx| _ = w.execute_command("type", vec![json!({ "text": "// final edit\n" })], window, cx));
+    workbench.update(cx, |w, cx| {
+        assert!(w.dialogs[0].dialog.message.contains("Unable to save workspace"), "refuse before asking to discard the dirty editor");
+        w.close_custom_dialog(0, cx);
+    });
+    let race = dir.join("race.code-workspace");
+    for changed in ["first", "other"] { // Missing at first pick, same length but changed at the second.
+        answer_workspace_close(&workbench, 0, cx);
+        cx.simulate_new_path_selection(|_| Some(race.clone()));
+        cx.run_until_parked();
+        std::fs::write(&race, changed).unwrap();
+        workbench.update(cx, |w, cx| w.close_custom_dialog(1, cx)); // Don't Save the dirty editor.
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&race).unwrap(), changed);
+        assert!(source.exists());
+        assert_eq!(workbench.read_with(cx, |w, _| w.dirty_editors_in_groups().len()), 1);
+    }
     answer_workspace_close(&workbench, 0, cx);
     let target = source.with_file_name("saved.code-workspace"); // The picker defaults to this directory.
     cx.simulate_new_path_selection(|_| Some(target.clone()));

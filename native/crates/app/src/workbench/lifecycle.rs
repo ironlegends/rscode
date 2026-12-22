@@ -289,10 +289,23 @@ async fn before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReas
     }
     let Ok(pending) = super::workspace_editing::pick_untitled_shutdown(workbench, reason, cx).await else { return true };
     let _ = workbench.update(cx, |workbench, cx| workbench.suspend_backups(true, cx));
-    let veto = backup_tracker_before_shutdown(workbench, reason, cx).await;
+    let mut discard_edits = false;
+    let veto = backup_tracker_before_shutdown(workbench, reason, &mut discard_edits, cx).await;
     workbench.update_in(cx, |workbench, window, cx| {
+        let saved = if veto { Err(()) } else { pending.map(|p| p.save(workbench, window, cx)).transpose() };
+        if let Ok(untitled) = &saved {
+            if discard_edits {
+                for (group, index) in workbench.dirty_editors_in_groups() {
+                    workbench.with_group(group, |workbench| workbench.revert_editor(index, cx));
+                }
+                workbench.revert_dirty_notebooks(cx);
+            }
+            if let Some(source) = untitled {
+                super::workspace_editing::delete_untitled_workspace(&cx.global::<crate::AppState>().user_data, source);
+            }
+        }
         workbench.suspend_backups(false, cx);
-        veto || pending.is_some_and(|pending| !pending.commit(workbench, window, cx))
+        saved.is_err()
     }).unwrap_or(true)
 }
 
@@ -355,7 +368,7 @@ fn asks_before_close(setting: &Value, keyboard: bool) -> bool {
 
 /// NativeWorkingCopyBackupTracker `onFinalBeforeShutdown`: auto saves what auto save covers, then backs the rest
 /// up for hot exit or asks about it; without modified editors the window's backups go.
-async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReason, cx: &mut AsyncWindowContext) -> bool {
+async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reason: ShutdownReason, discard_edits: &mut bool, cx: &mut AsyncWindowContext) -> bool {
     let Ok(auto_saves) = workbench.update(cx, |workbench, cx| {
         let dirty: Vec<(u32, usize)> = workbench.dirty_editors_in_groups().into_iter().filter(|&(group, index)| workbench.auto_saved_on_shutdown(&workbench.group_editors(group)[index])).collect();
         dirty.into_iter().map(|(group, index)| workbench.with_group(group, |workbench| workbench.save_editor(index, cx))).collect::<Vec<_>>()
@@ -385,7 +398,7 @@ async fn backup_tracker_before_shutdown(workbench: &WeakEntity<Workbench>, reaso
     match backed_up {
         Some(true) => false,
         Some(false) => backup_failed(workbench, reason, cx).await,
-        None => confirm_before_shutdown(workbench, cx).await,
+        None => confirm_before_shutdown(workbench, discard_edits, cx).await,
     }
 }
 
@@ -430,7 +443,7 @@ async fn backup_failed(workbench: &WeakEntity<Workbench>, reason: ShutdownReason
 
 /// `confirmBeforeShutdown`: Save saves every modified editor and vetoes unless all saved, Don't Save reverts them,
 /// Cancel vetoes.
-async fn confirm_before_shutdown(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext) -> bool {
+async fn confirm_before_shutdown(workbench: &WeakEntity<Workbench>, discard_edits: &mut bool, cx: &mut AsyncWindowContext) -> bool {
     let Ok(confirm) = workbench.update_in(cx, |workbench, window, cx| {
         let names = workbench.modified_working_copy_names();
         workbench.show_save_confirm(&names, window, cx)
@@ -451,12 +464,7 @@ async fn confirm_before_shutdown(workbench: &WeakEntity<Workbench>, cx: &mut Asy
             !saved.into_iter().all(|saved| saved == Ok(true))
         }
         ConfirmResult::DontSave => {
-            let _ = workbench.update(cx, |workbench, cx| {
-                for (group, index) in workbench.dirty_editors_in_groups() {
-                    workbench.with_group(group, |workbench| workbench.revert_editor(index, cx));
-                }
-                workbench.revert_dirty_notebooks(cx);
-            });
+            *discard_edits = true; // A later workspace-save veto must leave the editors dirty.
             false
         }
         ConfirmResult::Cancel => true,
