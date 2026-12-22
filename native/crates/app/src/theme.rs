@@ -165,7 +165,7 @@ impl ColorThemeEntry {
     fn read_assets_using(&self, mut read: impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<ParsedColorThemeAssets> {
         let mut assets = ParsedColorThemeAssets::default();
         match &self.zed_theme {
-            Some(name) => read_zed_colors(&self.path, name, &mut assets.colors, &mut assets.token_rules, &mut read)?,
+            Some(name) => read_zed_colors(&self.path, name, &mut assets.colors, &mut assets.token_colors, &mut read)?,
             None => read_colors(&self.path, &mut assets, 0, &mut read)?,
         }
         Ok(assets)
@@ -292,14 +292,14 @@ fn read_colors(path: &Path, assets: &mut ParsedColorThemeAssets, include_depth: 
     // Regular themes compose a few files; bound recursive stack use before probing other candidates.
     anyhow::ensure!(include_depth < 64, "color theme includes exceed 64 files");
     if path.extension().is_none_or(|extension| extension != "json") {
-        return read_syntax_tokens(path, &mut assets.colors, &mut assets.token_rules, read);
+        return read_syntax_tokens(path, &mut assets.colors, &mut assets.token_colors, read);
     }
     let text = read(path).with_context(|| format!("reading {}", path.display()))?;
     let theme: Value = serde_json::from_str(&strip_jsonc(&text)).with_context(|| format!("parsing {}", path.display()))?;
     if let Some(include) = theme["include"].as_str() {
         read_colors(&path.parent().unwrap().join(include), assets, include_depth + 1, read)?;
     }
-    let ParsedColorThemeAssets { colors, token_rules: token_colors, semantic_rules, file_semantic_highlighting: semantic_highlighting } = assets;
+    let ParsedColorThemeAssets { colors, token_colors, semantic_rules, file_semantic_highlighting: semantic_highlighting } = assets;
     if let Some(settings) = theme["settings"].as_array() {
         convert_settings(settings, colors, token_colors);
         return Ok(());
