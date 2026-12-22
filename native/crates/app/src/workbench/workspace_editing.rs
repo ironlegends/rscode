@@ -598,7 +598,7 @@ pub(super) async fn save_untitled_before_shutdown(workbench: &WeakEntity<Workben
                 })?;
                 let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, &target, None);
                 crate::recently_opened::add(&mut workbench.shared_storage.lock().unwrap(), vec![entry]);
-                Ok(())
+                Ok::<(), ()>(())
             }).map_err(|_| ())??;
         }
         1 => {}
