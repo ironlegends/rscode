@@ -177,7 +177,7 @@ impl ActiveTask {
 pub(super) struct DebugTaskRun {
     cancel: RefCell<Option<oneshot::Sender<()>>>,
     cancelled: Shared<oneshot::Receiver<()>>,
-    observed: RefCell<Weak<Cell<bool>>>,
+    observed: RefCell<Option<Weak<Cell<bool>>>>,
     inactive_waiter: RefCell<Option<oneshot::Sender<bool>>>,
 }
 
@@ -190,11 +190,15 @@ impl Default for DebugTaskRun {
 
 impl DebugTaskRun {
     pub(super) fn started(&self) -> Option<bool> {
-        self.observed.borrow().upgrade().map(|started| started.get())
+        self.observed.borrow().as_ref()?.upgrade().map(|started| started.get())
+    }
+
+    pub(super) fn observed_terminal(&self) -> bool {
+        self.observed.borrow().is_some()
     }
 
     fn observe(self: &Rc<Self>, active: &mut ActiveTask) {
-        self.observed.replace(Rc::downgrade(&active.started));
+        self.observed.replace(Some(Rc::downgrade(&active.started)));
         if self.inactive_waiter.borrow().is_some() {
             active.debug_waiters.retain(|run| run.strong_count() != 0);
             active.debug_waiters.push(Rc::downgrade(self));
@@ -217,7 +221,7 @@ pub(super) enum DebugTaskWait {
     /// The task already runs and is not busy.
     Idle,
     Exit(oneshot::Receiver<Option<i32>>),
-    Inactive(oneshot::Receiver<bool>),
+    Inactive(oneshot::Receiver<bool>, Option<oneshot::Receiver<Option<i32>>>),
 }
 
 /// What `$fetchTasks` and the run commands search: every configured and provided task.
@@ -621,12 +625,20 @@ impl Workbench {
             let active = &mut self.tasks.active[newest];
             active.waiters.push((reply, debug.as_ref().map(|launch| Rc::downgrade(&launch.run))));
             if let Some(DebugTaskLaunch { run, root: true }) = &debug {
-                run.observe(active);
+                if active.busy {
+                    run.observe(active);
+                } else if let Some(waiter) = run.inactive_waiter.take() {
+                    let _ = waiter.send(false);
+                }
             }
             if let Some(start_id) = start_id {
                 self.host.send("ExtHostTask", "$OnDidEndTask", vec![json!({ "id": task.id, "task": task.to_dto() }), json!(start_id)]);
             }
-            self.handle_instance_policy(&task, instances, window, cx);
+            // A debug prerequisite borrows an existing instance, even if it appeared while preparing.
+            // Restarting it (automatically or through a picker) would act outside the debug run's ownership.
+            if debug.is_none() {
+                self.handle_instance_policy(&task, instances, window, cx);
+            }
             return;
         }
         let Some(execution) = task.execution.clone() else {
@@ -1028,7 +1040,7 @@ impl Workbench {
             let (sender, receiver) = oneshot::channel();
             *run.inactive_waiter.borrow_mut() = Some(sender);
             run.observe(active);
-            return DebugTaskWait::Inactive(receiver);
+            return DebugTaskWait::Inactive(receiver, None);
         }
         let launch = DebugTaskLaunch { run: run.clone(), root: true };
         if !task.is_background {
@@ -1036,8 +1048,8 @@ impl Workbench {
         }
         let (sender, receiver) = oneshot::channel();
         *run.inactive_waiter.borrow_mut() = Some(sender);
-        drop(self.run_task_with_cancel(task, Some(launch), window, cx));
-        DebugTaskWait::Inactive(receiver)
+        let ended = self.run_task_with_cancel(task, Some(launch), window, cx);
+        DebugTaskWait::Inactive(receiver, Some(ended))
     }
 
     pub(super) fn cancel_debug_run(&mut self, run: &Rc<DebugTaskRun>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1306,6 +1318,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_debug_prerequisite_borrows_a_late_instance_without_offering_to_restart_it(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("late-debug-instance", &[], cx);
+        for policy in ["terminateNewest", "terminateOldest", "prompt"] {
+            let run = Rc::new(DebugTaskRun::default());
+            let (answer, pending) = oneshot::channel();
+            let pending = RefCell::new(Some(pending));
+            let command = format!("test.taskInput.{policy}");
+            let independent = Task { id: policy.into(), execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
+            let mut done = workbench.update_in(cx, |workbench, window, cx| {
+                workbench.commands.register(&command, move |_, _, _, _| Outcome::Pending(pending.borrow_mut().take().unwrap()));
+                let task = Task { definition: json!({ "value": format!("${{command:{command}}}") }), run_options: json!({ "instancePolicy": policy }), ..independent.clone() };
+                let DebugTaskWait::Exit(done) = workbench.run_task_for_debug(task, run.clone(), window, cx) else { panic!("pending foreground task") };
+                done
+            });
+            cx.run_until_parked();
+            let original = workbench.update_in(cx, |workbench, window, cx| {
+                assert!(workbench.tasks.active.is_empty());
+                drop(workbench.run_task(independent, window, cx));
+                workbench.tasks.active[0].start_id.clone()
+            });
+            answer.send(Ok(json!("fixture"))).unwrap();
+            cx.run_until_parked();
+            workbench.update_in(cx, |workbench, window, cx| {
+                assert_eq!(workbench.tasks.active.len(), 1);
+                let active = &workbench.tasks.active[0];
+                assert_eq!(active.start_id, original, "the independent instance survives {policy}");
+                assert_eq!(active.waiters.len(), 2);
+                assert!(workbench.quick_inputs.find_id(|owner| matches!(owner, crate::main_thread_quick_open::Owner::Tasks(_))).is_none(), "no stale debug restart choice");
+                let terminal = active.terminal;
+                workbench.cancel_debug_run(&run, window, cx);
+                assert_eq!(workbench.tasks.active[0].start_id, original);
+                assert_eq!(workbench.tasks.active[0].waiters.len(), 1);
+                workbench.kill_terminal(terminal, window, cx);
+            });
+            assert_eq!(done.try_recv(), Err(oneshot::Canceled));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
     fn debug_cancel_stops_owned_dependencies_but_not_independent_or_borrowed_tasks(cx: &mut gpui::TestAppContext) {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
@@ -1334,7 +1386,7 @@ mod tests {
             drop(workbench.run_task(parent.clone(), window, cx));
             assert_eq!(owned.started(), None, "an independent terminal must not become the pending debug run");
             let borrowed = Rc::new(DebugTaskRun::default());
-            assert!(matches!(workbench.run_task_for_debug(parent, borrowed.clone(), window, cx), DebugTaskWait::Inactive(_)));
+            assert!(matches!(workbench.run_task_for_debug(parent, borrowed.clone(), window, cx), DebugTaskWait::Inactive(_, _)));
             assert_eq!(borrowed.started(), Some(true));
             workbench.cancel_debug_run(&borrowed, window, cx);
             assert_eq!(workbench.running_tasks().len(), 2, "cancelling a waiter cannot stop the terminal it borrowed");

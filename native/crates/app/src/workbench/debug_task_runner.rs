@@ -165,17 +165,39 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
         workbench.debug.task_cancels.push(cancel);
         (workbench.run_task_for_debug(task.clone(), run.clone(), window, cx), cancelled)
     })?;
+    let observed = run.clone();
     let mut done = async move {
-        match wait {
+        Ok(match wait {
             DebugTaskWait::Idle => None,
             DebugTaskWait::Exit(ended) => Some(TaskSummary { exit_code: ended.await.ok().flatten(), cancelled: false }),
-            DebugTaskWait::Inactive(inactive) => match inactive.await {
-                Ok(false) => None,
-                Ok(true) => Some(TaskSummary { exit_code: None, cancelled: false }),
-                // A background task that ended with an exit code and never went inactive: upstream waits on.
-                Err(_) => std::future::pending().await,
-            },
-        }
+            DebugTaskWait::Inactive(inactive, ended) => {
+                let failed_before_start = async move {
+                    if let Some(ended) = ended {
+                        let _ = ended.await;
+                        if !observed.observed_terminal() {
+                            return;
+                        }
+                    }
+                    // Once a terminal was observed, keep the watch task's existing readiness rules.
+                    std::future::pending::<()>().await;
+                };
+                let inactive = async move {
+                    match inactive.await {
+                        Ok(false) => None,
+                        Ok(true) => Some(TaskSummary { exit_code: None, cancelled: false }),
+                        // A background task that ended with an exit code and never went inactive: upstream waits on.
+                        Err(_) => std::future::pending().await,
+                    }
+                };
+                match futures::future::select(std::pin::pin!(inactive), std::pin::pin!(failed_before_start)).await {
+                    futures::future::Either::Left((summary, _)) => summary,
+                    futures::future::Either::Right(_) => return Err(crate::nls::localize_args(
+                        "vs/workbench/contrib/debug/browser/debugTaskRunner#preLaunchTaskTerminated",
+                        "The preLaunchTask '{0}' terminated.", &[&task_label(task_id)]
+                    )),
+                }
+            }
+        })
     }
     .boxed_local()
     .fuse();
@@ -196,7 +218,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     };
     let result = loop {
         select_biased! {
-            summary = done => break Ok(summary),
+            summary = done => break summary,
             _ = cancelled => {
                 terminate(this, cx, false)?;
                 break Ok(Some(CANCELLED));
@@ -412,6 +434,30 @@ mod tests {
         assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the task");
         end_task(&workbench, cx, 0);
         assert!(notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
+    }
+
+    #[gpui::test]
+    fn a_background_pre_launch_task_reports_dependency_failure_before_start(cx: &mut TestAppContext) {
+        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("debug-background-dependency", &[], cx);
+        std::fs::create_dir(dir.join(".vscode")).unwrap();
+        std::fs::write(dir.join(".vscode/tasks.json"), r#"{ "version": "2.0.0", "tasks": [
+            { "label": "prepare", "type": "shell", "command": "${workspaceFolder:missing}" },
+            { "label": "watch", "type": "shell", "command": "unused", "isBackground": true, "dependsOn": "prepare" }
+        ] }"#).unwrap();
+        let workspace = config::workspace::Workspace::folder(dir.clone());
+        let (result, mut received) = oneshot::channel();
+        workbench.update_in(cx, |workbench, window, cx| {
+            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()));
+            workbench.folder = Some(crate::explorer::FileTree::new(workspace, workbench.settings.clone()));
+            let folder = dir.clone();
+            cx.spawn_in(window, async move |workbench, cx| {
+                let _ = result.send(run_task(&workbench, cx, &json!("watch"), Some(&folder)).await);
+            }).detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(received.try_recv(), Ok(Some(Err("The preLaunchTask 'watch' terminated.".into()))));
+        assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
