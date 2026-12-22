@@ -523,16 +523,17 @@ mod tests {
         });
         let before = workbench.read_with(cx, |workbench, _| workbench.terminal_view.instances.len());
         let mut release = Some(release);
-        for (round, (native_restart, stop)) in [(false, "delay"), (false, "active"), (false, "all"), (true, "active"), (true, "other")].into_iter().enumerate() {
+        for (round, (native_restart, stop)) in [(false, "delay"), (false, "active"), (false, "all"), (false, "child"), (true, "parent"), (true, "active"), (true, "other")].into_iter().enumerate() {
             let mut result = workbench.update_in(cx, |workbench, window, cx| {
                 workbench.debug.sessions.clear();
                 let config = json!({"type": "mock", "preRestartTask": "compile"});
-                for (id, handle) in [("active", 10), ("other", 11)] {
-                    let mut session = crate::debug::session::Session::new(id.into(), handle + 2 * round as u32, config.clone(), config.clone(), None, json!({"suppressSaveBeforeStart": true}));
+                for (id, handle) in [("active", 10), ("other", 11), ("child", 12)] {
+                    let options = json!({"suppressSaveBeforeStart": true, "lifecycleManagedByParent": id == "child", "parentSessionID": (id == "child").then_some("active")});
+                    let mut session = crate::debug::session::Session::new(id.into(), handle + 3 * round as u32, config.clone(), config.clone(), None, options);
                     session.capabilities = json!({"supportsRestartRequest": native_restart});
                     workbench.debug.sessions.push(session);
                 }
-                workbench.restart_session("active".into(), None, window, cx)
+                workbench.restart_session(if stop == "parent" { "child" } else { "active" }.into(), None, window, cx)
             });
             cx.run_until_parked();
             if !native_restart {
@@ -549,7 +550,8 @@ mod tests {
                     let input = workbench.quick_inputs.current().expect("real task input");
                     let id = input.id;
                     assert_eq!(input.prompt.as_deref(), Some("Build word"));
-                    drop(workbench.stop_session((stop != "all").then(|| stop.to_owned()), false, false, window, cx));
+                    let target = match stop { "all" => None, "parent" => Some("active"), id => Some(id) };
+                    drop(workbench.stop_session(target.map(str::to_owned), false, false, window, cx));
                     workbench.quick_inputs.get_mut(id).unwrap().accept_from_ui();
                     workbench.flush_quick_input_events(window, cx);
                 });

@@ -130,6 +130,16 @@ impl DebugService {
         self.sessions.iter().find(|session| session.id == id)
     }
 
+    /// A managed child delegates Stop and Restart to its parent, even across the parent's adapter handoff.
+    fn lifecycle_owner<'a>(&'a self, mut id: &'a str) -> &'a str {
+        for _ in 0..(self.sessions.len() + self.inactive_sessions.len()) {
+            let session = self.sessions.iter().chain(self.inactive_sessions.iter().rev()).find(|session| session.id == id);
+            let Some(parent) = session.filter(|s| s.options["lifecycleManagedByParent"] == true).and_then(|s| s.parent.as_deref()) else { break };
+            id = parent;
+        }
+        id
+    }
+
     /// `getSessions(true)` in start order.
     pub fn sessions_including_inactive(&self) -> Vec<&Session> {
         let mut sessions: Vec<&Session> = self.sessions.iter().chain(&self.inactive_sessions).collect();
@@ -1205,7 +1215,8 @@ impl Workbench {
 
     /// debugService.ts `stopSession`: terminate one session, or all.
     pub(crate) fn stop_session(&mut self, session_id: Option<String>, disconnect: bool, suspend: bool, window: &mut Window, cx: &mut Context<Self>) -> Reply {
-        self.cancel_debug_tasks(session_id.as_deref());
+        let owner = session_id.as_deref().map(|id| self.debug.lifecycle_owner(id).to_owned());
+        self.cancel_debug_tasks(owner.as_deref());
         let ids: Vec<String> = match session_id {
             Some(id) => vec![id],
             None => self.debug.sessions.iter().map(|session| session.id.clone()).collect(),
@@ -1323,9 +1334,10 @@ impl Workbench {
     /// `restart_data` (a `terminated` event's `restart`) disconnects instead of terminating and runs no tasks.
     pub(super) fn restart_session(&mut self, session_id: String, restart_data: Option<Value>, window: &mut Window, cx: &mut Context<Self>) -> Reply {
         let (sender, receiver) = oneshot::channel();
-        let (guard, subscription) = self.track_debug_task(Some(&session_id));
+        let owner = self.debug.lifecycle_owner(&session_id).to_owned();
+        let (guard, subscription) = self.track_debug_task(Some(&owner));
         cx.spawn_in(window, async move |this, cx| {
-            let restart = restart_flow(&this, cx, &session_id, restart_data, &guard).await;
+            let restart = restart_flow(&this, cx, &session_id, restart_data, (&owner, &guard)).await;
             drop(subscription);
             let result = match restart {
                 Ok(()) => Ok(Value::Null),
@@ -2026,8 +2038,8 @@ async fn finish_session(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     }
 }
 
-async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, session_id: &str, restart_data: Option<Value>, guard: &super::task_service::TaskRun) -> Result<(), String> {
-    let restart = Some((session_id, guard));
+async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, session_id: &str, restart_data: Option<Value>, owner: (&str, &super::task_service::TaskRun)) -> Result<(), String> {
+    let restart = Some(owner);
     // debugSession.ts `saveBeforeRestart`: `options.saveBeforeRestart ?? !options.parentSession`.
     let save_before_restart = on_workbench(this, cx, |workbench, _, _| {
         let session = workbench.debug.session(session_id)?;
