@@ -166,7 +166,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
         (workbench.run_task_for_debug(task.clone(), run.clone(), window, cx), cancelled)
     })?;
     let observed = run.clone();
-    let mut input_cancelled = run.cancellation().fuse();
+    let mut input_cancelled = run.cancelled.clone().fuse();
     let requires_terminal = task.execution.is_some();
     let mut done = async move {
         Ok(match wait {
@@ -274,15 +274,19 @@ fn find_debug_task(tasks: &[Task], reference: &Value, folder: Option<&Path>) -> 
         // TaskScope.Global has no folder. Older DTOs can carry a scope without the folder URI.
         scope => scope.as_u64() != Some(1) && task.workspace_folder.as_deref().is_some_and(in_folder) && !task.is_user(),
     });
-    let shared = |task: &&Task| task.from_workspace_file;
-    let user = |task: &&Task| task.is_user();
-    let scoped = |task: &&Task| task.provider.as_ref().is_some_and(|(path, _)| in_folder(path));
-    let unscoped = |task: &&Task| task.provider.is_none();
-    find_task_in(local, reference)
-        .or_else(|| find_task_in(tasks.iter().filter(shared).filter(scoped), reference))
-        .or_else(|| find_task_in(tasks.iter().filter(shared).filter(unscoped), reference))
-        .or_else(|| find_task_in(tasks.iter().filter(user).filter(scoped), reference))
-        .or_else(|| find_task_in(tasks.iter().filter(user).filter(unscoped), reference))
+    if let Some(task) = find_task_in(local, reference) { return Some(task); }
+    for user in [false, true] {
+        let shared = tasks.iter().filter(|task| if user { task.is_user() } else { task.from_workspace_file });
+        let preferred = shared.clone().filter(|task| task.provider.as_ref().is_some_and(|(path, _)| in_folder(path)));
+        if let Some(task) = find_task_in(preferred, reference).or_else(|| find_task_in(shared.clone().filter(|task| task.provider.is_none()), reference)) {
+            return Some(task);
+        }
+        // An explicitly shared alias may use its sole provider; never choose between sibling providers by order.
+        if let Some(task) = find_task_in(shared.clone(), reference) && find_task_in(shared.filter(|other| other.id != task.id), reference).is_none() {
+            return Some(task);
+        }
+    }
+    None
 }
 
 /// `!taskId`.
@@ -426,7 +430,8 @@ mod tests {
             }
             let both = super::super::task_service::merge_tasks(vec![shared.clone()], vec![alpha.clone(), bravo.clone()]);
             assert_eq!(scoped(&both), Some(both[1].id.clone()));
-            assert_eq!(scoped(&both[..1]), None, "a scoped override from another folder is not a fallback");
+            assert_eq!(scoped(&both[..1]), Some(both[0].id.clone()), "an explicitly shared alias can use its sole provider");
+            assert!(find_debug_task(&both, &reference, Some(Path::new("charlie"))).is_none(), "never guess between multiple remote providers");
         }
         let decision = |folder| task_error_choice_key("Missing build", &reference, Some(Path::new(folder)));
         assert_ne!(decision("alpha"), decision("bravo"));

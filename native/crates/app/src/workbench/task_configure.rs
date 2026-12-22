@@ -108,9 +108,11 @@ impl Workbench {
 
     /// `_configureTask`: a contributed task is customized, a tasks.json task opened at its entry.
     pub(super) fn configure_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
-        if is_contributed(&task) {
+        if task.configures && task.source.is_null() {
+            self.run_configure_tasks(window, cx);
+        } else if is_contributed(&task) {
             self.customize_task(&task, Map::new(), true, window, cx);
-        } else if !task.configures {
+        } else {
             self.open_task_entry(&task, window, cx);
         }
     }
@@ -235,12 +237,17 @@ impl Workbench {
     /// (written in ConfigurationTarget.USER), else the folder's.
     fn task_file(&self, task: &Task) -> Option<TasksFile> {
         let settings = self.settings.lock().unwrap();
-        if task.is_user() {
-            let path = settings.user_files().tasks.clone();
-            let config = settings.configuration.inspect("tasks", &Default::default()).user_local.value;
-            return Some(TasksFile { has_parse_errors: has_parse_errors(&path), path, config, target: Target::User, resource: None });
+        if task.is_user() || task.from_workspace_file {
+            let inspected = settings.configuration.inspect("tasks", &Default::default());
+            let (path, config, target) = if task.is_user() {
+                (settings.user_files().tasks.clone(), inspected.user_local.value, Target::User)
+            } else {
+                (self.workspace()?.file.clone()?, Some(inspected.workspace.value?), Target::Workspace)
+            };
+            return Some(TasksFile { has_parse_errors: has_parse_errors(&path), path, config, target, resource: None });
         }
-        let folder = task.workspace_folder.clone()?;
+        let folder = (!is_contributed(task)).then(|| crate::debug::configuration_folder(&task.source["scope"])).flatten()
+            .or_else(|| task.workspace_folder.clone())?;
         let inspected = settings.configuration.inspect("tasks", &config::configuration::Overrides { resource: Some(&folder), override_identifier: None });
         let config = inspected.workspace_folder.value.or(inspected.workspace.value);
         let path = match config {

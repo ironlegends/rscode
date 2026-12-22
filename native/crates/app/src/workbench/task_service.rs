@@ -166,8 +166,9 @@ pub(super) struct ActiveTask {
 impl ActiveTask {
     fn signal_debug_waiters(&mut self, inactive: Option<bool>) {
         for run in self.debug_waiters.drain(..).filter_map(|run| run.upgrade()) {
-            if let Some(waiter) = run.inactive_waiter.take() && let Some(inactive) = inactive {
-                let _ = waiter.send(inactive);
+            if let Some(waiter) = run.inactive_waiter.take() && let Some(inactive) = inactive && waiter.send(inactive).is_ok() && !inactive {
+                // A debug session just accepted this ready watch; pending starts no longer own it.
+                self.debug_owner = None;
             }
         }
     }
@@ -176,7 +177,7 @@ impl ActiveTask {
 /// The tasks actually launched by one debug prerequisite, distinct from existing tasks it only waits on.
 pub(super) struct DebugTaskRun {
     cancel: RefCell<Option<oneshot::Sender<()>>>,
-    cancelled: Shared<oneshot::Receiver<()>>,
+    pub(super) cancelled: Shared<oneshot::Receiver<()>>,
     observed: RefCell<Option<Weak<Cell<bool>>>>,
     inactive_waiter: RefCell<Option<oneshot::Sender<bool>>>,
 }
@@ -195,10 +196,6 @@ impl DebugTaskRun {
 
     pub(super) fn observed_terminal(&self) -> bool {
         self.observed.borrow().is_some()
-    }
-
-    pub(super) fn cancellation(&self) -> Shared<oneshot::Receiver<()>> {
-        self.cancelled.clone()
     }
 
     fn observe(self: &Rc<Self>, active: &mut ActiveTask) {
@@ -596,7 +593,7 @@ impl Workbench {
         };
         let inputs = self.task_inputs(&task);
         cx.spawn_in(window, async move |workbench, cx| {
-            let cancellation = debug.as_ref().map(|launch| launch.run.cancellation());
+            let cancellation = debug.as_ref().map(|launch| launch.run.cancelled.clone());
             let resolved = super::configuration_resolver::resolve_with_interaction(
                 &workbench, cx, &variables, "tasks", inputs.as_deref(), &Default::default(), cancellation.as_ref()
             ).await;
@@ -638,8 +635,8 @@ impl Workbench {
             if let Some(DebugTaskLaunch { run, root: true }) = &debug {
                 if active.busy {
                     run.observe(active);
-                } else if let Some(waiter) = run.inactive_waiter.take() {
-                    let _ = waiter.send(false);
+                } else if let Some(waiter) = run.inactive_waiter.take() && waiter.send(false).is_ok() {
+                    active.debug_owner = None;
                 }
             }
             if let Some(start_id) = start_id {
@@ -1047,6 +1044,7 @@ impl Workbench {
     pub(super) fn run_task_for_debug(&mut self, task: Task, run: Rc<DebugTaskRun>, window: &mut Window, cx: &mut Context<Self>) -> DebugTaskWait {
         if let Some(active) = self.tasks.active.iter_mut().find(|active| active.task.id == task.id) {
             if !active.busy {
+                active.debug_owner = None;
                 return DebugTaskWait::Idle;
             }
             let (sender, receiver) = oneshot::channel();
@@ -1211,6 +1209,27 @@ fn shell_command_line(execution: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_sync::{HostMessage, HostSync};
+    use std::sync::mpsc::{Receiver, channel};
+
+    fn with_task_host(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, &mut gpui::VisualTestContext, Receiver<HostMessage>) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (sender, host) = channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), HostSync::new(sender), cx));
+        (workbench, cx, host)
+    }
+
+    fn provider_request(cx: &mut gpui::VisualTestContext, host: &Receiver<HostMessage>, task: &str) -> (HostMessage, Value) {
+        cx.run_until_parked();
+        let mut messages: Vec<_> = host.try_iter().collect();
+        let start = messages.iter().find(|message| message.method == "$onWillStartTask" && message.args[0] == task).unwrap().args[1].clone();
+        for activation in messages.iter_mut().filter(|message| message.method == "$activateByEvent") {
+            activation.reply.take().unwrap().send(Ok(Value::Null)).unwrap();
+        }
+        cx.run_until_parked();
+        (messages.into_iter().chain(host.try_iter()).find(|message| message.method == "$provideTasks").unwrap(), start)
+    }
 
     #[test]
     fn wait_on_exit_follows_get_wait_on_exit_value() {
@@ -1291,10 +1310,7 @@ mod tests {
 
     #[gpui::test]
     fn cancelled_debug_prerequisite_never_starts_after_await(cx: &mut gpui::TestAppContext) {
-        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
-        let (sender, host) = std::sync::mpsc::channel();
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        let (workbench, cx, host) = with_task_host(cx);
         let cancelled = Rc::new(DebugTaskRun::default());
         let mut exit = workbench.update_in(cx, |workbench, window, cx| {
             workbench.tasks.providers.push((1, "gulp".into()));
@@ -1302,15 +1318,7 @@ mod tests {
             let DebugTaskWait::Exit(exit) = workbench.run_task_for_debug(task, cancelled.clone(), window, cx) else { panic!("foreground prerequisite") };
             exit
         });
-        cx.run_until_parked();
-        let mut messages: Vec<_> = host.try_iter().collect();
-        let accepted = messages.iter().find(|message| message.method == "$onWillStartTask").unwrap();
-        let start = accepted.args[1].clone();
-        for activation in messages.iter_mut().filter(|message| message.method == "$activateByEvent") {
-            activation.reply.take().unwrap().send(Ok(Value::Null)).unwrap();
-        }
-        cx.run_until_parked();
-        let pending = messages.into_iter().chain(host.try_iter()).find(|message| message.method == "$provideTasks").unwrap();
+        let (pending, start) = provider_request(cx, &host, "bravo");
         assert_eq!(exit.try_recv(), Ok(None));
         workbench.update_in(cx, |workbench, window, cx| workbench.cancel_debug_run(&cancelled, window, cx));
         pending.reply.unwrap().send(Ok(json!({ "tasks": [] }))).unwrap();
@@ -1367,6 +1375,21 @@ mod tests {
                 workbench.cancel_debug_run(last, window, cx);
                 assert!(!workbench.runs_task(terminal), "no debug start still needs this unadopted terminal");
             }
+            let (owner, borrower, dependency) = (Rc::new(DebugTaskRun::default()), Rc::new(DebugTaskRun::default()), Rc::new(DebugTaskRun::default()));
+            let watch = Task { id: "watch".into(), is_background: true, execution: Some(json!({ "customExecution": "customExecution" })),
+                problem_matchers: vec![json!({ "owner": "fixture", "pattern": { "regexp": "^(.*):(\\d+):(.*)$", "file": 1, "line": 2, "message": 3 },
+                    "background": { "beginsPattern": "^BEGIN$", "endsPattern": "^READY$" } })], ..Task::default() };
+            let _started = workbench.run_task_for_debug(watch.clone(), owner.clone(), window, cx);
+            let terminal = workbench.tasks.active[0].terminal;
+            workbench.task_output(terminal, "BEGIN\n", cx);
+            let DebugTaskWait::Inactive(mut ready, None) = workbench.run_task_for_debug(watch.clone(), borrower.clone(), window, cx) else { panic!("a busy watch") };
+            let _ended = workbench.run_task_with_cancel(watch, Some(DebugTaskLaunch { run: dependency.clone(), root: false }), window, cx);
+            workbench.cancel_debug_run(&owner, window, cx);
+            workbench.task_output(terminal, "READY\n", cx);
+            assert_eq!(ready.try_recv(), Ok(Some(false)), "the borrowing debug session can proceed");
+            workbench.cancel_debug_run(&dependency, window, cx);
+            assert!(workbench.runs_task(terminal), "the ready watch remains available to that session");
+            workbench.kill_terminal(terminal, window, cx);
         });
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1440,10 +1463,7 @@ mod tests {
 
     #[gpui::test]
     fn debug_cancel_stops_owned_dependencies_but_not_independent_or_borrowed_tasks(cx: &mut gpui::TestAppContext) {
-        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
-        let (sender, host) = std::sync::mpsc::channel();
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        let (workbench, cx, host) = with_task_host(cx);
         let parent = Task { id: "bravo".into(), execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
         let owned = Rc::new(DebugTaskRun::default());
         let mut exit = workbench.update_in(cx, |workbench, window, cx| {
@@ -1452,12 +1472,7 @@ mod tests {
             let DebugTaskWait::Exit(exit) = workbench.run_task_for_debug(with_dependency, owned.clone(), window, cx) else { panic!("pending foreground") };
             exit
         });
-        cx.run_until_parked();
-        for activation in host.try_iter().filter(|message| message.method == "$activateByEvent") {
-            activation.reply.unwrap().send(Ok(Value::Null)).unwrap();
-        }
-        cx.run_until_parked();
-        let provider = host.try_iter().find(|message| message.method == "$provideTasks").unwrap();
+        let (provider, _) = provider_request(cx, &host, "bravo");
         let dependency = json!({ "_id": "owned-prep", "name": "prepare", "definition": { "type": "gulp" },
             "source": { "label": "fixture" }, "execution": { "customExecution": "customExecution" } });
         provider.reply.unwrap().send(Ok(json!({ "tasks": [dependency] }))).unwrap();
@@ -1483,15 +1498,7 @@ mod tests {
             let DebugTaskWait::Exit(exit) = workbench.run_task_for_debug(task, waiting.clone(), window, cx) else { panic!("pending borrowed prerequisite") };
             exit
         });
-        cx.run_until_parked();
-        let mut messages: Vec<_> = host.try_iter().collect();
-        let start = messages.iter().find(|message| message.method == "$onWillStartTask" && message.args[0] == "waiting").unwrap().args[1].clone();
-        for activation in messages.iter_mut().filter(|message| message.method == "$activateByEvent") {
-            activation.reply.take().unwrap().send(Ok(Value::Null)).unwrap();
-        }
-        cx.run_until_parked();
-        // This provider can already be in the first batch when activation is cached.
-        let provider = messages.into_iter().chain(host.try_iter()).find(|message| message.method == "$provideTasks").unwrap();
+        let (provider, start) = provider_request(cx, &host, "waiting");
         provider.reply.unwrap().send(Ok(json!({ "tasks": [dependency] }))).unwrap();
         cx.run_until_parked();
         assert_eq!(exit.try_recv(), Ok(None));
@@ -1508,10 +1515,7 @@ mod tests {
     /// once it starts.
     #[gpui::test]
     fn a_task_terminated_before_it_started_stops_when_it_starts(cx: &mut gpui::TestAppContext) {
-        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
-        let (sender, host) = std::sync::mpsc::channel();
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        let (workbench, cx, host) = with_task_host(cx);
         let request = |method: &str, args: Vec<Value>| exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTask", method: method.into(), args };
         let terminated = workbench.update_in(cx, |workbench, window, cx| {
             workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
@@ -1710,10 +1714,7 @@ mod tests {
     /// `taskCommandsRegistered`, enabling the default `workbench.action.tasks.build` keybinding (`shift+cmd+b`).
     #[gpui::test]
     fn start_tasks_sets_task_commands_registered_and_resolves_build_keybinding(cx: &mut gpui::TestAppContext) {
-        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
-        let (sender, _host) = std::sync::mpsc::channel();
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        let (workbench, cx, _host) = with_task_host(cx);
         let resolver = crate::keybindings::Resolver::new(crate::keybindings::default_keybindings_in(crate::keybindings::Os::Macintosh, &[]), Vec::new());
         let chord = crate::keybindings::parse_keybinding("shift+cmd+b")[0];
         workbench.update_in(cx, |workbench, window, _| {
