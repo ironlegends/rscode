@@ -617,10 +617,10 @@ fn open_startup_windows(
     for (request, primary) in requests.by_ref() {
         match prepare_window(request, cx) {
             Err(error) => finish(Err(error), primary),
-            Ok((prepared, ui, ControlFlow::Break(theme))) => finish(open_prepared_window(prepared, ui, theme, cx), primary),
+            Ok((prepared, ui, ready @ ControlFlow::Break(_))) => finish(open_prepared_window(prepared, ui, ready, cx), primary),
             Ok((prepared, ui, ControlFlow::Continue(pending))) => {
                 wait_for_startup_theme(prepared, pending, cx, move |prepared, theme, cx| {
-                    finish(open_prepared_window(prepared, ui, theme, cx), primary);
+                    finish(open_prepared_window(prepared, ui, ControlFlow::Break(theme), cx), primary);
                     open_startup_windows(requests, cx, done);
                 });
                 return;
@@ -640,11 +640,11 @@ pub(crate) fn open_window_or_log(request: WindowRequest, cx: &mut App) {
 /// Ordinary opens still finish before the next command routes to their windows.
 pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
     let (prepared, ui, plan) = prepare_window(request, cx)?;
-    open_prepared_window(prepared, ui, workbench::themes::resolve_window_theme_inline(plan), cx)
+    open_prepared_window(prepared, ui, plan, cx)
 }
 
-/// windowsMainService.ts `openInBrowserWindow`: each real window starts with its own resolved theme.
-fn open_prepared_window(prepared: PreparedWindow, ui: Option<windows_state::UiState>, theme: theme::Theme, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
+/// windowsMainService.ts `openInBrowserWindow`: the real window can be routed to once constructed.
+fn open_prepared_window(prepared: PreparedWindow, ui: Option<windows_state::UiState>, plan: workbench::themes::ColorThemePlan, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
     let (mut options, minimized, simple_full_screen) = window_options(&prepared, ui, cx);
     // windowImpl.ts `setFullScreen`: restore the window first so GPUI does not open a native full-screen Space.
     let enters_simple_full_screen = match options.window_bounds {
@@ -661,7 +661,7 @@ fn open_prepared_window(prepared: PreparedWindow, ui: Option<windows_state::UiSt
         // Once per platform window, not per workbench: the callback has no entity to end with, and a window that
         // loads another workbench (`load_in_window`) keeps it.
         workbench::title_bar_style::refresh_on_decorations_change(window);
-        cx.new(|cx| build_workbench(prepared, theme, window, cx))
+        cx.new(|cx| build_workbench(prepared, plan, window, cx))
     })?;
     if minimized {
         window.update(cx, |_, window, _| window.minimize_window())?;
@@ -679,8 +679,7 @@ fn open_prepared_window(prepared: PreparedWindow, ui: Option<windows_state::UiSt
 #[cfg(not(test))]
 pub(crate) fn load_in_window(handle: gpui::AnyWindowHandle, request: WindowRequest, activate: bool, cx: &mut App) -> anyhow::Result<()> {
     let (prepared, _, plan) = prepare_window(request, cx)?;
-    let theme = workbench::themes::resolve_window_theme_inline(plan);
-    workbench::host::replace_workbench(handle, activate, cx, |window, cx| build_workbench(prepared, theme, window, cx))
+    workbench::host::replace_workbench(handle, activate, cx, |window, cx| build_workbench(prepared, plan, window, cx))
 }
 
 /// A window's request with what `prepare_window` read for it: everything its workbench starts from but the platform
@@ -936,7 +935,8 @@ fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>,
 
 /// The workbench of a window `prepare_window` read, in a new window (`open_window`) or in one that loads again
 /// (`load_in_window`).
-fn build_workbench(prepared: PreparedWindow, theme: theme::Theme, window: &mut Window, cx: &mut gpui::Context<Workbench>) -> Workbench {
+fn build_workbench(prepared: PreparedWindow, plan: workbench::themes::ColorThemePlan, window: &mut Window, cx: &mut gpui::Context<Workbench>) -> Workbench {
+    let (theme, alternates) = workbench::themes::admit_window_theme(plan);
     let PreparedWindow {
         workspace,
         files,
@@ -1121,6 +1121,9 @@ fn build_workbench(prepared: PreparedWindow, theme: theme::Theme, window: &mut W
             cx.update(|_, cx| cx.quit()).ok();
         })
         .detach();
+    }
+    if let Some(alternates) = alternates {
+        workbench.queue_automatic_color_restore(alternates, cx);
     }
     perf::mark("code/didStartWorkbench");
     workbench.restored_at = Some(std::time::Instant::now());

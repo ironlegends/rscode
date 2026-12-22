@@ -154,6 +154,17 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
     let release = |cx: &mut gpui::VisualTestContext, (revision, kind, entry, assets)| workbench.update(cx, |w, cx| {
         w.complete_automatic_color_restore(revision, kind, Some((entry, assets)), cx);
     });
+    workbench.update(cx, |w, cx| {
+        let (palette, alternates) = super::admit_window_theme(super::ControlFlow::Continue((ThemeKind::Dark, w.color_themes.iter().filter(|entry| entry.kind == ThemeKind::Dark).cloned().collect())));
+        assert!(palette.registry_fallback, "the ordinary window is usable before the unselected assets are read");
+        w.apply_color_theme(palette, cx);
+        w.queue_automatic_color_restore(alternates.unwrap(), cx);
+        assert!(w.theme.registry_fallback);
+    });
+    cx.run_until_parked();
+    assert_eq!(color(cx), "Fixture Dark", "ordinary opening still uses a healthy alternate");
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
+
     let pick = |cx: &mut gpui::VisualTestContext, query| {
         workbench.update_in(cx, |w, window, cx| drop(w.execute_command("workbench.action.selectTheme", Vec::new(), window, cx)));
         cx.simulate_input(query);

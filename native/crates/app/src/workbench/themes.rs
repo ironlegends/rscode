@@ -97,12 +97,11 @@ pub(crate) fn finish_alternate_color_theme(kind: ThemeKind, loaded: Option<Loade
     loaded.map(|(entry, data)| entry.build_from_assets(data)).unwrap_or_else(|| Theme::registry_defaults(kind))
 }
 
-/// Normal open/reload calls must deliver the window before another URL/CLI request can route to it.
-pub(crate) fn resolve_window_theme_inline(plan: ColorThemePlan) -> Theme {
+/// Admit an ordinary window without reading unselected contributions on the UI thread.
+pub(crate) fn admit_window_theme(plan: ColorThemePlan) -> (Theme, Option<PendingColorTheme>) {
     match plan {
-        ControlFlow::Break(theme) => theme,
-        ControlFlow::Continue((kind, candidates)) => candidates.into_iter().find_map(|entry| entry.load().ok())
-            .unwrap_or_else(|| Theme::registry_defaults(kind)),
+        ControlFlow::Break(theme) => (theme, None),
+        ControlFlow::Continue(alternates) => (Theme::registry_defaults(alternates.0), Some(alternates)),
     }
 }
 
@@ -498,10 +497,14 @@ impl Workbench {
             ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, cx),
             ControlFlow::Continue(alternates) => {
                 self.refresh_color_picker_snapshot();
-                self.automatic_color_restore.queued = Some(alternates);
-                self.start_automatic_color_restore(cx);
+                self.queue_automatic_color_restore(alternates, cx);
             }
         }
+    }
+
+    pub(crate) fn queue_automatic_color_restore(&mut self, alternates: PendingColorTheme, cx: &mut Context<Self>) {
+        self.automatic_color_restore.queued = Some(alternates);
+        self.start_automatic_color_restore(cx);
     }
 
     fn start_automatic_color_restore(&mut self, cx: &mut Context<Self>) {
