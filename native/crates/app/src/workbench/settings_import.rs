@@ -3,7 +3,7 @@
 //! installed again from Open VSX, and the ones Open VSX cannot give are copied from that editor's extensions folder.
 
 use exthost::extension_management::Job;
-use gpui::{Context, Window};
+use gpui::{AppContext, Context, Window};
 use serde_json::Value;
 
 use super::Workbench;
