@@ -142,6 +142,10 @@ impl Workbench {
     pub(super) fn refresh_extension_editors(&mut self) {
         let open: Vec<PathBuf> = self.editors.editors.iter().filter(|editor| editor.document().scheme == EXTENSION_EDITOR_SCHEME).map(|editor| editor.document().path.clone()).collect();
         self.extension_editors.retain(|editor| open.contains(&editor.path));
+        self.refresh_extension_changelogs();
+    }
+
+    pub(super) fn refresh_extension_changelogs(&mut self) {
         let installed = &self.extensions_viewlet.installed;
         for editor in &mut self.extension_editors {
             let local = installed.iter().find(|local| local.id.eq_ignore_ascii_case(&editor.id));
@@ -187,9 +191,6 @@ impl Workbench {
             let text = fetch.await;
             let _ = workbench.update(cx, |workbench, cx| {
                 let Some(editor) = workbench.extension_editors.iter_mut().find(|editor| editor.path == path) else { return };
-                if editor.tab == tab && workbench.editors.pane_editor().is_some_and(|pane| pane.document().is(EXTENSION_EDITOR_SCHEME, &path)) {
-                    workbench.text_selection.retain_extension_selection(None);
-                }
                 match tab {
                     Tab::Details => editor.readme = Some(text),
                     _ => editor.changelog = Some(text),
@@ -507,6 +508,7 @@ impl Workbench {
             navbar = navbar.child(
                 div()
                     .id(tab as usize)
+                    .when(tab == Tab::Changelog, |tab| tab.debug_selector(|| "extension-changelog-tab".into()))
                     .cursor_pointer()
                     .h_full()
                     .px(px(10.))
@@ -1090,6 +1092,30 @@ mod tests {
         });
         cx.run_until_parked();
         (workbench, cx)
+    }
+
+    #[gpui::test]
+    fn finishing_the_readme_preserves_an_unchanged_header_selection(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = show_long_description(cx, 1024.);
+        let start = cx.debug_bounds("extension-description").unwrap().origin + point(px(0.5), px(2.));
+        let end = start + point(px(85.), px(0.));
+        let none = gpui::Modifiers::none();
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(end, MouseButton::Left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+        let selected = workbench.read_with(cx, |workbench, _| workbench.text_selection.to_text());
+        assert!(!selected.is_empty());
+        workbench.update_in(cx, |workbench, window, cx| {
+            let editor = &mut workbench.extension_editors[0];
+            let path = editor.path.clone();
+            editor.readme = None;
+            workbench.load_extension_markdown(&path, Tab::Details, window, cx);
+        });
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert!(matches!(workbench.extension_editors[0].readme.as_ref(), Some(Ok(_))));
+            assert_eq!(workbench.text_selection.to_text(), selected);
+        });
     }
 
     #[gpui::test]

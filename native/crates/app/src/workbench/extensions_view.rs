@@ -627,6 +627,7 @@ impl Workbench {
         });
         self.commands.register("workbench.extensions.action.refreshExtension", |workbench, _, _, cx| {
             workbench.rescan_installed_extensions();
+            workbench.refresh_extension_changelogs();
             workbench.check_for_updates(cx);
             workbench.show_extensions_views(true, cx);
             Outcome::done()
