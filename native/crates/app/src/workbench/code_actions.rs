@@ -477,12 +477,7 @@ impl Workbench {
             if let Some(resolve) = resolve
                 && let Ok(Ok(resolved)) = resolve.await
             {
-                if !resolved["edit"].is_null() {
-                    action["edit"] = resolved["edit"].clone();
-                }
-                if !resolved["command"].is_null() {
-                    action["command"] = resolved["command"].clone();
-                }
+                merge_resolved_code_action(&mut action, resolved);
             }
             let applied = if let Some(guard) = &close {
                 workbench.update(cx, |w, cx| {
@@ -579,10 +574,8 @@ impl Workbench {
             });
             let mut actions: Vec<Value> = set.valid.iter().map(|item| item.action.clone()).collect();
             for (index, call) in resolving.unwrap_or_default() {
-                if let Ok(Ok(resolved)) = call.await
-                    && !resolved["edit"].is_null()
-                {
-                    actions[index]["edit"] = resolved["edit"].clone();
+                if let Ok(Ok(resolved)) = call.await {
+                    merge_resolved_code_action(&mut actions[index], resolved);
                 }
             }
             let _ = sender.send(Ok(Value::Array(actions)));
@@ -1376,6 +1369,15 @@ fn keybinding_for_action(bindings: &[(String, bool, String)], action: &Value) ->
         };
     }
     best.map(|binding| binding.2.clone())
+}
+
+/// mainThreadLanguageFeatures.ts: resolving independently supplies an edit and/or a command.
+fn merge_resolved_code_action(action: &mut Value, mut resolved: Value) {
+    for field in ["edit", "command"] {
+        if !resolved[field].is_null() {
+            action[field] = resolved[field].take();
+        }
+    }
 }
 
 mod on_save;
