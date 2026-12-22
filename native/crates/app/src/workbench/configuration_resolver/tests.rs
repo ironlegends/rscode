@@ -91,7 +91,7 @@ fn interactive_variables_ask_in_order_and_remember_the_last_values(cx: &mut Test
         let (config, inputs, commands, result) = (config.clone(), inputs.clone(), commands.clone(), result.clone());
         workbench.update_in(cx, |_, window, cx| {
             cx.spawn_in(window, async move |this, cx| {
-                let resolved = super::resolve_with_interaction(&this, cx, &config, "tasks", Some(&inputs), &commands).await;
+                let resolved = super::resolve_with_interaction(&this, cx, &config, "tasks", Some(&inputs), &commands, || false).await;
                 *result.borrow_mut() = Some(resolved);
             })
             .detach();
@@ -129,6 +129,37 @@ fn interactive_variables_ask_in_order_and_remember_the_last_values(cx: &mut Test
     let stored = workbench.read_with(cx, |workbench, _| workbench.workspace_storage.lock().unwrap().get("configResolveInputLru").map(str::to_owned));
     // The second run's pick moved its value to the newest end.
     assert_eq!(stored.as_deref(), Some(r#"[["tasks.name","typed"],["tasks.pick","b"]]"#));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn cancellation_does_not_submit_the_next_input_command(cx: &mut TestAppContext) {
+    use std::{cell::{Cell, RefCell}, rc::Rc};
+    let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("cancel-task-input-list", &[], cx);
+    let (finish, pending) = futures::channel::oneshot::channel();
+    let (reply, mut result) = futures::channel::oneshot::channel();
+    let first_started = Rc::new(Cell::new(false));
+    let cancelled = Rc::new(Cell::new(false));
+    workbench.update_in(cx, |workbench, window, cx| {
+        let pending = RefCell::new(Some(pending));
+        let first_started = first_started.clone();
+        workbench.commands.register("fixture.firstInput", move |_, _, _, _| {
+            first_started.set(true);
+            crate::commands::Outcome::Pending(pending.take().unwrap())
+        });
+        workbench.commands.register("fixture.nextInput", |_, _, _, _| crate::commands::Outcome::Ready(Ok(json!("not submitted"))));
+        let cancelled = cancelled.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let config = json!(["${command:fixture.firstInput}", "${command:fixture.nextInput}"]);
+            let _ = reply.send(super::resolve_with_interaction(&this, cx, &config, "tasks", None, &Default::default(), || cancelled.get()).await);
+        }).detach();
+    });
+    cx.run_until_parked();
+    assert!(first_started.get());
+    cancelled.set(true);
+    finish.send(Ok(json!("first completed normally"))).unwrap();
+    cx.run_until_parked();
+    assert_eq!(result.try_recv(), Ok(Some(Ok(None))));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

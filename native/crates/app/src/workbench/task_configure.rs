@@ -19,12 +19,16 @@ use crate::tasks::configuration::{CUSTOMIZED_TASK_TYPE, Task};
 use crate::workbench::editor_options::{INSERT_SPACES, TAB_SIZE};
 
 impl Workbench {
-    /// `_trust`: in an untrusted workspace the workspace trust request comes first; `run` only once trusted.
-    pub(super) fn with_task_trust(&mut self, window: &mut Window, cx: &mut Context<Self>, run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> Outcome + 'static) -> Outcome {
+    /// `_trust`: a workspace's task inputs and commands are only admitted if the workspace is trusted.
+    pub(super) fn request_task_trust(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         if self.workspace_trust.is_trusted() {
-            return run(self, window, cx);
+            return Outcome::Ready(Ok(json!(true)));
         }
-        let answer = match self.request_workspace_trust(&json!({ "message": crate::nls::localize_key(Some("vs/workbench/contrib/tasks/browser/abstractTaskService#TaskService.requestTrust"), "Listing and running tasks requires that some of the files in this workspace be executed as code.") }), window, cx) {
+        self.request_workspace_trust(&json!({ "message": crate::nls::localize_key(Some("vs/workbench/contrib/tasks/browser/abstractTaskService#TaskService.requestTrust"), "Listing and running tasks requires that some of the files in this workspace be executed as code.") }), window, cx)
+    }
+
+    pub(super) fn with_task_trust(&mut self, window: &mut Window, cx: &mut Context<Self>, run: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> Outcome + 'static) -> Outcome {
+        let answer = match self.request_task_trust(window, cx) {
             Outcome::Ready(Ok(Value::Bool(true))) => return run(self, window, cx),
             Outcome::Ready(_) => return Outcome::done(),
             Outcome::Pending(answer) => answer,

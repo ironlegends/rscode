@@ -150,7 +150,7 @@ async fn prepare_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
         });
     };
     // `ITaskService.run` asks for workspace trust first and, refused, resolves with no summary.
-    let trust = on_workbench(this, cx, |workbench, window, cx| workbench.with_task_trust(window, cx, |_, _, _| Outcome::Ready(Ok(json!(true)))))?;
+    let trust = on_workbench(this, cx, |workbench, window, cx| workbench.request_task_trust(window, cx))?;
     let trusted = match trust {
         Outcome::Ready(answer) => answer == Ok(json!(true)),
         Outcome::Pending(answer) => answer.await == Ok(Ok(json!(true))),
