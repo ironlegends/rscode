@@ -197,6 +197,10 @@ impl DebugTaskRun {
         self.observed.borrow().is_some()
     }
 
+    pub(super) fn cancellation(&self) -> Shared<oneshot::Receiver<()>> {
+        self.cancelled.clone()
+    }
+
     fn observe(self: &Rc<Self>, active: &mut ActiveTask) {
         self.observed.replace(Some(Rc::downgrade(&active.started)));
         if self.inactive_waiter.borrow().is_some() {
@@ -601,13 +605,17 @@ impl Workbench {
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
                 Ok(Some(resolved)) if !aborted => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), start_id, reply, debug, window, cx),
                 outcome => {
-                    if !aborted && let Err(message) = outcome {
+                    let cancelled = aborted || if let Some(launch) = debug.as_ref().filter(|_| matches!(&outcome, Ok(None))) {
+                        workbench.cancel_debug_run(&launch.run, window, cx);
+                        true
+                    } else { false };
+                    if !cancelled && let Err(message) = outcome {
                         workbench.notify_error(message);
                     }
                     if let Some(start_id) = start_id {
                         workbench.host.send("ExtHostTask", "$OnDidEndTask", vec![json!({ "id": task.id, "task": task.to_dto() }), json!(start_id)]);
                     }
-                    let _ = reply.send((!aborted).then_some(0));
+                    let _ = reply.send((!cancelled).then_some(0));
                 }
             });
         })

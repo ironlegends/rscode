@@ -166,6 +166,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
         (workbench.run_task_for_debug(task.clone(), run.clone(), window, cx), cancelled)
     })?;
     let observed = run.clone();
+    let mut input_cancelled = run.cancellation().fuse();
     let requires_terminal = task.execution.is_some();
     let mut done = async move {
         Ok(match wait {
@@ -221,6 +222,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     };
     let result = loop {
         select_biased! {
+            _ = input_cancelled => break Ok(Some(CANCELLED)),
             summary = done => break summary,
             _ = cancelled => {
                 terminate(this, cx, false)?;
@@ -443,11 +445,14 @@ mod tests {
     fn a_background_pre_launch_task_reports_dependency_failure_before_start(cx: &mut TestAppContext) {
         let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("debug-background-dependency", &[], cx);
         std::fs::create_dir(dir.join(".vscode")).unwrap();
-        std::fs::write(dir.join(".vscode/tasks.json"), r#"{ "version": "2.0.0", "tasks": [
+        std::fs::write(dir.join(".vscode/tasks.json"), r#"{ "version": "2.0.0",
+          "inputs": [{ "id": "confirm", "type": "promptString", "description": "Choose a value" }],
+          "tasks": [
             { "label": "prepare", "type": "shell", "command": "${workspaceFolder:missing}" },
             { "label": "watch", "type": "shell", "command": "unused", "isBackground": true, "dependsOn": "prepare" },
             { "label": "ready", "dependsOn": [] },
-            { "label": "compound", "isBackground": true, "dependsOn": "ready" }
+            { "label": "compound", "isBackground": true, "dependsOn": "ready" },
+            { "label": "ask", "type": "shell", "command": "${input:confirm}", "isBackground": true }
         ] }"#).unwrap();
         let workspace = config::workspace::Workspace::folder(dir.clone());
         let (result, mut received) = oneshot::channel();
@@ -458,13 +463,21 @@ mod tests {
             cx.spawn_in(window, async move |workbench, cx| {
                 let failed = run_task(&workbench, cx, &json!("watch"), Some(&folder)).await;
                 let compound = run_task(&workbench, cx, &json!("compound"), Some(&folder)).await;
-                let _ = result.send((failed, compound));
+                let cancelled = run_task(&workbench, cx, &json!("ask"), Some(&folder)).await;
+                let _ = result.send((failed, compound, cancelled));
             }).detach();
         });
         cx.run_until_parked();
-        let (failed, compound) = received.try_recv().unwrap().expect("no background wait for a terminal that never starts");
+        assert_eq!(received.try_recv(), Ok(None));
+        assert!(workbench.read_with(cx, |workbench, _| {
+            workbench.quick_inputs.find_id(|owner| matches!(owner, crate::main_thread_quick_open::Owner::Debug(_))).is_some()
+        }), "the actual task input is shown");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        let (failed, compound, cancelled) = received.try_recv().unwrap().expect("no background wait for a terminal that never starts");
         assert_eq!(failed, Err("The preLaunchTask 'watch' terminated.".into()));
         assert_eq!(compound, Ok(Some(TaskSummary { exit_code: Some(0), cancelled: false })));
+        assert_eq!(cancelled, Ok(Some(CANCELLED)), "Escape cancels; it is not a launch failure");
         assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
         std::fs::remove_dir_all(dir).unwrap();
     }
