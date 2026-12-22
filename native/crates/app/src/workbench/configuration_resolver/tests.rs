@@ -87,18 +87,18 @@ fn interactive_variables_ask_in_order_and_remember_the_last_values(cx: &mut Test
     let config = json!(["${input:pick}", "${command:soFar}", "${input:name}", "${input:cmd}"]);
     let commands = json!({ "soFar": "test.soFar" }).as_object().unwrap().clone();
     let result = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let run = |cx: &mut gpui::VisualTestContext| {
+    let run = |cx: &mut gpui::VisualTestContext, cancellation: Option<super::InteractionCancellation>| {
         let (config, inputs, commands, result) = (config.clone(), inputs.clone(), commands.clone(), result.clone());
         workbench.update_in(cx, |_, window, cx| {
             cx.spawn_in(window, async move |this, cx| {
-                let resolved = super::resolve_with_interaction(&this, cx, &config, "tasks", Some(&inputs), &commands).await;
+                let resolved = super::resolve_with_interaction(&this, cx, &config, "tasks", Some(&inputs), &commands, cancellation.as_ref()).await;
                 *result.borrow_mut() = Some(resolved);
             })
             .detach();
         });
     };
 
-    run(cx);
+    run(cx, None);
     cx.run_until_parked();
     let picks = workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().rows.iter().map(|row| (row.item.label.clone(), row.item.description.clone())).collect::<Vec<_>>());
     assert_eq!(picks, [("Bee: b".to_owned(), Some("(Default)".to_owned())), ("a".to_owned(), None)]);
@@ -115,7 +115,7 @@ fn interactive_variables_ask_in_order_and_remember_the_last_values(cx: &mut Test
     assert_eq!(resolved, [("${input:pick}", "b"), ("${command:soFar}", "after b"), ("${input:name}", "typed"), ("${input:cmd}", "z")]);
 
     // The next run offers the last typed value; a cancelled prompt cancels the whole flow.
-    run(cx);
+    run(cx, None);
     accept_quick_input(&workbench, cx);
     let value = workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().unwrap().input_box.value.clone());
     assert_eq!(value, "typed");
@@ -129,6 +129,16 @@ fn interactive_variables_ask_in_order_and_remember_the_last_values(cx: &mut Test
     let stored = workbench.read_with(cx, |workbench, _| workbench.workspace_storage.lock().unwrap().get("configResolveInputLru").map(str::to_owned));
     // The second run's pick moved its value to the newest end.
     assert_eq!(stored.as_deref(), Some(r#"[["tasks.name","typed"],["tasks.pick","b"]]"#));
+
+    use futures::FutureExt as _;
+    let (cancel, pending) = futures::channel::oneshot::channel();
+    run(cx, Some(pending.shared()));
+    cx.run_until_parked();
+    let own = workbench.read_with(cx, |workbench, _| workbench.quick_inputs.current().expect("the task's input").id);
+    cancel.send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(result.borrow_mut().take(), Some(Ok(None)));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.quick_inputs.get(own).is_none()), "only the cancelled resolver's prompt is closed");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

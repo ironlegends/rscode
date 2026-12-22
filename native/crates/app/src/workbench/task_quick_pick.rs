@@ -1005,18 +1005,23 @@ mod tests {
         let alpha = dir.join("alpha");
         let bravo = dir.join("bravo");
         let user = dir.join("User");
-        let config = |label: &str, target: &str| json!({ "version": "2.0.0", "tasks": [{
-            "type": "fixture", "label": label, "target": target, "problemMatcher": []
-        }] }).to_string();
-        let (local, profile) = (config("Local compile", "compile"), config("Profile compile", "profile"));
-        for folder in [&alpha, &bravo] {
+        let config = |label: &str, target: &str, input: &str| json!({ "version": "2.0.0",
+            "inputs": [{ "id": "variant", "type": "promptString", "description": input }],
+            "tasks": [{ "type": "fixture", "label": label, "target": target, "problemMatcher": [] }]
+        }).to_string();
+        let profile = config("Profile compile", "profile", "profile");
+        let folder_tasks = [&alpha, &bravo].map(|folder| config("Local compile", "compile", folder.file_name().unwrap().to_str().unwrap()));
+        for (folder, local) in [&alpha, &bravo].into_iter().zip(&folder_tasks) {
             std::fs::create_dir_all(folder.join(".vscode")).unwrap();
-            std::fs::write(folder.join(".vscode/tasks.json"), &local).unwrap();
+            std::fs::write(folder.join(".vscode/tasks.json"), local).unwrap();
         }
         std::fs::create_dir(&user).unwrap();
         let user_tasks = user.join("tasks.json");
         std::fs::write(&user_tasks, &profile).unwrap();
-        std::fs::write(&workspace_file, r#"{ "folders": [{ "path": "alpha" }, { "path": "bravo" }] }"#).unwrap();
+        std::fs::write(&workspace_file, json!({
+            "folders": [{ "path": "alpha" }, { "path": "bravo" }],
+            "tasks": serde_json::from_str::<Value>(&config("Workspace compile", "workspace", "workspace")).unwrap(),
+        }).to_string()).unwrap();
         let workspace = config::workspace::Workspace::from_file(workspace_file);
         let contribution = json!({ "taskDefinitions": [{
             "type": "fixture", "required": ["target"], "properties": { "target": { "type": "string" } }
@@ -1034,11 +1039,15 @@ mod tests {
             workbench.folder = Some(crate::explorer::FileTree::new(workspace, workbench.settings.clone()));
             workbench.tasks = service();
             let merge = |workbench: &mut Workbench| super::super::task_service::merge_tasks(workbench.configured_tasks(), vec![
-                provider(&alpha, "compile"), provider(&bravo, "compile"), provider(&bravo, "profile"),
+                provider(&alpha, "compile"), provider(&bravo, "compile"), provider(&bravo, "profile"), provider(&bravo, "workspace"),
             ]);
             let tasks = merge(workbench);
-            assert_eq!(tasks.len(), 3);
+            assert_eq!(tasks.len(), 4);
             assert!(tasks[2].is_user());
+            for (task, scope) in tasks.iter().zip(["alpha", "bravo", "profile", "workspace"]) {
+                assert_eq!(workbench.task_inputs(task).unwrap()[0]["description"], scope);
+                assert_eq!(task.workspace_folder.as_deref(), Some(alpha.as_path()), "input scope does not change the execution cwd");
+            }
             workbench.run_picked_task(tasks[0].clone(), window, cx);
             workbench.run_picked_task(tasks[2].clone(), window, cx);
 
@@ -1051,7 +1060,7 @@ mod tests {
             let id = workbench.quick_inputs.find_id(|owner| matches!(owner, Owner::Tasks(_))).unwrap();
             let Some(Owner::Tasks(picker)) = workbench.quick_inputs.owner(id) else { unreachable!() };
             let picks: Vec<_> = picker.picks.iter().filter_map(|pick| if let TaskPick::Task(task) = pick { Some(task) } else { None }).collect();
-            assert_eq!(picks.len(), 3, "two recent configured tasks and only the Bravo local configuration remain");
+            assert_eq!(picks.len(), 4, "two recent configured tasks plus Bravo-local and the independent workspace task");
             assert_eq!(picks[2].workspace_folder.as_deref(), Some(bravo.as_path()));
             let restored = picks[0].clone();
             assert!(restored.is_user());
@@ -1082,7 +1091,7 @@ mod tests {
         assert!(workbench.read_with(cx, |workbench, _| {
             workbench.quick_inputs.find_id(|owner| matches!(owner, Owner::Tasks(picker) if picker.action == PickAction::Configure)).is_some()
         }), "a legacy unscoped recent task requires explicit selection, never a folder override");
-        for folder in [&alpha, &bravo] {
+        for (folder, local) in [&alpha, &bravo].into_iter().zip(folder_tasks) {
             assert_eq!(std::fs::read_to_string(folder.join(".vscode/tasks.json")).unwrap(), local);
         }
         assert_eq!(std::fs::read_to_string(user_tasks).unwrap(), profile);
