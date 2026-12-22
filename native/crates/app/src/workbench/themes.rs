@@ -481,6 +481,7 @@ impl Workbench {
         match plan.resolve(&self.color_themes) {
             ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, cx),
             ControlFlow::Continue(alternates) => {
+                self.refresh_color_picker_snapshot();
                 self.automatic_color_restore.queued = Some(alternates);
                 self.start_automatic_color_restore(cx);
             }
