@@ -63,6 +63,7 @@ fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
 }
 
 fn fallback_workbench<'a>(cx: &'a mut TestAppContext, dir: &Path, saved: &str, themes: Value) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext) {
+    cx.executor().allow_parking(); // Theme asset reads wake GPUI from the blocking I/O pool.
     let root = Path::new(env!("VSCODE_SRC"));
     let mut ext = scan_extension(&root.join("extensions/theme-defaults"), true).unwrap();
     Arc::make_mut(&mut ext.description)["contributes"]["themes"] = themes;
@@ -167,7 +168,6 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
 
 #[gpui::test]
 fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     use super::ThemeKind;
     let dir = std::env::temp_dir().join(crate::test_name());
     std::fs::create_dir_all(&dir).unwrap();
