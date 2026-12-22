@@ -166,20 +166,22 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
         (workbench.run_task_for_debug(task.clone(), run.clone(), window, cx), cancelled)
     })?;
     let observed = run.clone();
+    let requires_terminal = task.execution.is_some();
     let mut done = async move {
         Ok(match wait {
             DebugTaskWait::Idle => None,
             DebugTaskWait::Exit(ended) => Some(TaskSummary { exit_code: ended.await.ok().flatten(), cancelled: false }),
             DebugTaskWait::Inactive(inactive, ended) => {
-                let failed_before_start = async move {
+                let finished_without_terminal = async move {
                     if let Some(ended) = ended {
-                        let _ = ended.await;
+                        let exit = ended.await;
                         if !observed.observed_terminal() {
-                            return;
+                            // A dependency-only compound legitimately finishes without a terminal.
+                            return !requires_terminal && exit == Ok(Some(0));
                         }
                     }
                     // Once a terminal was observed, keep the watch task's existing readiness rules.
-                    std::future::pending::<()>().await;
+                    std::future::pending::<bool>().await
                 };
                 let inactive = async move {
                     match inactive.await {
@@ -189,9 +191,10 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
                         Err(_) => std::future::pending().await,
                     }
                 };
-                match futures::future::select(std::pin::pin!(inactive), std::pin::pin!(failed_before_start)).await {
+                match futures::future::select(std::pin::pin!(inactive), std::pin::pin!(finished_without_terminal)).await {
                     futures::future::Either::Left((summary, _)) => summary,
-                    futures::future::Either::Right(_) => return Err(crate::nls::localize_args(
+                    futures::future::Either::Right((true, _)) => Some(TaskSummary { exit_code: Some(0), cancelled: false }),
+                    futures::future::Either::Right((false, _)) => return Err(crate::nls::localize_args(
                         "vs/workbench/contrib/debug/browser/debugTaskRunner#preLaunchTaskTerminated",
                         "The preLaunchTask '{0}' terminated.", &[&task_label(task_id)]
                     )),
@@ -442,7 +445,9 @@ mod tests {
         std::fs::create_dir(dir.join(".vscode")).unwrap();
         std::fs::write(dir.join(".vscode/tasks.json"), r#"{ "version": "2.0.0", "tasks": [
             { "label": "prepare", "type": "shell", "command": "${workspaceFolder:missing}" },
-            { "label": "watch", "type": "shell", "command": "unused", "isBackground": true, "dependsOn": "prepare" }
+            { "label": "watch", "type": "shell", "command": "unused", "isBackground": true, "dependsOn": "prepare" },
+            { "label": "ready", "dependsOn": [] },
+            { "label": "compound", "isBackground": true, "dependsOn": "ready" }
         ] }"#).unwrap();
         let workspace = config::workspace::Workspace::folder(dir.clone());
         let (result, mut received) = oneshot::channel();
@@ -451,11 +456,15 @@ mod tests {
             workbench.folder = Some(crate::explorer::FileTree::new(workspace, workbench.settings.clone()));
             let folder = dir.clone();
             cx.spawn_in(window, async move |workbench, cx| {
-                let _ = result.send(run_task(&workbench, cx, &json!("watch"), Some(&folder)).await);
+                let failed = run_task(&workbench, cx, &json!("watch"), Some(&folder)).await;
+                let compound = run_task(&workbench, cx, &json!("compound"), Some(&folder)).await;
+                let _ = result.send((failed, compound));
             }).detach();
         });
         cx.run_until_parked();
-        assert_eq!(received.try_recv(), Ok(Some(Err("The preLaunchTask 'watch' terminated.".into()))));
+        let (failed, compound) = received.try_recv().unwrap().expect("no background wait for a terminal that never starts");
+        assert_eq!(failed, Err("The preLaunchTask 'watch' terminated.".into()));
+        assert_eq!(compound, Ok(Some(TaskSummary { exit_code: Some(0), cancelled: false })));
         assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
         std::fs::remove_dir_all(dir).unwrap();
     }
