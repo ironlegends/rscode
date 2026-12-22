@@ -416,9 +416,11 @@ impl Workbench {
             Some(_) => return Outcome::done(),
             None => active.focus,
         };
-        let Some(cell) = model.cells.get(index) else { return Outcome::done() };
+        let interactive = self.host.notebooks.interactives.iter().find(|interactive| interactive.notebook == key);
+        let cells = &model.cells[..model.cells.len().saturating_sub(usize::from(interactive.is_some_and(|interactive| interactive.repl)))];
+        let Some(cell) = cells.get(index) else { return Outcome::done() };
         let (handle, kind) = (cell.handle, cell.kind);
-        let next = model.cells.get(index + 1).map(|cell| cell.handle);
+        let next = cells.get(index + 1).map(|cell| cell.handle);
         let adding = insert || next.is_none();
         let editor = adding && (!insert || self.editor_focus.is_focused(window));
         if kind == MARKUP && self.notebook_views.views.get_mut(&tab).is_some_and(|view| view.editing.remove(&handle)) {
@@ -426,7 +428,7 @@ impl Workbench {
         }
         let next = match adding {
             false => next,
-            true if self.host.notebooks.interactives.iter().any(|interactive| interactive.notebook == key) => None,
+            true if interactive.is_some() => None,
             true => self.insert_notebook_cell(&key, handle, kind, false, false, cx),
         };
         if let Some(next) = next {

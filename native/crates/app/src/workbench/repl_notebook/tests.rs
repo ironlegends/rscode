@@ -88,6 +88,8 @@ fn a_notebook_shown_as_repl_executes_its_last_cell(cx: &mut TestAppContext) {
     run(&workbench, "notebook.cell.edit", Vec::new(), cx);
     run(&workbench, "type", vec![json!({ "text": "x" })], cx);
     assert_eq!(sources(&workbench, cx)[1], "1+1", "history cells are read-only");
+    run(&workbench, "notebook.cell.executeAndSelectBelow", Vec::new(), cx);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.host.notebooks.editors[0].focus), 1, "Shift+Enter on the last history cell never selects the input");
 
     let (dirty, badge) = workbench.read_with(cx, |workbench, _| (workbench.tab_shows_dirty(workbench.editors.active_index().unwrap()), workbench.dirty_working_copy_count()));
     assert!(dirty, "the tab shows its notebook's dirty state");
