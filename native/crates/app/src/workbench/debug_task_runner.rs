@@ -415,11 +415,18 @@ mod tests {
         assert_eq!(merged[0].workspace_folder.as_deref(), Some(Path::new("alpha")), "choosing Bravo does not change the default execution folder");
         let mut global = dto.clone();
         global["source"]["scope"] = json!(1);
+        global["execution"]["commandLine"] = json!("echo global");
         let global = Task::from_dto(&global, None, Some(Path::new("alpha"))).unwrap();
-        let aliases = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo"), configure("bravo")], vec![global]);
-        assert_eq!(aliases.len(), 2, "one entry per authored ID");
-        assert_eq!(scoped(&aliases).as_deref(), Some("bravo"), "one folderless contribution can have two authored aliases");
-        assert_eq!(find_debug_task(&aliases, &reference, Some(Path::new("alpha"))).unwrap().id, "alpha");
+        for providers in [vec![global.clone()], vec![global.clone(), provided.clone()], vec![provided.clone(), global.clone()]] {
+            let scoped_bravo = providers.len() == 2;
+            let aliases = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo"), configure("bravo")], providers);
+            assert_eq!(aliases.len(), 2, "one entry per authored ID");
+            for (folder, expected) in [("alpha", &global), ("bravo", if scoped_bravo { &provided } else { &global })] {
+                let selected = find_debug_task(&aliases, &reference, Some(Path::new(folder))).unwrap();
+                assert_eq!(selected.id, folder);
+                assert_eq!(selected.execution, expected.execution);
+            }
+        }
         let mut alpha_dto = dto.clone();
         alpha_dto["source"]["scope"]["path"] = json!("alpha");
         let alpha = Task::from_dto(&alpha_dto, None, Some(Path::new("alpha"))).unwrap();

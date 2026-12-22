@@ -1169,15 +1169,19 @@ pub(super) fn find_task_in<'a>(mut tasks: impl Iterator<Item = &'a Task> + Clone
 pub(super) fn merge_tasks(configured: Vec<Task>, provided: Vec<Task>) -> Vec<Task> {
     let mut result: Vec<Task> = Vec::new();
     for task in provided {
-        let start = result.len();
+        let mut matched = false;
         for configuration in configured.iter().filter(|configuration| configuration.configures_task(&task)) {
-            // A folderless provider can serve distinct authored aliases, but never two entries for one wire ID.
-            if !result[start..].iter().any(|alias| alias.id == configuration.id) {
-                result.push(task.customize(configuration));
+            matched = true;
+            let id = task.configuration_id(configuration);
+            // A scoped contribution wins its authored alias over a folderless fallback, in either provider order.
+            match result.iter_mut().find(|alias| alias.id == id) {
+                Some(alias) if alias.provider.is_none() && task.provider.is_some() => *alias = task.customize(configuration),
+                None => result.push(task.customize(configuration)),
+                _ => {}
             }
             if task.provider.is_some() { break; }
         }
-        if result.len() == start { result.push(task); }
+        if !matched { result.push(task); }
     }
     result.extend(configured.into_iter().filter(|task| !task.configures));
     result
