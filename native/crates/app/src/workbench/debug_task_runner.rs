@@ -522,6 +522,14 @@ mod tests {
             workbench.commands.register("fixture.next", |_, _, _, _| panic!("Stop admitted another input command"));
         });
         let before = workbench.read_with(cx, |workbench, _| workbench.terminal_view.instances.len());
+        let drain_host = || {
+            for m in host.try_iter() {
+                assert!(m.method != "$startDASession" && !(m.method == "$sendDAMessage" && m.args[1]["command"] == "restart"));
+                if m.proxy == "ExtHostExtensionService" && m.method == "$activateByEvent" {
+                    m.reply.unwrap().send(Ok(Value::Null)).unwrap();
+                }
+            }
+        };
         let mut release = Some(release);
         for (round, (native_restart, stop)) in [(false, "delay"), (false, "active"), (false, "all"), (false, "child"), (true, "parent"), (true, "active"), (true, "other")].into_iter().enumerate() {
             let mut result = workbench.update_in(cx, |workbench, window, cx| {
@@ -546,8 +554,10 @@ mod tests {
                 cx.run_until_parked();
             }
             if stop != "delay" {
+                drain_host();
+                cx.run_until_parked();
                 workbench.update_in(cx, |workbench, window, cx| {
-                    let input = workbench.quick_inputs.current().expect("real task input");
+                    let input = workbench.quick_inputs.current().unwrap_or_else(|| panic!("no task input: native={native_restart}, stop={stop}"));
                     let id = input.id;
                     assert_eq!(input.prompt.as_deref(), Some("Build word"));
                     let target = match stop { "all" => None, "parent" => Some("active"), id => Some(id) };
@@ -564,7 +574,7 @@ mod tests {
                 cx.run_until_parked();
             }
             assert_eq!(result.try_recv(), Ok(Some(Ok(Value::Null))));
-            assert!(!host.try_iter().any(|m| m.method == "$startDASession" || (m.method == "$sendDAMessage" && m.args[1]["command"] == "restart")));
+            drain_host();
             assert_eq!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.instances.len()), before);
         }
         std::fs::remove_dir_all(dir).unwrap();
