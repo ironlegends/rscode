@@ -70,7 +70,7 @@ pub struct WelcomePage {
 /// The step media webview and what it shows.
 struct MediaWebview {
     step: String,
-    theme: String,
+    theme: (String, ThemeKind),
     webview: Webview,
     /// The `checked-on` expressions of a markdown media and the ones last posted as holding.
     checked_on: Vec<String>,
@@ -1375,7 +1375,7 @@ impl Workbench {
             return;
         };
         let covered = self.webview_covered();
-        let theme = self.theme.settings_id.clone();
+        let theme = (self.theme.settings_id.clone(), self.theme.kind);
         if let Some(shown) = &mut self.welcome.media
             && shown.step == step
             && shown.theme == theme

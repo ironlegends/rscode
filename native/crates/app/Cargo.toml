@@ -132,6 +132,7 @@ regex = "1"
 serde_json.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 zed_extensions = { path = "../zed_extensions", features = ["test-support"] }
 exthost = { path = "../exthost", features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

@@ -327,7 +327,7 @@ impl Workbench {
 
     fn preview_picker_theme(&mut self, theme_type: ThemeType, id: &str, original_color: Option<Arc<Theme>>, cx: &mut Context<Self>) {
         if let Some(theme) = original_color {
-            if self.color_theme_matches(&theme) || (theme.source.is_some() && !self.color_themes.iter().find(|entry| entry.settings_id == id).is_some_and(|entry| entry.contributed(&theme))) { return; }
+            if self.color_theme_matches(&theme) || !self.color_theme_available(&theme) { return; }
             let mut theme = Arc::unwrap_or_clone(theme);
             theme.set_extension_colors(&self.extensions);
             self.apply_color_theme(theme, cx);
@@ -482,7 +482,7 @@ impl Workbench {
         let result = plan.resolve(&self.color_themes, mode);
         let applied = result.is_break();
         match result {
-            ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, cx),
+            ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, mode != ThemeRestore::Preference, cx),
             ControlFlow::Continue(alternates) => {
                 // Discard an earlier queued hover, not the cancellation snapshot of the still-visible preview.
                 if let Some(picker) = Self::active_color_picker(&mut self.quick_inputs) {
@@ -519,16 +519,16 @@ impl Workbench {
     }
 
     fn apply_or_hold_automatic_color_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        if Self::active_color_picker(&mut self.quick_inputs).is_some() {
+        if Self::active_color_picker(&mut self.quick_inputs).is_some() && self.color_theme_available(&self.theme) {
             self.automatic_color_restore.ready = Some(theme);
         } else {
-            self.finish_color_theme_restore(theme, cx);
+            self.finish_color_theme_restore(theme, true, cx);
         }
     }
 
-    fn finish_color_theme_restore(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        // A registry refresh can replace the assets behind an unchanged settings ID.
-        self.apply_color_theme(theme, cx);
+    fn finish_color_theme_restore(&mut self, theme: Theme, reload: bool, cx: &mut Context<Self>) {
+        // A registry refresh can replace assets behind an unchanged ID; an inactive preference cannot.
+        if reload || !self.color_theme_matches(&theme) { self.apply_color_theme(theme, cx); }
         if let Some(picker) = Self::active_color_picker(&mut self.quick_inputs) {
             picker.current.clone_from(&self.theme.settings_id);
             picker.original_color = Some(Arc::new(self.theme.clone()));
@@ -616,6 +616,10 @@ impl Workbench {
         drop(settings);
         self.automatic_color_restore.supersede();
         true
+    }
+
+    fn color_theme_available(&self, theme: &Theme) -> bool {
+        theme.source.is_none() || self.color_themes.iter().find(|entry| entry.settings_id == theme.settings_id).is_some_and(|entry| entry.contributed(theme))
     }
 
     fn color_theme_matches(&self, theme: &Theme) -> bool {
