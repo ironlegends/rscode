@@ -243,9 +243,13 @@ fn adding_a_folder_enters_an_untitled_workspace_in_the_same_window(cx: &mut Test
         workbench.close_custom_dialog(0, cx);
     });
     cx.run_until_parked();
+    #[cfg(debug_assertions)]
+    assert!(cx.debug_bounds("notification-toasts").is_none());
     cx.simulate_new_path_selection(|_| Some(user_data.join("User/settings.json/saved.code-workspace")));
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1, "a failed workspace save must not close the window");
+    #[cfg(debug_assertions)]
+    assert!(cx.debug_bounds("notification-toasts").is_some(), "the write error must be drawn");
     assert_eq!(Workspace::open(untitled.clone()).folders.len(), 2);
     assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().any(|item| item.severity == crate::notifications::Severity::Error)));
     assert_ne!(workbench.read_with(cx, |workbench, _| workbench.setting("window.confirmSaveUntitledWorkspace")), json!(false));

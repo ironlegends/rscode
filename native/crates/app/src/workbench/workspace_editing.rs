@@ -593,6 +593,7 @@ pub(super) async fn save_untitled_before_shutdown(workbench: &WeakEntity<Workben
                 let Ok(true) = workbench.update(cx, |workbench, cx| {
                     if let Err(error) = workbench.save_workspace_file_as(&untitled, target, cx) {
                         workbench.notify_error(error.to_string());
+                        cx.notify();
                         return false;
                     }
                     let entry = crate::recently_opened::entry(crate::recently_opened::Kind::Workspace, target, None);
