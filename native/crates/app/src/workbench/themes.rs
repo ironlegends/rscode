@@ -2,6 +2,7 @@
 //! `SelectColorThemeCommandId`, `SelectFileIconThemeCommandId` and `InstalledThemesPicker`) and `setColorTheme` and
 //! `setFileIconTheme` of workbenchThemeService.ts.
 
+use std::ops::ControlFlow;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
@@ -80,10 +81,14 @@ pub fn color_theme_setting_id(settings: &Settings, host: HostColorScheme) -> &'s
 pub(crate) fn resolve_configured_color_theme(
     themes: &[ColorThemeEntry], settings: &Settings, host: HostColorScheme,
 ) -> Theme {
-    let plan = ConfiguredColorTheme::snapshot(settings, host);
-    plan.named(themes).or_else(|| plan.alternates(themes).find_map(|entry| entry.load().ok()))
-        .unwrap_or_else(|| Theme::registry_defaults(plan.kind))
+    match ConfiguredColorTheme::snapshot(settings, host).resolve(themes) {
+        ControlFlow::Break(theme) => theme,
+        ControlFlow::Continue((kind, candidates)) => candidates.into_iter().find_map(|entry| entry.load().ok())
+            .unwrap_or_else(|| Theme::registry_defaults(kind)),
+    }
 }
+
+type PendingColorTheme = (ThemeKind, Vec<ColorThemeEntry>);
 
 struct ConfiguredColorTheme {
     configured: Option<Value>,
@@ -106,6 +111,19 @@ impl ConfiguredColorTheme {
         Self { configured, default, kind }
     }
 
+    /// A resolved palette stops here. Otherwise the caller owns the ordered, still-unread alternates.
+    fn resolve(self, themes: &[ColorThemeEntry]) -> ControlFlow<Theme, PendingColorTheme> {
+        if let Some(theme) = self.named(themes) {
+            return ControlFlow::Break(theme);
+        }
+        let candidates: Vec<_> = self.alternates(themes).cloned().collect();
+        if candidates.is_empty() {
+            ControlFlow::Break(Theme::registry_defaults(self.kind))
+        } else {
+            ControlFlow::Continue((self.kind, candidates))
+        }
+    }
+
     fn named(&self, themes: &[ColorThemeEntry]) -> Option<Theme> {
         [self.configured.as_ref().and_then(Value::as_str), self.default.as_deref()].into_iter().flatten().find_map(|id| {
             themes.iter().find(|entry| entry.settings_id == id).and_then(|entry| entry.load().ok())
@@ -124,7 +142,7 @@ impl ConfiguredColorTheme {
 pub(super) struct AutomaticColorRestore {
     revision: u64,
     running: Option<Arc<AtomicBool>>,
-    queued: Option<(ThemeKind, Vec<ColorThemeEntry>)>,
+    queued: Option<PendingColorTheme>,
     ready: Option<Theme>,
 }
 
@@ -460,16 +478,13 @@ impl Workbench {
     pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) {
         self.automatic_color_restore.supersede();
         let plan = ConfiguredColorTheme::snapshot(&self.settings.lock().unwrap(), self.host_colors);
-        if let Some(theme) = plan.named(&self.color_themes) {
-            return self.finish_color_theme_restore(theme, cx);
+        match plan.resolve(&self.color_themes) {
+            ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, cx),
+            ControlFlow::Continue(alternates) => {
+                self.automatic_color_restore.queued = Some(alternates);
+                self.start_automatic_color_restore(cx);
+            }
         }
-        let candidates: Vec<_> = plan.alternates(&self.color_themes).cloned().collect();
-        if candidates.is_empty() {
-            return self.finish_color_theme_restore(Theme::registry_defaults(plan.kind), cx);
-        }
-        self.refresh_color_picker_snapshot();
-        self.automatic_color_restore.queued = Some((plan.kind, candidates));
-        self.start_automatic_color_restore(cx);
     }
 
     fn start_automatic_color_restore(&mut self, cx: &mut Context<Self>) {

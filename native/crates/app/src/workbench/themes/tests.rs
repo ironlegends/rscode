@@ -13,6 +13,30 @@ use crate::languages::Languages;
 use crate::theme::{color_themes, load_theme};
 use crate::workbench::Workbench;
 
+#[test]
+fn initial_theme_plan_defers_ordered_alternates_only_when_needed() {
+    use super::{ConfiguredColorTheme, ControlFlow, HostColorScheme, ThemeKind};
+    let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
+    let defaults = scan_extension(&folder, true).unwrap();
+    let mut extension = defaults.clone();
+    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
+        { "id": "Shared ID", "uiTheme": "vs", "path": "themes/light_plus.json" },
+        { "id": "Shared ID", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
+        { "id": "Broken Dark", "uiTheme": "vs-dark", "path": "themes/rscode-test-missing.json" },
+        { "id": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" }
+    ]);
+    let dir = std::env::temp_dir().join(format!("rscode-initial-color-plan-{}", std::process::id()));
+    let settings = Settings::load(Registry::with_extensions(&[]), dir, None);
+    let plan = || ConfiguredColorTheme::snapshot(&settings, HostColorScheme { dark: true, high_contrast: false });
+    let available = color_themes(&[extension]).unwrap();
+    let ControlFlow::Continue((kind, entries)) = plan().resolve(&available) else { panic!("alternates must remain unread in the plan") };
+    assert_eq!(kind, ThemeKind::Dark);
+    assert_eq!(entries.iter().map(|entry| entry.settings_id.as_str()).collect::<Vec<_>>(), ["Broken Dark", "Fixture Dark"]);
+    assert!(matches!(plan().resolve(&available[..2]), ControlFlow::Break(theme) if theme.registry_fallback));
+    let builtins = color_themes(&[defaults]).unwrap();
+    assert!(matches!(plan().resolve(&builtins), ControlFlow::Break(theme) if !theme.registry_fallback));
+}
+
 #[gpui::test]
 fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut TestAppContext) {
     use super::{HostColorScheme, SettingTarget, ThemeKind};
