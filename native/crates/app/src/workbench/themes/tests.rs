@@ -35,6 +35,10 @@ fn initial_theme_plan_defers_ordered_alternates_only_when_needed() {
     assert!(matches!(plan().resolve(&available[..2]), ControlFlow::Break(theme) if theme.registry_fallback));
     let builtins = color_themes(&[defaults]).unwrap();
     assert!(matches!(plan().resolve(&builtins), ControlFlow::Break(theme) if !theme.registry_fallback));
+    let live = ConfiguredColorTheme { configured: Some(json!("unavailable")), ..plan() };
+    let ControlFlow::Continue((_, candidates)) = live.resolve_live(&builtins) else { panic!("an unselected default must be queued, not read on the live UI thread") };
+    assert_eq!(candidates[0].settings_id, "Dark 2026");
+    assert_eq!(candidates.iter().filter(|entry| entry.settings_id == "Dark 2026").count(), 1);
 }
 
 #[gpui::test]
@@ -92,11 +96,15 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     assert_eq!(color(cx), (ThemeKind::Dark, "Fixture Dark".into(), false));
 
     preview(cx, "workbench.action.selectTheme", "Fixture Light");
-    workbench.update_in(cx, |w, _, cx| {
+    // Dispatch the hide in the same foreground turn, before the worker can publish its result.
+    workbench.update_in(cx, |w, window, cx| {
         w.host_colors.dark = false;
         w.restore_color_theme(cx);
+        let picker = w.quick_inputs.current().unwrap().id;
+        w.color_theme_picker_event(picker, crate::quick_input::Event::Hide, window, cx);
+        assert_eq!(w.theme.settings_id, "Fixture Dark", "an unapplied fallback must not take over the cancellation snapshot");
     });
-    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
     assert_eq!(color(cx), light);
     assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), saved);
 

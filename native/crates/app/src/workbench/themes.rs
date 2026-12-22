@@ -128,10 +128,25 @@ impl ConfiguredColorTheme {
 
     /// A resolved palette stops here. Otherwise the caller owns the ordered, still-unread alternates.
     pub(crate) fn resolve(self, themes: &[ColorThemeEntry]) -> ColorThemePlan {
-        if let Some(theme) = self.named(themes) {
-            return ControlFlow::Break(theme);
+        match self.named(themes).into_iter().flatten().find_map(|entry| entry.load().ok()) {
+            Some(theme) => ControlFlow::Break(theme),
+            None => self.pending(themes, None),
         }
-        let candidates: Vec<_> = self.alternates(themes).cloned().collect();
+    }
+
+    /// Only the explicitly configured theme is read inline by live restore. The worker tries its default first.
+    fn resolve_live(self, themes: &[ColorThemeEntry]) -> ColorThemePlan {
+        let [configured, default] = self.named(themes);
+        match configured.and_then(|entry| entry.load().ok()) {
+            Some(theme) => ControlFlow::Break(theme),
+            None => self.pending(themes, default),
+        }
+    }
+
+    fn pending(&self, themes: &[ColorThemeEntry], default: Option<&ColorThemeEntry>) -> ColorThemePlan {
+        let candidates: Vec<_> = default.into_iter().chain(self.alternates(themes).filter(|entry| {
+            default.is_none_or(|default| entry.settings_id != default.settings_id)
+        })).cloned().collect();
         if candidates.is_empty() {
             ControlFlow::Break(Theme::registry_defaults(self.kind))
         } else {
@@ -139,9 +154,9 @@ impl ConfiguredColorTheme {
         }
     }
 
-    fn named(&self, themes: &[ColorThemeEntry]) -> Option<Theme> {
-        [self.configured.as_ref().and_then(Value::as_str), self.default.as_deref()].into_iter().flatten().find_map(|id| {
-            themes.iter().find(|entry| entry.settings_id == id).and_then(|entry| entry.load().ok())
+    fn named<'a>(&self, themes: &'a [ColorThemeEntry]) -> [Option<&'a ColorThemeEntry>; 2] {
+        [self.configured.as_ref().and_then(Value::as_str), self.default.as_deref()].map(|id| {
+            id.and_then(|id| themes.iter().find(|entry| entry.settings_id == id))
         })
     }
 
@@ -493,10 +508,16 @@ impl Workbench {
     pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) {
         self.automatic_color_restore.supersede();
         let plan = ConfiguredColorTheme::snapshot(&self.settings.lock().unwrap(), self.host_colors);
-        match plan.resolve(&self.color_themes) {
+        match plan.resolve_live(&self.color_themes) {
             ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, cx),
             ControlFlow::Continue(alternates) => {
-                self.refresh_color_picker_snapshot();
+                // Discard an earlier queued hover, not the cancellation snapshot of the still-visible preview.
+                if let Some(id) = self.quick_inputs.current().map(|input| input.id)
+                    && let Some(Owner::ColorThemes(picker)) = self.quick_inputs.owner_mut(id)
+                    && picker.theme_type == ThemeType::Color
+                {
+                    picker.preview = None;
+                }
                 self.queue_automatic_color_restore(alternates, cx);
             }
         }
@@ -541,7 +562,7 @@ impl Workbench {
     }
 
     fn refresh_color_picker_snapshot(&mut self) {
-        // A live host/configuration change supersedes a picker snapshot and any queued preview.
+        // An applied live change supersedes a picker snapshot and any queued preview.
         if let Some(id) = self.quick_inputs.current().map(|input| input.id)
             && let Some(Owner::ColorThemes(picker)) = self.quick_inputs.owner_mut(id)
             && picker.theme_type == ThemeType::Color
