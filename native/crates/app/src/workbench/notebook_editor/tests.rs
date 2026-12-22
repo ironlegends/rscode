@@ -925,11 +925,16 @@ fn renderer_messages_wait_for_the_renderer_activation(cx: &mut TestAppContext) {
 /// notebook (`MarshalledId.NotebookActionContext`) and the kernel status shows it until it ends.
 #[gpui::test]
 fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
-    let (workbench, cx, _) = workbench_with_cells(json!([{ "cellKind": 2, "language": "python", "source": "a", "outputs": [], "metadata": {} }]), cx);
+    let (workbench, cx, host) = workbench_with_cells(json!([{ "cellKind": 2, "language": "python", "source": "a", "outputs": [], "metadata": {} }]), cx);
+    let kernel = |id: &str| json!({ "id": id, "notebookType": "jupyter-notebook", "supportedLanguages": ["python"] });
     let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let (sender, receiver) = futures::channel::oneshot::channel();
     let receiver = std::cell::RefCell::new(Some(receiver));
     workbench.update(cx, |workbench, _| {
+        let notebooks = &mut workbench.host.notebooks;
+        notebooks.kernels.add(1, &kernel("pub/old"));
+        notebooks.kernels.select(Some("pub/old"), "jupyter-notebook", &notebooks.models[0].uri);
+        notebooks.kernels.remove(1); // Its historical binding outlives the registration.
         let description = json!({
             "enabledApiProposals": ["notebookKernelSource"],
             "contributes": { "commands": [{ "command": "pub.connect", "title": "Connect to a Server" }], "menus": { "notebook/kernelSource": [{ "command": "pub.connect", "when": "notebookType == 'jupyter-notebook'" }] } }
@@ -943,8 +948,7 @@ fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
     });
     let context = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window));
     assert_eq!(context["notebookKernelSourceCount"], json!(1));
-    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_notebook.selectKernel", Vec::new(), window, cx)));
-    cx.run_until_parked();
+    run(&workbench, "notebook.cell.execute", cx);
     let rows = workbench.read_with(cx, |workbench, _| {
         let input = workbench.quick_inputs.current().unwrap();
         input.order.iter().map(|row| input.rows[*row].item.label.clone()).collect::<Vec<_>>()
@@ -956,9 +960,11 @@ fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
     assert_eq!(*ran.borrow(), [vec![json!({ "uri": uri, "$mid": 14 })]]);
     let running = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notebook_views.running_sources.values().cloned().collect::<Vec<_>>());
     assert_eq!(running(cx), ["Connect to a Server"]);
+    workbench.update(cx, |w, _| w.host.notebooks.kernels.add(2, &kernel("pub/new")));
     sender.send(Ok(json!(null))).unwrap();
     cx.run_until_parked();
     assert_eq!(running(cx), Vec::<String>::new());
+    assert_eq!(host.try_iter().find(|m| m.method == "$executeCells").expect("the source supplied a new kernel").args, [json!(2), uri, json!([0])]);
 }
 
 /// notebookKernelQuickPickStrategy.ts `KernelPickerMRUStrategy`: with no kernel the sources picker recommends

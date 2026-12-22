@@ -138,10 +138,18 @@ impl Workbench {
         });
         self.commands.register("_notebook.selectKernel", |workbench, args, window, cx| {
             let context = args.first().unwrap_or(&Value::Null);
-            match context["id"].is_string() && context["extension"].is_string() {
-                true => Outcome::Ready(Ok(json!(workbench.select_kernel(context, cx)))),
-                false => workbench.show_kernel_picker(false, window, cx),
+            if context["id"].is_string() && context["extension"].is_string() {
+                return Outcome::Ready(Ok(json!(workbench.select_kernel(context, cx))));
             }
+            let picked = workbench.show_kernel_picker(false, window, cx);
+            let Outcome::Pending(picked) = picked else { return picked };
+            let (sender, receiver) = oneshot::channel();
+            cx.spawn(async move |_, _| {
+                // The public command returns success, never the internal ID of an explicit selection.
+                let result = picked.await.unwrap_or(Ok(Value::Bool(false)));
+                let _ = sender.send(result.map(|v| if v.is_string() { Value::Bool(true) } else { v }));
+            }).detach();
+            Outcome::Pending(receiver)
         });
         self.register_kernel_picker_commands();
         self.commands.register("notebook.execute", |workbench, args, window, cx| {
@@ -992,7 +1000,7 @@ impl Workbench {
             return true;
         }
         let Some(kernel_id) = all.iter().find(|kernel| kernel.id.eq_ignore_ascii_case(&wanted)).map(|kernel| kernel.id.clone()) else { return false };
-        self.select_picked_kernel(&view_type, &uri, &kernel_id, cx)
+        self.select_picked_kernel(&view_type, &uri, &kernel_id, cx).is_string()
     }
 
     /// notebookExecutionServiceImpl.ts `executeNotebookCells`: each cell without an execution gets one, the
@@ -1020,7 +1028,12 @@ impl Workbench {
                 Outcome::Pending(result) => result.await.ok().and_then(Result::ok),
             };
             let Ok(outcome) = workbench.update(cx, |workbench, cx| {
-                let kernel = if matches!(picked, Some(Value::Bool(true))) { workbench.host.notebooks.kernels.resolve_after_pick(&view_type, &key).cloned() } else { None };
+                let kernels = &workbench.host.notebooks.kernels;
+                let kernel = match picked {
+                    Some(Value::String(id)) => kernels.matching(&view_type, &key).1.filter(|kernel| kernel.id == id),
+                    Some(Value::Bool(true)) => kernels.resolve(&view_type, &key), // A source action may supply a sole kernel without binding it.
+                    _ => None,
+                }.cloned();
                 workbench.run_cells_on_kernel(&key, started, kernel, cx)
             }) else { return };
             let _ = sender.send(match outcome {
