@@ -115,16 +115,47 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
     cx.run_until_parked();
     assert_eq!(color(cx), "Fixture Dark");
     assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
-    workbench.update(cx, |w, cx| {
+    let hold = |cx: &mut gpui::VisualTestContext| workbench.update(cx, |w, cx| {
         w.apply_color_theme(crate::theme::Theme::registry_defaults(ThemeKind::Dark), cx);
-        w.restore_color_theme(cx);
-        w.set_color_theme("Fixture Light", SettingTarget::Auto, cx);
+        w.automatic_color_restore.supersede();
+        w.automatic_color_restore.queued = Some((ThemeKind::Dark, vec![w.color_themes[0].clone()]));
+        let (revision, kind, mut candidates, _) = w.automatic_color_restore.take_next().unwrap();
+        let entry = candidates.pop().unwrap();
+        let assets = entry.read_assets().unwrap();
+        (revision, kind, entry, assets)
     });
-    let chosen = std::fs::read(&settings_path).unwrap();
+    let release = |cx: &mut gpui::VisualTestContext, (revision, kind, entry, assets)| workbench.update(cx, |w, cx| {
+        w.complete_automatic_color_restore(revision, kind, Some((entry, assets)), cx);
+    });
+    let pick_light = |cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |w, window, cx| drop(w.execute_command("workbench.action.selectTheme", Vec::new(), window, cx)));
+        cx.simulate_input("Fixture Light");
+    };
+    for result_before_hover in [false, true] {
+        let mut held = Some(hold(cx));
+        pick_light(cx);
+        if result_before_hover {
+            release(cx, held.take().unwrap());
+            assert_eq!(color(cx), "__registry-defaults", "do not apply the worker result while the picker is active");
+        }
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(color(cx), "Fixture Light", "worker completion does not drop the hover debounce");
+        cx.simulate_keystrokes("escape");
+        if let Some(held) = held {
+            assert_eq!(color(cx), "__registry-defaults", "restore the snapshot while the read is pending");
+            release(cx, held);
+        }
+        assert_eq!(color(cx), "Fixture Dark", "Escape does not discard the automatic result");
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
+    }
+    let ready = hold(cx);
+    pick_light(cx);
+    release(cx, ready);
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(color(cx), "Fixture Light");
-    assert_eq!(std::fs::read(&settings_path).unwrap(), chosen);
-    assert_eq!(serde_json::from_slice::<Value>(&chosen).unwrap()["workbench.colorTheme"], json!("Fixture Light"));
+    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&settings_path).unwrap()).unwrap()["workbench.colorTheme"], json!("Fixture Light"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

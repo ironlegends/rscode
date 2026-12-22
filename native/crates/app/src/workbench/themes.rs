@@ -2,7 +2,7 @@
 //! `SelectColorThemeCommandId`, `SelectFileIconThemeCommandId` and `InstalledThemesPicker`) and `setColorTheme` and
 //! `setFileIconTheme` of workbenchThemeService.ts.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use gpui::{Context, Task, Window};
@@ -16,7 +16,7 @@ use crate::commands::Outcome;
 use crate::main_thread_quick_open::Owner;
 use crate::nls::{localize_args, localize_key};
 use crate::quick_input::{Button, Entry, Event, Item, Kind, QuickInput};
-use crate::theme::{ColorThemeEntry, Theme, ThemeKind};
+use crate::theme::{ColorThemeEntry, ParsedColorThemeAssets, Theme, ThemeKind};
 
 const COLOR_THEME_SETTING: &str = "workbench.colorTheme";
 const ICON_THEME_SETTING: &str = "workbench.iconTheme";
@@ -123,26 +123,42 @@ impl ConfiguredColorTheme {
 #[derive(Default)]
 pub(super) struct AutomaticColorRestore {
     revision: u64,
-    running: bool,
+    running: Option<Arc<AtomicBool>>,
     queued: Option<(ThemeKind, Vec<ColorThemeEntry>)>,
+    ready: Option<Theme>,
 }
 
 impl AutomaticColorRestore {
     fn supersede(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.queued = None;
+        self.ready = None;
+        self.stop_reading();
     }
 
-    fn take_next(&mut self) -> Option<(u64, ThemeKind, Vec<ColorThemeEntry>)> {
-        if self.running { return None; }
+    fn stop_reading(&self) {
+        if let Some(stop) = &self.running {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn take_next(&mut self) -> Option<(u64, ThemeKind, Vec<ColorThemeEntry>, Arc<AtomicBool>)> {
+        if self.running.is_some() { return None; }
         let (kind, candidates) = self.queued.take()?;
-        self.running = true;
-        Some((self.revision, kind, candidates))
+        let stop = Arc::new(AtomicBool::new(false));
+        self.running = Some(stop.clone());
+        Some((self.revision, kind, candidates, stop))
     }
 
     fn finished(&mut self, revision: u64) -> bool {
-        self.running = false;
+        self.running = None;
         self.revision == revision
+    }
+}
+
+impl Drop for AutomaticColorRestore {
+    fn drop(&mut self) {
+        self.stop_reading();
     }
 }
 
@@ -286,7 +302,6 @@ impl Workbench {
     fn preview_picker_theme(&mut self, theme_type: ThemeType, id: &str, original_color: Option<Arc<Theme>>, cx: &mut Context<Self>) {
         if let Some(theme) = original_color {
             if self.color_theme_matches(&theme) { return; }
-            self.automatic_color_restore.supersede();
             let mut theme = Arc::unwrap_or_clone(theme);
             theme.set_extension_colors(&self.extensions);
             self.apply_color_theme(theme, cx);
@@ -414,7 +429,11 @@ impl Workbench {
                 let restore = (!picker.completed).then(|| (picker.current.clone(), picker.original_color.clone()));
                 self.quick_inputs.remove(id);
                 if let Some((theme, original_color)) = restore {
-                    self.preview_picker_theme(theme_type, &theme, original_color, cx);
+                    if theme_type == ThemeType::Color && let Some(ready) = self.automatic_color_restore.ready.take() {
+                        self.apply_or_hold_automatic_color_theme(ready, cx);
+                    } else {
+                        self.preview_picker_theme(theme_type, &theme, original_color, cx);
+                    }
                 }
             }
             Event::ChangeValue(_) | Event::ChangeSelection(_) | Event::Custom => {}
@@ -453,20 +472,32 @@ impl Workbench {
     }
 
     fn start_automatic_color_restore(&mut self, cx: &mut Context<Self>) {
-        let Some((revision, kind, candidates)) = self.automatic_color_restore.take_next() else { return };
+        let Some((revision, kind, candidates, stop)) = self.automatic_color_restore.take_next() else { return };
         let read = cx.background_executor().spawn(async move {
-            candidates.into_iter().find_map(|entry| entry.read_assets().ok().map(|data| (entry, data)))
+            candidates.into_iter().take_while(|_| !stop.load(Ordering::Relaxed))
+                .find_map(|entry| entry.read_assets().ok().map(|data| (entry, data)))
         });
         cx.spawn(async move |workbench, cx| {
             let resolved = read.await;
-            let _ = workbench.update(cx, |w, cx| {
-                if w.automatic_color_restore.finished(revision) {
-                    let theme = resolved.map(|(entry, data)| entry.build_from_assets(data)).unwrap_or_else(|| Theme::registry_defaults(kind));
-                    w.finish_color_theme_restore(theme, cx);
-                }
-                w.start_automatic_color_restore(cx);
-            });
+            let _ = workbench.update(cx, |w, cx| w.complete_automatic_color_restore(revision, kind, resolved, cx));
         }).detach();
+    }
+
+    fn complete_automatic_color_restore(&mut self, revision: u64, kind: ThemeKind, resolved: Option<(ColorThemeEntry, ParsedColorThemeAssets)>, cx: &mut Context<Self>) {
+        if self.automatic_color_restore.finished(revision) {
+            let theme = resolved.map(|(entry, data)| entry.build_from_assets(data)).unwrap_or_else(|| Theme::registry_defaults(kind));
+            self.apply_or_hold_automatic_color_theme(theme, cx);
+        }
+        self.start_automatic_color_restore(cx);
+    }
+
+    fn apply_or_hold_automatic_color_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        let picker = self.quick_inputs.current().and_then(|input| self.quick_inputs.owner(input.id));
+        if matches!(picker, Some(Owner::ColorThemes(picker)) if picker.theme_type == ThemeType::Color) {
+            self.automatic_color_restore.ready = Some(theme);
+        } else {
+            self.finish_color_theme_restore(theme, cx);
+        }
     }
 
     fn finish_color_theme_restore(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -523,6 +554,9 @@ impl Workbench {
     /// `workbench.colorTheme` unless previewing (`ThemeConfiguration.writeConfiguration`). A theme that fails to
     /// load leaves the current one, as the picker's error path does.
     pub fn set_color_theme(&mut self, settings_id: &str, target: SettingTarget, cx: &mut Context<Self>) {
+        if target == SettingTarget::Auto {
+            self.automatic_color_restore.supersede();
+        }
         if self.theme.registry_fallback || self.theme.settings_id != settings_id {
             let Some(entry) = self.color_themes.iter().find(|entry| entry.settings_id == settings_id) else { return };
             let theme = match entry.load() {
@@ -532,10 +566,7 @@ impl Workbench {
                     return;
                 }
             };
-            self.automatic_color_restore.supersede();
             self.apply_color_theme(theme, cx);
-        } else if target == SettingTarget::Auto {
-            self.automatic_color_restore.supersede();
         }
         if target == SettingTarget::Preview {
             return;
