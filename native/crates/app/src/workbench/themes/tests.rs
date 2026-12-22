@@ -126,7 +126,7 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
         w.set_color_theme("Fixture Dark", SettingTarget::Preview, cx);
         let previous = w.theme.color("editor.background");
         std::fs::write(&dark, r##"{ "colors": { "editor.background": "#334455" } }"##).unwrap();
-        w.restore_color_theme(cx);
+        assert!(w.restore_color_theme(cx), "new assets applied synchronously despite the unchanged ID");
         assert_ne!(w.theme.color("editor.background"), previous, "same-ID asset refresh");
     });
     preview(cx, "workbench.action.selectTheme", "Fixture Light");
@@ -172,7 +172,7 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
     ]));
     let color = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.theme.settings_id.clone());
     workbench.update(cx, |w, cx| {
-        w.restore_color_theme(cx);
+        assert!(!w.restore_color_theme(cx), "optional read has not applied a palette");
         assert!(w.theme.registry_fallback, "the UI callback finishes before the alternate is applied");
     });
     finish_read(&workbench, cx);

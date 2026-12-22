@@ -463,11 +463,13 @@ impl Workbench {
         self.restyle_webviews();
     }
 
-    /// `restoreColorTheme`: applies the theme the settings name for the host scheme, without writing it back.
-    pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) {
+    /// `restoreColorTheme`: true if the current palette was updated now, false if the read is pending.
+    pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) -> bool {
         self.automatic_color_restore.supersede();
         let plan = ConfiguredColorTheme::snapshot(&self.settings.lock().unwrap(), self.host_colors);
-        match plan.resolve(&self.color_themes, false) {
+        let result = plan.resolve(&self.color_themes, false);
+        let applied = result.is_break();
+        match result {
             ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, cx),
             ControlFlow::Continue(alternates) => {
                 // Discard an earlier queued hover, not the cancellation snapshot of the still-visible preview.
@@ -477,6 +479,7 @@ impl Workbench {
                 self.queue_automatic_color_restore(alternates, cx);
             }
         }
+        applied
     }
 
     pub(crate) fn queue_automatic_color_restore(&mut self, alternates: PendingColorTheme, cx: &mut Context<Self>) {
