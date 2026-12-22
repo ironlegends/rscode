@@ -627,7 +627,7 @@ pub fn theme_data(theme: &Theme, theme_label: &str, editor: &Value, underline_li
         ThemeKind::HighContrastDark => ("vscode-high-contrast", "__hc-black"),
         ThemeKind::HighContrastLight => ("vscode-high-contrast-light", "__hc-light"),
     };
-    let (theme_id, theme_label) = if theme.registry_fallback { (unloaded_id, "") } else { (theme.settings_id.as_str(), theme_label) };
+    let (theme_id, theme_label) = if theme.source.is_none() { (unloaded_id, "") } else { (theme.settings_id.as_str(), theme_label) };
     json!({ "styles": styles, "activeTheme": active_theme, "themeId": theme_id, "themeLabel": theme_label, "reduceMotion": reduce_motion, "screenReader": false })
 }
 

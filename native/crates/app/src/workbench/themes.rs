@@ -158,12 +158,15 @@ pub(super) struct AutomaticColorRestore {
     running: Option<Arc<AtomicBool>>,
     queued: Option<PendingColorTheme>,
     ready: Option<Theme>,
+    // A confirmed, unchanged selection can still receive fresh assets for that ID, not a fallback.
+    confirmed: Option<String>,
 }
 
 impl AutomaticColorRestore {
     fn supersede(&mut self) {
         self.queued = None;
         self.ready = None;
+        self.confirmed = None;
         self.stop_reading();
     }
 
@@ -324,7 +327,7 @@ impl Workbench {
 
     fn preview_picker_theme(&mut self, theme_type: ThemeType, id: &str, original_color: Option<Arc<Theme>>, cx: &mut Context<Self>) {
         if let Some(theme) = original_color {
-            if self.color_theme_matches(&theme) || (!theme.registry_fallback && !self.color_themes.iter().any(|entry| entry.settings_id == id)) { return; }
+            if self.color_theme_matches(&theme) || (theme.source.is_some() && !self.color_themes.iter().find(|entry| entry.settings_id == id).is_some_and(|entry| entry.contributed(&theme))) { return; }
             let mut theme = Arc::unwrap_or_clone(theme);
             theme.set_extension_colors(&self.extensions);
             self.apply_color_theme(theme, cx);
@@ -507,7 +510,8 @@ impl Workbench {
     }
 
     fn complete_automatic_color_restore(&mut self, kind: ThemeKind, resolved: Option<LoadedAlternateTheme>, cx: &mut Context<Self>) {
-        if self.automatic_color_restore.running.take().is_some_and(|stop| !stop.load(Ordering::Relaxed)) {
+        if self.automatic_color_restore.running.take().is_some_and(|stop| !stop.load(Ordering::Relaxed))
+            && self.automatic_color_restore.confirmed.take().is_none_or(|id| resolved.as_ref().is_some_and(|(entry, _)| entry.settings_id == id)) {
             let theme = finish_alternate_color_theme(kind, resolved);
             self.apply_or_hold_automatic_color_theme(theme, cx);
         }
@@ -575,19 +579,17 @@ impl Workbench {
     /// `workbench.colorTheme` unless previewing (`ThemeConfiguration.writeConfiguration`). Only a registered,
     /// successfully accepted color choice supersedes an automatic restore; a failed acceptance hides like Cancel.
     pub fn set_color_theme(&mut self, settings_id: &str, target: SettingTarget, cx: &mut Context<Self>) -> bool {
-        let needs_load = self.theme.registry_fallback || self.theme.settings_id != settings_id;
-        if needs_load || target == SettingTarget::Auto {
-            let Some(entry) = self.color_themes.iter().find(|entry| entry.settings_id == settings_id) else { return false };
-            if needs_load {
-                let theme = match entry.load() {
-                    Ok(theme) => theme,
-                    Err(error) => {
-                        eprintln!("loading color theme {settings_id}: {error:#}");
-                        return false;
-                    }
-                };
-                self.apply_color_theme(theme, cx);
-            }
+        let Some(entry) = self.color_themes.iter().find(|entry| entry.settings_id == settings_id) else { return false };
+        let needs_load = self.theme.settings_id != settings_id || !entry.contributed(&self.theme);
+        if needs_load {
+            let theme = match entry.load() {
+                Ok(theme) => theme,
+                Err(error) => {
+                    eprintln!("loading color theme {settings_id}: {error:#}");
+                    return false;
+                }
+            };
+            self.apply_color_theme(theme, cx);
         }
         if target == SettingTarget::Preview {
             return true;
@@ -596,6 +598,15 @@ impl Workbench {
         let key = color_theme_setting_id(&settings, self.host_colors);
         match settings.update_value_derived(key, Some(&json!(settings_id))) {
             Ok(change) if !change.is_empty() => self.host.send_configuration_change(&settings, &change),
+            Ok(_) if !needs_load => {
+                drop(settings);
+                let pending = &mut self.automatic_color_restore;
+                if pending.running.is_some() { pending.confirmed = Some(settings_id.to_owned()); }
+                if let Some(theme) = pending.ready.take().filter(|theme| theme.source.is_some() && theme.settings_id == settings_id) {
+                    self.apply_color_theme(theme, cx);
+                }
+                return true;
+            }
             Ok(_) => {}
             Err(error) => {
                 eprintln!("writing {key}: {error}");
@@ -608,7 +619,7 @@ impl Workbench {
     }
 
     fn color_theme_matches(&self, theme: &Theme) -> bool {
-        self.theme.settings_id == theme.settings_id && self.theme.kind == theme.kind && self.theme.registry_fallback == theme.registry_fallback
+        self.theme.settings_id == theme.settings_id && self.theme.kind == theme.kind && self.theme.source == theme.source
     }
 
     fn apply_color_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {

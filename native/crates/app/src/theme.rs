@@ -52,7 +52,7 @@ pub struct Theme {
     /// The theme file's `semanticTokenColors` and `semanticHighlighting`, before the settings' customizations.
     semantic_rules: Vec<SemanticTokenRule>,
     file_semantic_highlighting: bool,
-    pub(crate) registry_fallback: bool,
+    pub(crate) source: Option<Arc<(String, PathBuf)>>,
     /// `ColorThemeData.getTokenStyleMetadata` with `editor.semanticTokenColorCustomizations` applied.
     pub semantic: SemanticTheme,
     /// The `ColorThemeData.semanticHighlighting` getter.
@@ -133,9 +133,9 @@ impl ColorThemeEntry {
         #[cfg(test)]
         if self.extension_colors.is_empty() && self.path.starts_with(env!("VSCODE_SRC")) {
             thread_local! {
-                static CACHE: std::cell::RefCell<HashMap<(PathBuf, ThemeKind, String), Theme>> = std::cell::RefCell::default();
+                static CACHE: std::cell::RefCell<HashMap<(PathBuf, ThemeKind, String, String), Theme>> = std::cell::RefCell::default();
             }
-            let key = (self.path.clone(), self.kind, self.settings_id.clone());
+            let key = (self.path.clone(), self.kind, self.settings_id.clone(), self.extension_id.clone());
             if let Some(theme) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
                 return Ok(theme);
             }
@@ -176,19 +176,23 @@ impl ColorThemeEntry {
         ["editor.foreground", "editor.background"].into_iter().all(|key| palette.color(key, true).is_some())
     }
 
+    pub(crate) fn contributed(&self, theme: &Theme) -> bool {
+        theme.source.as_deref().is_some_and(|(id, path)| id == &self.extension_id && path == &self.path)
+    }
+
     pub(crate) fn build_from_assets(&self, assets: ParsedColorThemeAssets) -> Theme {
-        assets.into_theme(self.kind, self.settings_id.clone(), self.extension_colors.clone(), false)
+        assets.into_theme(self.kind, self.settings_id.clone(), self.extension_colors.clone(), Some(Arc::new((self.extension_id.clone(), self.path.clone()))))
     }
 }
 
 impl ParsedColorThemeAssets {
-    fn into_theme(self, kind: ThemeKind, settings_id: String, extension_colors: Arc<ExtensionColors>, registry_fallback: bool) -> Theme {
+    fn into_theme(self, kind: ThemeKind, settings_id: String, extension_colors: Arc<ExtensionColors>, source: Option<Arc<(String, PathBuf)>>) -> Theme {
         let Self { colors, token_colors, semantic_rules, file_semantic_highlighting } = self;
         let semantic = SemanticTheme::new(TokenClassificationRegistry::new(), kind, semantic_rules.clone(), Vec::new(), &[]);
         let mut theme = Theme {
             kind,
             settings_id,
-            registry_fallback,
+            source,
             colors,
             custom_colors: HashMap::new(),
             token_rules: token_colors,
@@ -452,7 +456,7 @@ const ANSI_SETTINGS: [&str; 16] = [
 impl Theme {
     /// `ColorThemeData.createUnloadedThemeForThemeType`: draw a last-resort palette from the built-in registry.
     pub fn registry_defaults(kind: ThemeKind) -> Self {
-        ParsedColorThemeAssets::default().into_theme(kind, "__registry-defaults".into(), Arc::default(), true)
+        ParsedColorThemeAssets::default().into_theme(kind, "__registry-defaults".into(), Arc::default(), None)
     }
 
     /// The theme's color, else the registry default; `None` where upstream resolves to no color.
@@ -659,7 +663,7 @@ impl Theme {
 
     /// colorExtensionPoint.ts: reloads the `contributes.colors` defaults from the running extensions.
     pub fn set_extension_colors(&mut self, extensions: &[ScannedExtension]) {
-        if !self.registry_fallback {
+        if self.source.is_some() {
             self.extension_colors = Arc::new(extension_colors(extensions));
         }
     }
