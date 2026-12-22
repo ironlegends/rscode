@@ -1,7 +1,6 @@
 //! debugTaskRunner.ts: the tasks around a debug session (`preLaunchTask`, `postDebugTask`), the prompts after a
 //! failed task and the notification for a slow one.
 
-use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -15,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::Workbench;
 use super::debug_service::on_workbench;
 use super::problems_view::MARKERS_VIEW_ID;
-use super::task_service::{DebugTaskWait, find_task, find_task_in};
+use super::task_service::{DebugTaskRun, DebugTaskWait, find_task, find_task_in};
 use crate::commands::Outcome;
 use crate::markers::{ERROR, ReadOptions};
 use crate::notifications::{Action, Notification, Progress, Run, Severity};
@@ -159,12 +158,12 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     if !trusted {
         return Ok(None);
     }
-    let cancel_pending = Rc::new(Cell::new(false));
+    let run = Rc::new(DebugTaskRun::default());
     let (wait, mut cancelled) = on_workbench(this, cx, |workbench, window, cx| {
         let (cancel, cancelled) = oneshot::channel();
         workbench.debug.task_cancels.retain(|cancel| !cancel.is_canceled());
         workbench.debug.task_cancels.push(cancel);
-        (workbench.run_task_for_debug(task.clone(), cancel_pending.clone(), window, cx), cancelled)
+        (workbench.run_task_for_debug(task.clone(), run.clone(), window, cx), cancelled)
     })?;
     let mut done = async move {
         match wait {
@@ -188,9 +187,8 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     let mut slow_choice: Fuse<oneshot::Receiver<Result<Value, Value>>> = Fuse::terminated();
     let mut slow_notification = None;
     let terminate = |this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, configure: bool| {
-        cancel_pending.set(true);
         on_workbench(this, cx, |workbench, window, cx| {
-            workbench.terminate_task(&task, window, cx);
+            workbench.cancel_debug_run(&run, window, cx);
             if configure {
                 workbench.open_task_entry(&task, window, cx);
             }
@@ -203,13 +201,13 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
                 terminate(this, cx, false)?;
                 break Ok(Some(CANCELLED));
             }
-            _ = not_tracked => match on_workbench(this, cx, |workbench, _, _| workbench.debug_task_started(&task.id))? {
+            _ = not_tracked => match run.started() {
                 Some(true) => {}
                 Some(false) => break Err(crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#taskNotTracked", "The task '{0}' has not exited and doesn't have a 'problemMatcher' defined. Make sure to define a problem matcher for watch tasks.", &[&task_label(task_id)])),
                 None => not_tracked = timer(cx, wait_time),
             },
             _ = slow => {
-                let (launched, hide) = on_workbench(this, cx, |workbench, _, _| (workbench.debug_task_started(&task.id).is_some(), workbench.setting("debug.hideSlowPreLaunchWarning") == true))?;
+                let (launched, hide) = on_workbench(this, cx, |workbench, _, _| (run.started().is_some(), workbench.setting("debug.hideSlowPreLaunchWarning") == true))?;
                 if !launched {
                     slow = timer(cx, 10);
                 } else if !hide {
@@ -230,10 +228,6 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
             },
         }
     };
-    if cancel_pending.get() {
-        drop(done);
-        on_workbench(this, cx, |workbench, _, _| workbench.prune_cancelled_debug_waiters(&task.id))?;
-    }
     if let Some(key) = slow_notification {
         on_workbench(this, cx, |workbench, window, cx| {
             workbench.notifications.replies.remove(&key);
