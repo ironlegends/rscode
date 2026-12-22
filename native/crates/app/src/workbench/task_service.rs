@@ -437,7 +437,7 @@ impl Workbench {
             let Some(config) = config else { continue };
             tasks.extend(self.parse_configured_tasks(&config, folder, folder.clone()).into_iter().map(|mut task| {
                 if task.configures {
-                    task.id = folder_task_id(&task.id, folder);
+                    task.id = folder_task_id(&format!("configured-folder:{}", task.id), folder);
                 }
                 task
             }));
@@ -502,7 +502,7 @@ impl Workbench {
         let custom = task.execution.as_ref().is_some_and(|execution| execution["customExecution"] == "customExecution");
         let start_id = custom.then(exthost::main_thread_storage::generate_uuid);
         if let Some(start_id) = &start_id {
-            self.host.send("ExtHostTask", "$onWillStartTask", vec![json!(task.id), json!(start_id)]);
+            self.host.send("ExtHostTask", "$onWillStartTask", vec![json!(task.custom_execution_id()), json!(start_id)]);
         }
         if task.depends_on.is_empty() {
             self.start_task(task, start_id, reply, cancelled, window, cx);

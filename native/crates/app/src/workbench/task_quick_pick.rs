@@ -422,7 +422,7 @@ impl Workbench {
         let fetched = self.fetch_tasks(task.definition["type"].as_str().map(str::to_owned), cx);
         cx.spawn_in(window, async move |workbench, cx| {
             let tasks = fetched.await.unwrap_or_default();
-            let resolved = tasks.into_iter().find(|candidate| candidate.definition["_key"] == task.definition["_key"]);
+            let resolved = tasks.into_iter().find(|candidate| candidate.matches_picked_configuration(&task));
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
                 Some(resolved) => workbench.run_attaching_problem_matcher(resolved, window, cx),
                 None => workbench.notify_error(crate::nls::localize_args("vs/workbench/contrib/tasks/browser/taskQuickPick#noProviderForTask", "There is no task provider registered for tasks of type \"{0}\".", &[task.definition["type"].as_str().unwrap_or_default()])),

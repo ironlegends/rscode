@@ -253,9 +253,15 @@ fn find_debug_task(tasks: &[Task], reference: &Value, folder: Option<&Path>) -> 
         // TaskScope.Global has no folder. Older DTOs can carry a scope without the folder URI.
         scope => scope.as_u64() != Some(1) && task.workspace_folder.as_deref().is_some_and(in_folder) && !task.is_user(),
     });
+    let shared = |task: &&Task| task.from_workspace_file;
+    let user = |task: &&Task| task.is_user();
+    let scoped = |task: &&Task| task.provider.as_ref().is_some_and(|(path, _)| in_folder(path));
+    let unscoped = |task: &&Task| task.provider.is_none();
     find_task_in(local, reference)
-        .or_else(|| find_task_in(tasks.iter().filter(|task| task.from_workspace_file), reference))
-        .or_else(|| find_task_in(tasks.iter().filter(|task| task.is_user()), reference))
+        .or_else(|| find_task_in(tasks.iter().filter(shared).filter(scoped), reference))
+        .or_else(|| find_task_in(tasks.iter().filter(shared).filter(unscoped), reference))
+        .or_else(|| find_task_in(tasks.iter().filter(user).filter(scoped), reference))
+        .or_else(|| find_task_in(tasks.iter().filter(user).filter(unscoped), reference))
 }
 
 /// `!taskId`.
@@ -384,9 +390,23 @@ mod tests {
         });
         let provided = Task::from_dto(&dto, None, Some(Path::new("alpha"))).unwrap();
         let configure = |folder| Task { configures: true, definition: provided.definition.clone(), ..task(folder) };
-        let merged = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo")], vec![provided]);
+        let merged = super::super::task_service::merge_tasks(vec![configure("alpha"), configure("bravo")], vec![provided.clone()]);
         assert_eq!(scoped(&merged).as_deref(), Some("bravo"));
         assert_eq!(merged[0].workspace_folder.as_deref(), Some(Path::new("alpha")), "choosing Bravo does not change the default execution folder");
+        let mut alpha_dto = dto.clone();
+        alpha_dto["source"]["scope"]["path"] = json!("alpha");
+        let alpha = Task::from_dto(&alpha_dto, None, Some(Path::new("alpha"))).unwrap();
+        let bravo = Task::from_dto(&dto, None, Some(Path::new("alpha"))).unwrap();
+        let mut shared = Task { from_workspace_file: true, ..configure("alpha") };
+        for user in [false, true] {
+            if user {
+                shared.from_workspace_file = false;
+                shared.source = json!({ "label": "User" });
+            }
+            let both = super::super::task_service::merge_tasks(vec![shared.clone()], vec![alpha.clone(), bravo.clone()]);
+            assert_eq!(scoped(&both), Some(both[1].id.clone()));
+            assert_eq!(scoped(&both[..1]), None, "a scoped override from another folder is not a fallback");
+        }
         let decision = |folder| task_error_choice_key("Missing build", &reference, Some(Path::new(folder)));
         assert_ne!(decision("alpha"), decision("bravo"));
         assert_ne!(decision("bravo"), task_error_choice_key("Missing build", &reference, None));

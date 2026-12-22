@@ -46,6 +46,8 @@ pub struct Task {
     pub depends_in_sequence: bool,
     pub run_options: Value,
     pub workspace_folder: Option<PathBuf>,
+    /// The provider's scope is independent of the task's configuration source and default cwd.
+    pub provider: Option<(PathBuf, String)>,
     /// Configured in the workspace file, even when its execution directory is the first folder.
     pub from_workspace_file: bool,
     /// A tasks.json entry for a contributed type (`ConfiguringTask`), merged with the provided task when run.
@@ -113,6 +115,7 @@ impl Task {
             }
         };
         Some(Task {
+            provider: folder.map(|folder| (folder, id.clone())),
             id,
             label: format!("{}: {name}", source["label"].as_str().unwrap_or_default()),
             name: name.to_owned(),
@@ -139,9 +142,7 @@ impl Task {
     /// `createCustomTask`: a configuration's properties over the provided task it configures.
     pub fn customize(&self, configuration: &Task) -> Task {
         let mut task = self.clone();
-        if !(self.source["scope"].is_object() && (configuration.from_workspace_file || configuration.is_user())) {
-            task.id = configuration.id.clone();
-        }
+        task.id = self.configuration_id(configuration);
         task.name = configuration.name.clone();
         task.label = configuration.label.clone();
         task.source = configuration.source.clone();
@@ -173,6 +174,24 @@ impl Task {
         }
         task.configures = false;
         task
+    }
+
+    fn configuration_id(&self, configuration: &Task) -> String {
+        match self.provider.as_ref() {
+            Some((folder, _)) if configuration.from_workspace_file => folder_task_id(&format!("configured-workspace:{}", configuration.id), folder),
+            Some((folder, _)) if configuration.is_user() => folder_task_id(&format!("configured-user:{}", configuration.id), folder),
+            _ => configuration.id.clone(),
+        }
+    }
+
+    pub(crate) fn matches_picked_configuration(&self, configuration: &Task) -> bool {
+        self.source == configuration.source && self.definition["_key"] == configuration.definition["_key"]
+            && self.id == self.configuration_id(configuration)
+    }
+
+    pub(crate) fn custom_execution_id(&self) -> &str {
+        // The extension registered its callback under the provider ID, not the configured alias.
+        self.provider.as_ref().map_or(&self.id, |(_, id)| id)
     }
 
     /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
@@ -297,6 +316,7 @@ fn common_properties(external: &Value, globals: &Map<String, Value>) -> Task {
         depends_in_sequence: external["dependsOrder"] == "sequence",
         run_options: external["runOptions"].clone(),
         workspace_folder: None,
+        provider: None,
         from_workspace_file: false,
         configures: false,
     }
@@ -431,12 +451,21 @@ mod tests {
         assert!(configuration.configures_task(&provided), "a shared configuration may customize a non-first provider");
         let merged = provided.customize(&configuration);
         assert!(merged.from_workspace_file);
-        assert_eq!(merged.id, provided.id, "the shared alias keeps its provider's scoped identity");
+        assert_ne!(merged.id, provided.id, "a raw running provider must not satisfy its configured alias");
+        let mut sibling = dto.clone();
+        sibling["source"]["scope"]["path"] = json!("/alpha");
+        let sibling = Task::from_dto(&sibling, definitions.first(), Some(Path::new("/alpha"))).unwrap();
+        assert_ne!(sibling.customize(&configuration).id, merged.id, "shared overrides are distinct for each provider folder");
         assert_eq!(merged.run_options, json!({ "instanceLimit": 2 }));
         assert_eq!(merged.depends_on, [json!("prepare")]);
+        assert_eq!(merged.custom_execution_id(), provided.id);
         configuration.from_workspace_file = false;
+        configuration.workspace_folder = Some(PathBuf::from("/bravo"));
+        let selected = provided.customize(&configuration);
+        assert_eq!([sibling, selected.clone()].iter().find(|task| task.matches_picked_configuration(&configuration)), Some(&selected));
         configuration.source = json!({ "label": "User" });
         assert!(configuration.configures_task(&provided));
+        assert_ne!(provided.customize(&configuration).id, merged.id, "a user override is not a workspace-file override");
         let mut unsupported = provided;
         unsupported.source["scope"]["scheme"] = json!("vscode-remote");
         assert!(!configuration.configures_task(&unsupported));
