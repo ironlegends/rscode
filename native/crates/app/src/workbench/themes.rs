@@ -76,14 +76,6 @@ pub fn color_theme_setting_id(settings: &Settings, host: HostColorScheme) -> &'s
     COLOR_THEME_SETTING
 }
 
-/// `workbenchThemeService.ts` `initialize`: prefer configured and registered defaults, then an enabled
-/// theme of the active kind (dark in manual mode), then the registry. No settings write.
-pub(crate) fn plan_configured_color_theme(
-    themes: &[ColorThemeEntry], settings: &Settings, host: HostColorScheme,
-) -> ColorThemePlan {
-    ConfiguredColorTheme::snapshot(settings, host).resolve(themes)
-}
-
 pub(crate) type PendingColorTheme = (ThemeKind, Vec<ColorThemeEntry>);
 pub(crate) type ColorThemePlan = ControlFlow<Theme, PendingColorTheme>;
 pub(crate) type LoadedAlternateTheme = (ColorThemeEntry, ParsedColorThemeAssets);
@@ -128,51 +120,32 @@ impl ConfiguredColorTheme {
         Self { configured, default, kind }
     }
 
-    /// A resolved palette stops here. Otherwise the caller owns the ordered, still-unread alternates.
-    pub(crate) fn resolve(self, themes: &[ColorThemeEntry]) -> ColorThemePlan {
-        match self.named(themes).into_iter().flatten().find_map(|entry| entry.load().ok()) {
-            Some(theme) => ControlFlow::Break(theme),
-            None => self.pending(themes, None),
+    /// A configured theme always uses ordinary named-theme loading, including a registered default.
+    /// Startup also tries the fallback default directly; live recovery queues that unselected asset.
+    pub(crate) fn resolve(self, themes: &[ColorThemeEntry], startup: bool) -> ColorThemePlan {
+        let find = |id: &str| themes.iter().find(|entry| entry.settings_id == id);
+        let configured = self.configured.as_ref().and_then(Value::as_str);
+        let default = self.default.as_deref().filter(|id| Some(*id) != configured).and_then(find);
+        let selected = configured.and_then(find).into_iter().chain(default.filter(|_| startup));
+        if let Some(theme) = selected.into_iter().find_map(|entry| entry.load().ok()) {
+            return ControlFlow::Break(theme);
         }
-    }
-
-    /// Live restore reads a non-default choice inline; even the implicit effective default goes to the worker.
-    fn resolve_live(self, themes: &[ColorThemeEntry]) -> ColorThemePlan {
-        let [configured, default] = self.named(themes);
-        match configured.filter(|entry| default.is_none_or(|default| entry.settings_id != default.settings_id)).and_then(|entry| entry.load().ok()) {
-            Some(theme) => ControlFlow::Break(theme),
-            None => self.pending(themes, default),
-        }
-    }
-
-    fn pending(&self, themes: &[ColorThemeEntry], default: Option<&ColorThemeEntry>) -> ColorThemePlan {
-        let candidates: Vec<_> = default.into_iter().chain(self.alternates(themes).filter(|entry| {
-            default.is_none_or(|default| entry.settings_id != default.settings_id)
-        })).cloned().collect();
+        let mut seen = std::collections::HashSet::new();
+        let fallback = default.filter(|_| !startup);
+        seen.extend(fallback.map(|entry| entry.settings_id.as_str()));
+        let alternates = themes.iter().filter(|entry| seen.insert(entry.settings_id.as_str()) && entry.kind == self.kind);
+        let candidates: Vec<_> = fallback.into_iter().chain(alternates).cloned().collect();
         if candidates.is_empty() {
             ControlFlow::Break(Theme::registry_defaults(self.kind))
         } else {
             ControlFlow::Continue((self.kind, candidates))
         }
     }
-
-    fn named<'a>(&self, themes: &'a [ColorThemeEntry]) -> [Option<&'a ColorThemeEntry>; 2] {
-        [self.configured.as_ref().and_then(Value::as_str), self.default.as_deref()].map(|id| {
-            id.and_then(|id| themes.iter().find(|entry| entry.settings_id == id))
-        })
-    }
-
-    fn alternates<'a>(&self, themes: &'a [ColorThemeEntry]) -> impl Iterator<Item = &'a ColorThemeEntry> + use<'a> {
-        let kind = self.kind;
-        let mut seen = std::collections::HashSet::new();
-        themes.iter().filter(move |&entry| seen.insert(entry.settings_id.as_str()) && entry.kind == kind)
-    }
 }
 
 /// One live alternate read per workbench. A new restore replaces the queued job, not the running read.
 #[derive(Default)]
 pub(super) struct AutomaticColorRestore {
-    revision: u64,
     running: Option<Arc<AtomicBool>>,
     queued: Option<PendingColorTheme>,
     ready: Option<Theme>,
@@ -180,7 +153,6 @@ pub(super) struct AutomaticColorRestore {
 
 impl AutomaticColorRestore {
     fn supersede(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
         self.queued = None;
         self.ready = None;
         self.stop_reading();
@@ -192,17 +164,12 @@ impl AutomaticColorRestore {
         }
     }
 
-    fn take_next(&mut self) -> Option<(u64, ThemeKind, Vec<ColorThemeEntry>, Arc<AtomicBool>)> {
+    fn take_next(&mut self) -> Option<(PendingColorTheme, Arc<AtomicBool>)> {
         if self.running.is_some() { return None; }
-        let (kind, candidates) = self.queued.take()?;
+        let pending = self.queued.take()?;
         let stop = Arc::new(AtomicBool::new(false));
         self.running = Some(stop.clone());
-        Some((self.revision, kind, candidates, stop))
-    }
-
-    fn finished(&mut self, revision: u64) -> bool {
-        self.running = None;
-        self.revision == revision
+        Some((pending, stop))
     }
 }
 
@@ -262,14 +229,7 @@ impl Workbench {
         let mut input = QuickInput::new(0, Kind::QuickPick);
         input.placeholder = Some(localize_key(Some("vs/workbench/contrib/themes/browser/themes.contribution#themes.selectProductIconTheme"), "Select Product Icon Theme (Up/Down Keys to Preview)").into_owned());
         input.match_on_description = true;
-        input.set_items(entries);
-        if let Some(handle) = picks.iter().position(|id| *id == current) {
-            input.set_active_items(&[handle as i64]);
-        }
-        let picker = ColorThemePicker { theme_type: ThemeType::ProductIcon, current, original_color: None, picks, completed: false, preview: None };
-        let id = self.quick_inputs.add(input, Owner::ColorThemes(picker));
-        self.show_quick_input(id, window, cx);
-        self.flush_quick_input_events(window, cx);
+        self.open_theme_picker(ThemeType::ProductIcon, current, picks, Some(entries), input, window, cx);
     }
 
     /// `isThemeFromExtension`: the settings id and label of each theme of the type the extension contributes.
@@ -298,7 +258,18 @@ impl Workbench {
         input.placeholder = Some(placeholder.into_owned());
         input.set_items(themes.iter().enumerate().map(|(handle, (_, label))| Entry::Item(Item { handle: handle as i64, label: label.clone(), ..Item::default() })).collect());
         let picks = themes.into_iter().map(|(id, _)| id).collect();
-        let picker = ColorThemePicker { theme_type, current, original_color: (theme_type == ThemeType::Color).then(|| Arc::new(self.theme.clone())), picks, completed: false, preview: None };
+        self.open_theme_picker(theme_type, current, picks, None, input, window, cx);
+    }
+
+    fn open_theme_picker(&mut self, theme_type: ThemeType, current: String, picks: Vec<String>, installed: Option<Vec<Entry>>, mut input: QuickInput, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entries) = installed {
+            input.set_items(entries);
+            if let Some(handle) = picks.iter().position(|id| *id == current) {
+                input.set_active_items(&[handle as i64]);
+            }
+        }
+        let original_color = (theme_type == ThemeType::Color).then(|| Arc::new(self.theme.clone()));
+        let picker = ColorThemePicker { theme_type, current, original_color, picks, completed: false, preview: None };
         let id = self.quick_inputs.add(input, Owner::ColorThemes(picker));
         self.show_quick_input(id, window, cx);
         self.flush_quick_input_events(window, cx);
@@ -339,14 +310,7 @@ impl Workbench {
         let mut input = QuickInput::new(0, Kind::QuickPick);
         input.placeholder = Some(localize_key(Some("vs/workbench/contrib/themes/browser/themes.contribution#themes.selectIconTheme"), "Select File Icon Theme (Up/Down Keys to Preview)").into_owned());
         input.match_on_description = true;
-        input.set_items(entries);
-        if let Some(handle) = picks.iter().position(|id| *id == current) {
-            input.set_active_items(&[handle as i64]);
-        }
-        let picker = ColorThemePicker { theme_type: ThemeType::FileIcon, current, original_color: None, picks, completed: false, preview: None };
-        let id = self.quick_inputs.add(input, Owner::ColorThemes(picker));
-        self.show_quick_input(id, window, cx);
-        self.flush_quick_input_events(window, cx);
+        self.open_theme_picker(ThemeType::FileIcon, current, picks, Some(entries), input, window, cx);
     }
 
     fn preview_picker_theme(&mut self, theme_type: ThemeType, id: &str, original_color: Option<Arc<Theme>>, cx: &mut Context<Self>) {
@@ -413,14 +377,7 @@ impl Workbench {
             location: Some(2),
             ..Button::default()
         }];
-        input.set_items(entries);
-        if let Some(handle) = picks.iter().position(|id| *id == current) {
-            input.set_active_items(&[handle as i64]);
-        }
-        let picker = ColorThemePicker { theme_type: ThemeType::Color, current, original_color: Some(Arc::new(self.theme.clone())), picks, completed: false, preview: None };
-        let id = self.quick_inputs.add(input, Owner::ColorThemes(picker));
-        self.show_quick_input(id, window, cx);
-        self.flush_quick_input_events(window, cx);
+        self.open_theme_picker(ThemeType::Color, current, picks, Some(entries), input, window, cx);
     }
 
     /// The picker's listeners: moving previews, accepting keeps the theme, hiding otherwise restores it.
@@ -510,14 +467,11 @@ impl Workbench {
     pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) {
         self.automatic_color_restore.supersede();
         let plan = ConfiguredColorTheme::snapshot(&self.settings.lock().unwrap(), self.host_colors);
-        match plan.resolve_live(&self.color_themes) {
+        match plan.resolve(&self.color_themes, false) {
             ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, cx),
             ControlFlow::Continue(alternates) => {
                 // Discard an earlier queued hover, not the cancellation snapshot of the still-visible preview.
-                if let Some(id) = self.quick_inputs.current().map(|input| input.id)
-                    && let Some(Owner::ColorThemes(picker)) = self.quick_inputs.owner_mut(id)
-                    && picker.theme_type == ThemeType::Color
-                {
+                if let Some(picker) = Self::active_color_picker(&mut self.quick_inputs) {
                     picker.preview = None;
                 }
                 self.queue_automatic_color_restore(alternates, cx);
@@ -531,16 +485,17 @@ impl Workbench {
     }
 
     fn start_automatic_color_restore(&mut self, cx: &mut Context<Self>) {
-        let Some((revision, kind, candidates, stop)) = self.automatic_color_restore.take_next() else { return };
-        let read = cx.background_executor().spawn(async move { read_alternate_color_theme(candidates, &stop) });
+        let Some(((kind, candidates), stop)) = self.automatic_color_restore.take_next() else { return };
+        // A stalled optional filesystem read must not occupy the GPUI pool used by working-copy backups.
+        let read = blocking::unblock(move || read_alternate_color_theme(candidates, &stop));
         cx.spawn(async move |workbench, cx| {
             let resolved = read.await;
-            let _ = workbench.update(cx, |w, cx| w.complete_automatic_color_restore(revision, kind, resolved, cx));
+            let _ = workbench.update(cx, |w, cx| w.complete_automatic_color_restore(kind, resolved, cx));
         }).detach();
     }
 
-    fn complete_automatic_color_restore(&mut self, revision: u64, kind: ThemeKind, resolved: Option<LoadedAlternateTheme>, cx: &mut Context<Self>) {
-        if self.automatic_color_restore.finished(revision) {
+    fn complete_automatic_color_restore(&mut self, kind: ThemeKind, resolved: Option<LoadedAlternateTheme>, cx: &mut Context<Self>) {
+        if self.automatic_color_restore.running.take().is_some_and(|stop| !stop.load(Ordering::Relaxed)) {
             let theme = finish_alternate_color_theme(kind, resolved);
             self.apply_or_hold_automatic_color_theme(theme, cx);
         }
@@ -548,8 +503,7 @@ impl Workbench {
     }
 
     fn apply_or_hold_automatic_color_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        let picker = self.quick_inputs.current().and_then(|input| self.quick_inputs.owner(input.id));
-        if matches!(picker, Some(Owner::ColorThemes(picker)) if picker.theme_type == ThemeType::Color) {
+        if Self::active_color_picker(&mut self.quick_inputs).is_some() {
             self.automatic_color_restore.ready = Some(theme);
         } else {
             self.finish_color_theme_restore(theme, cx);
@@ -557,21 +511,20 @@ impl Workbench {
     }
 
     fn finish_color_theme_restore(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        if !self.color_theme_matches(&theme) {
-            self.apply_color_theme(theme, cx);
-        }
-        self.refresh_color_picker_snapshot();
-    }
-
-    fn refresh_color_picker_snapshot(&mut self) {
-        // An applied live change supersedes a picker snapshot and any queued preview.
-        if let Some(id) = self.quick_inputs.current().map(|input| input.id)
-            && let Some(Owner::ColorThemes(picker)) = self.quick_inputs.owner_mut(id)
-            && picker.theme_type == ThemeType::Color
-        {
+        // A registry refresh can replace the assets behind an unchanged settings ID.
+        self.apply_color_theme(theme, cx);
+        if let Some(picker) = Self::active_color_picker(&mut self.quick_inputs) {
             picker.current.clone_from(&self.theme.settings_id);
             picker.original_color = Some(Arc::new(self.theme.clone()));
             picker.preview = None;
+        }
+    }
+
+    fn active_color_picker(inputs: &mut super::quick_input_view::QuickInputs) -> Option<&mut ColorThemePicker> {
+        let id = inputs.current()?.id;
+        match inputs.owner_mut(id)? {
+            Owner::ColorThemes(picker) if picker.theme_type == ThemeType::Color => Some(picker),
+            _ => None,
         }
     }
 

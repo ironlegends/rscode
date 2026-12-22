@@ -267,6 +267,7 @@ dependencies = [
  "async-openssl",
  "base64 0.23.1",
  "block2 0.6.2",
+ "blocking",
  "chrono",
  "config",
  "core-foundation",

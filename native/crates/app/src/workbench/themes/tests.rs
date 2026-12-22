@@ -14,60 +14,95 @@ use crate::theme::{color_themes, load_theme};
 use crate::workbench::Workbench;
 
 #[test]
-fn initial_theme_plan_defers_ordered_alternates_only_when_needed() {
-    use super::{ConfiguredColorTheme, ControlFlow, HostColorScheme, ThemeKind};
+fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
+    use super::{ConfiguredColorTheme, ControlFlow, HostColorScheme, ThemeKind, admit_window_theme, finish_alternate_color_theme, read_alternate_color_theme};
     let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
     let defaults = scan_extension(&folder, true).unwrap();
     let mut extension = defaults.clone();
-    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
-        { "id": "Shared ID", "uiTheme": "vs", "path": "themes/light_plus.json" },
-        { "id": "Shared ID", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
-        { "id": "Broken Dark", "uiTheme": "vs-dark", "path": "themes/rscode-test-missing.json" },
-        { "id": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" }
-    ]);
-    let dir = std::env::temp_dir().join(format!("rscode-initial-color-plan-{}", std::process::id()));
-    let settings = Settings::load(Registry::with_extensions(&[]), dir, None);
-    let plan = || ConfiguredColorTheme::snapshot(&settings, HostColorScheme { dark: true, high_contrast: false });
-    let available = color_themes(&[extension]).unwrap();
-    let ControlFlow::Continue((kind, entries)) = plan().resolve(&available) else { panic!("alternates must remain unread in the plan") };
+    Arc::make_mut(&mut extension.description)["contributes"] = json!({
+        "themes": [
+            { "id": "Shared ID", "uiTheme": "vs", "path": "themes/light_plus.json" },
+            { "id": "Shared ID", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
+            { "id": "Broken Dark", "uiTheme": "vs-dark", "path": "themes/rscode-test-missing.json" },
+            { "id": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" }
+        ], "colors": [{ "id": "fixture.accent", "defaults": { "dark": "#123456" } }]
+    });
+    let settings = crate::default_settings();
+    let plan = || ConfiguredColorTheme::snapshot(&settings.lock().unwrap(), HostColorScheme { dark: true, high_contrast: false });
+    let available = color_themes(std::slice::from_ref(&extension)).unwrap();
+    let (initial, pending) = admit_window_theme(plan().resolve(&available, true));
+    assert!(initial.registry_fallback && initial.color("editor.foreground").is_some() && initial.color("editor.background").is_some());
+    let (kind, entries) = pending.expect("unselected alternate assets remain unread before admission");
     assert_eq!(kind, ThemeKind::Dark);
     assert_eq!(entries.iter().map(|entry| entry.settings_id.as_str()).collect::<Vec<_>>(), ["Broken Dark", "Fixture Dark"]);
-    assert!(matches!(plan().resolve(&available[..2]), ControlFlow::Break(theme) if theme.registry_fallback));
-    let builtins = color_themes(&[defaults]).unwrap();
-    assert!(matches!(plan().resolve(&builtins), ControlFlow::Break(theme) if !theme.registry_fallback));
-    let ControlFlow::Continue((_, candidates)) = plan().resolve_live(&builtins) else { panic!("the implicit default from effective settings must also be queued") };
-    assert_eq!(candidates[0].settings_id, "Dark 2026");
-    assert_eq!(candidates.iter().filter(|entry| entry.settings_id == "Dark 2026").count(), 1);
+    let selected = finish_alternate_color_theme(kind, read_alternate_color_theme(entries, &false.into()));
+    assert_eq!(selected.settings_id, "Fixture Dark");
+    assert!(selected.color("fixture.accent").is_some());
+
+    let ControlFlow::Break(mut fallback) = plan().resolve(&available[..2], true) else { panic!("registry immediately available") };
+    assert!(fallback.registry_fallback && fallback.kind == ThemeKind::Dark);
+    assert!(fallback.color("editor.foreground").is_some() && fallback.color("editor.background").is_some());
+    assert!(fallback.color("fixture.accent").is_none());
+    fallback.set_extension_colors(&[extension]);
+    assert!(fallback.color("fixture.accent").is_none());
+    // The normal named reader accepts a large default even when optional probes would reject it.
+    let dir = std::env::temp_dir().join(crate::test_name());
+    std::fs::create_dir_all(&dir).unwrap();
+    let bytes = format!("{{}}{}", " ".repeat(8 * 1024 * 1024));
+    std::fs::write(dir.join("large.json"), bytes).unwrap();
+    let mut large = defaults;
+    large.location = dir.clone();
+    Arc::make_mut(&mut large.description)["contributes"]["themes"] = json!([{ "id": "Dark 2026", "uiTheme": "vs-dark", "path": "large.json" }]);
+    let named = color_themes(&[large]).unwrap();
+    assert!(named[0].read_automatic_assets().is_err());
+    for startup in [true, false] {
+        assert!(matches!(plan().resolve(&named, startup), ControlFlow::Break(theme) if !theme.registry_fallback && theme.settings_id == "Dark 2026"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn fallback_workbench<'a>(cx: &'a mut TestAppContext, dir: &Path, saved: &str, themes: Value) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext) {
+    let root = Path::new(env!("VSCODE_SRC"));
+    let mut ext = scan_extension(&root.join("extensions/theme-defaults"), true).unwrap();
+    Arc::make_mut(&mut ext.description)["contributes"]["themes"] = themes;
+    std::fs::write(dir.join("settings.json"), saved).unwrap();
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.into(), None)));
+    cx.add_window_view(|_, cx| {
+        let palette = crate::theme::Theme::registry_defaults(super::ThemeKind::Dark);
+        let mut w = Workbench::new(palette, root.into(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        w.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
+        w.extensions = vec![ext];
+        w.color_themes = color_themes(&w.extensions).unwrap();
+        w.host_colors = super::HostColorScheme { dark: true, high_contrast: false };
+        w
+    })
+}
+
+// The filesystem job is deliberately outside GPUI's deterministic executor.
+fn finish_read(w: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if w.read_with(cx, |w, _| w.automatic_color_restore.running.is_none()) { break; }
+        assert!(std::time::Instant::now() < deadline, "theme read did not complete");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[gpui::test]
 fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut TestAppContext) {
-    use super::{HostColorScheme, SettingTarget, ThemeKind};
-    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-    let dir = std::env::temp_dir().join(format!("rscode-fallback-picker-{}", std::process::id()));
+    use super::{SettingTarget, ThemeKind};
+    let dir = std::env::temp_dir().join(crate::test_name());
     std::fs::create_dir_all(&dir).unwrap();
     let dark = dir.join("dark.json");
     std::fs::write(&dark, r##"{ "colors": { "editor.background": "#123456" } }"##).unwrap();
-    let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
-    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
+    let settings_file = dir.join("settings.json");
+    let saved = r#"{ "window.autoDetectColorScheme": true, "workbench.preferredDarkColorTheme": "Fixture Dark", "workbench.preferredLightColorTheme": "missing-light", "workbench.iconTheme": "missing-icons" }"#;
+    let (workbench, cx) = fallback_workbench(cx, &dir, saved, json!([
         { "id": "Fixture Light", "label": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" },
         { "id": "__registry-defaults", "label": "Contributed Fallback", "uiTheme": "vs", "path": "themes/light_plus.json" },
         { "id": "Fixture Dark", "label": "Fixture Dark", "uiTheme": "vs-dark", "path": dark }
-    ]);
-    let extensions = vec![extension];
-    let original = crate::theme::Theme::registry_defaults(ThemeKind::Dark);
-    let settings_file = dir.join("settings.json");
-    let saved = r#"{ "window.autoDetectColorScheme": true, "workbench.preferredLightColorTheme": "missing-light", "workbench.iconTheme": "missing-icons" }"#;
-    std::fs::write(&settings_file, saved).unwrap();
-    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.clone(), None)));
-    let (workbench, cx) = cx.add_window_view(|_, cx| {
-        let mut workbench = Workbench::new(original, app_root, None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
-        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
-        workbench.color_themes = color_themes(&extensions).unwrap();
-        workbench.extensions = extensions;
-        workbench.host_colors = HostColorScheme { dark: true, high_contrast: false };
-        workbench
-    });
+    ]));
     cx.run_until_parked();
     let color = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| (w.theme.kind, w.theme.settings_id.clone(), w.theme.registry_fallback));
     let icons = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.file_icons.as_ref().map(|theme| theme.id.clone()));
@@ -87,7 +122,13 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     cx.simulate_keystrokes("escape");
     assert_eq!(icons(cx), None);
 
-    workbench.update_in(cx, |w, _, cx| w.set_color_theme("Fixture Dark", SettingTarget::Preview, cx));
+    workbench.update(cx, |w, cx| {
+        w.set_color_theme("Fixture Dark", SettingTarget::Preview, cx);
+        let previous = w.theme.color("editor.background");
+        std::fs::write(&dark, r##"{ "colors": { "editor.background": "#334455" } }"##).unwrap();
+        w.restore_color_theme(cx);
+        assert_ne!(w.theme.color("editor.background"), previous, "same-ID asset refresh");
+    });
     preview(cx, "workbench.action.selectTheme", "Fixture Light");
     assert_eq!(color(cx), light);
     std::fs::remove_file(&dark).unwrap();
@@ -104,7 +145,7 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
         w.flush_quick_input_events(window, cx);
         assert_eq!(w.theme.settings_id, "Fixture Dark", "an unapplied fallback must not take over the cancellation snapshot");
     });
-    cx.run_until_parked();
+    finish_read(&workbench, cx);
     assert_eq!(color(cx), light);
     assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), saved);
 
@@ -119,34 +160,22 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
 
 #[gpui::test]
 fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut TestAppContext) {
-    use super::{HostColorScheme, SettingTarget, ThemeKind};
-    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-    let dir = std::env::temp_dir().join(format!("rscode-automatic-color-theme-{}", std::process::id()));
+    use super::ThemeKind;
+    let dir = std::env::temp_dir().join(crate::test_name());
     std::fs::create_dir_all(&dir).unwrap();
     let settings_path = dir.join("settings.json");
     let original = r#"{ "window.autoDetectColorScheme": false, "workbench.colorTheme": "missing-color" }"#;
-    std::fs::write(&settings_path, original).unwrap();
-    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.clone(), None)));
-    let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
-    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
+    let (workbench, cx) = fallback_workbench(cx, &dir, original, json!([
         { "id": "Fixture Dark", "label": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
         { "id": "Fixture Light", "label": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" },
         { "id": "Missing Asset", "label": "Missing Asset", "uiTheme": "vs", "path": "themes/rscode-test-missing.json" }
-    ]);
-    let (workbench, cx) = cx.add_window_view(|_, cx| {
-        let registry = crate::theme::Theme::registry_defaults(ThemeKind::Dark);
-        let mut workbench = Workbench::new(registry, app_root, None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
-        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
-        workbench.color_themes = color_themes(&[extension]).unwrap();
-        workbench.host_colors = HostColorScheme { dark: true, high_contrast: false };
-        workbench
-    });
+    ]));
     let color = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.theme.settings_id.clone());
     workbench.update(cx, |w, cx| {
         w.restore_color_theme(cx);
         assert!(w.theme.registry_fallback, "the UI callback finishes before the alternate is applied");
     });
-    cx.run_until_parked();
+    finish_read(&workbench, cx);
     assert_eq!(color(cx), "Fixture Dark");
     assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
     let hold = |cx: &mut gpui::VisualTestContext| workbench.update(cx, |w, cx| {
@@ -154,13 +183,11 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
         w.automatic_color_restore.supersede();
         let entry = w.color_themes.iter().find(|entry| entry.settings_id == "Fixture Dark").unwrap().clone();
         w.automatic_color_restore.queued = Some((ThemeKind::Dark, vec![entry]));
-        let (revision, kind, mut candidates, _) = w.automatic_color_restore.take_next().unwrap();
-        let entry = candidates.pop().unwrap();
-        let assets = entry.read_assets().unwrap();
-        (revision, kind, entry, assets)
+        let ((kind, candidates), stop) = w.automatic_color_restore.take_next().unwrap();
+        (kind, super::read_alternate_color_theme(candidates, &stop).unwrap())
     });
-    let release = |cx: &mut gpui::VisualTestContext, (revision, kind, entry, assets)| workbench.update(cx, |w, cx| {
-        w.complete_automatic_color_restore(revision, kind, Some((entry, assets)), cx);
+    let release = |cx: &mut gpui::VisualTestContext, (kind, loaded)| workbench.update(cx, |w, cx| {
+        w.complete_automatic_color_restore(kind, Some(loaded), cx);
     });
     workbench.update(cx, |w, cx| {
         let (palette, alternates) = super::admit_window_theme(super::ControlFlow::Continue((ThemeKind::Dark, w.color_themes.iter().filter(|entry| entry.kind == ThemeKind::Dark).cloned().collect())));
@@ -169,7 +196,7 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
         w.queue_automatic_color_restore(alternates.unwrap(), cx);
         assert!(w.theme.registry_fallback);
     });
-    cx.run_until_parked();
+    finish_read(&workbench, cx);
     assert_eq!(color(cx), "Fixture Dark", "ordinary opening still uses a healthy alternate");
     assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
 

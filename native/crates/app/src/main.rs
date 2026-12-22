@@ -513,7 +513,7 @@ pub(crate) fn open_window_or_log(request: WindowRequest, cx: &mut App) {
 
 /// windowsMainService.ts `openInBrowserWindow`: the real window can be routed to once constructed.
 pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
-    let (prepared, ui, plan) = prepare_window(request, cx)?;
+    let (prepared, ui) = prepare_window(request, cx)?;
     let (mut options, minimized, simple_full_screen) = window_options(&prepared, ui, cx);
     // windowImpl.ts `setFullScreen`: restore the window first so GPUI does not open a native full-screen Space.
     let enters_simple_full_screen = match options.window_bounds {
@@ -530,7 +530,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
         // Once per platform window, not per workbench: the callback has no entity to end with, and a window that
         // loads another workbench (`load_in_window`) keeps it.
         workbench::title_bar_style::refresh_on_decorations_change(window);
-        cx.new(|cx| build_workbench(prepared, plan, window, cx))
+        cx.new(|cx| build_workbench(prepared, window, cx))
     })?;
     if minimized {
         window.update(cx, |_, window, _| window.minimize_window())?;
@@ -547,8 +547,8 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
 /// windowsMainService.ts `open` focuses the window it reused.
 #[cfg(not(test))]
 pub(crate) fn load_in_window(handle: gpui::AnyWindowHandle, request: WindowRequest, activate: bool, cx: &mut App) -> anyhow::Result<()> {
-    let (prepared, _, plan) = prepare_window(request, cx)?;
-    workbench::host::replace_workbench(handle, activate, cx, |window, cx| build_workbench(prepared, plan, window, cx))
+    let (prepared, _) = prepare_window(request, cx)?;
+    workbench::host::replace_workbench(handle, activate, cx, |window, cx| build_workbench(prepared, window, cx))
 }
 
 /// A window's request with what `prepare_window` read for it: everything its workbench starts from but the platform
@@ -584,6 +584,7 @@ struct PreparedWindow {
     disable_all_in_env: bool,
     settings: Arc<Mutex<Settings>>,
     workspace_trust: workspace_trust::WorkspaceTrust,
+    theme: workbench::themes::ColorThemePlan,
     file_icons: Option<file_icons::FileIconTheme>,
     color_themes: Vec<theme::ColorThemeEntry>,
     keybindings_file: PathBuf,
@@ -594,7 +595,7 @@ struct PreparedWindow {
 /// What a window's workbench starts from, read before there is a platform window: its profile, extensions, storage,
 /// settings, trust and theme; the request goes into the recently opened. With the size, place and mode of a restored
 /// window.
-fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(PreparedWindow, Option<windows_state::UiState>, workbench::themes::ColorThemePlan)> {
+fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(PreparedWindow, Option<windows_state::UiState>)> {
     let WindowRequest { workspace, files, development, host_debug, open_url, screenshot, screenshot_keys, screenshot_input, export_default_keybindings, backup_folder, ui, profile: cli_profile, no_recent_entry, native_title_bar } = request;
     let app = cx.global::<AppState>();
     let (args, runtime, user_data, app_root, builtins, shared_storage) = (app.args.clone(), app.runtime, app.user_data.clone(), app.app_root.clone(), app.builtins.clone(), app.shared_storage.clone());
@@ -716,7 +717,7 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
     let color_themes = theme::color_themes(&extensions)?;
     let theme = match flag_value("--theme") {
         Some(theme_id) => ControlFlow::Break(load_theme(&extensions, &theme_id)?),
-        None => workbench::themes::plan_configured_color_theme(&color_themes, &settings, workbench::themes::host_color_scheme(cx)),
+        None => workbench::themes::ConfiguredColorTheme::snapshot(&settings, workbench::themes::host_color_scheme(cx)).resolve(&color_themes, true),
     };
     let file_icons = settings_file_icons_reporting_errors(&extensions, &settings, |error| {
         eprintln!("loading the file icon theme: {error:#}");
@@ -754,13 +755,14 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
         disable_all_in_env,
         settings,
         workspace_trust,
+        theme,
         file_icons,
         color_themes,
         keybindings_file,
         window_decorations,
         extension_tests,
     };
-    Ok((prepared, ui, theme))
+    Ok((prepared, ui))
 }
 
 /// The platform window of a new workbench window, which reads the other windows: windowsStateHandler.ts
@@ -798,8 +800,8 @@ fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>,
 
 /// The workbench of a window `prepare_window` read, in a new window (`open_window`) or in one that loads again
 /// (`load_in_window`).
-fn build_workbench(prepared: PreparedWindow, plan: workbench::themes::ColorThemePlan, window: &mut Window, cx: &mut gpui::Context<Workbench>) -> Workbench {
-    let (theme, alternates) = workbench::themes::admit_window_theme(plan);
+fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui::Context<Workbench>) -> Workbench {
+    let (theme, alternates) = workbench::themes::admit_window_theme(prepared.theme);
     let PreparedWindow {
         workspace,
         files,
@@ -1065,38 +1067,6 @@ fn save_screenshot(window: &Window, path: &std::path::Path) -> anyhow::Result<()
 #[cfg(not(feature = "screenshot"))]
 fn save_screenshot(_window: &Window, _path: &std::path::Path) -> anyhow::Result<()> {
     anyhow::bail!("built without the screenshot feature: cargo gc build --features screenshot")
-}
-
-#[test]
-fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
-    use workbench::themes::{HostColorScheme, admit_window_theme, finish_alternate_color_theme, plan_configured_color_theme, read_alternate_color_theme};
-    let user = std::env::temp_dir().join(format!("rscode-startup-theme-{}", std::process::id()));
-    let settings = Settings::load(Registry::with_extensions(&[]), user, None);
-    let alternative = ScannedExtension {
-        id: "fixture.themes".into(),
-        location: Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults"),
-        description: json!({ "contributes": { "themes": [
-            { "id": "Shared ID", "uiTheme": "vs", "path": "themes/light_plus.json" },
-            { "id": "Shared ID", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
-            { "id": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" }
-        ], "colors": [{ "id": "fixture.accent", "defaults": { "dark": "#123456" } }] } }).into(),
-    };
-    let extensions = [alternative];
-    let available = theme::color_themes(&extensions).unwrap();
-    let host = |dark, high_contrast| HostColorScheme { dark, high_contrast };
-    let (initial, alternates) = admit_window_theme(plan_configured_color_theme(&available, &settings, host(true, false)));
-    assert!(initial.registry_fallback);
-    assert!(initial.color("editor.foreground").is_some() && initial.color("editor.background").is_some());
-    let (kind, candidates) = alternates.expect("admit the initial window before reading its alternate");
-    let selected = finish_alternate_color_theme(kind, read_alternate_color_theme(candidates, &std::sync::atomic::AtomicBool::new(false)));
-    assert_eq!(selected.settings_id, "Fixture Dark");
-    let ControlFlow::Break(mut fallback) = plan_configured_color_theme(&available[..2], &settings, host(true, false)) else { panic!("registry immediately available") };
-    assert_eq!((fallback.kind, fallback.registry_fallback), (theme::ThemeKind::Dark, true));
-    assert!(fallback.color("editor.foreground").is_some() && fallback.color("editor.background").is_some());
-    assert!(selected.color("fixture.accent").is_some());
-    assert!(fallback.color("fixture.accent").is_none());
-    fallback.set_extension_colors(&extensions);
-    assert!(fallback.color("fixture.accent").is_none());
 }
 
 /// workbenchThemeService.ts `initializeFileIconTheme`: `null` is the built-in "no icons" theme, an unknown id the default.

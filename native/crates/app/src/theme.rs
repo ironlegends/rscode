@@ -177,12 +177,18 @@ impl ColorThemeEntry {
     }
 
     pub(crate) fn build_from_assets(&self, assets: ParsedColorThemeAssets) -> Theme {
-        let ParsedColorThemeAssets { colors, token_colors, semantic_rules, file_semantic_highlighting } = assets;
-        let semantic = SemanticTheme::new(TokenClassificationRegistry::new(), self.kind, semantic_rules.clone(), Vec::new(), &[]);
+        assets.into_theme(self.kind, self.settings_id.clone(), self.extension_colors.clone(), false)
+    }
+}
+
+impl ParsedColorThemeAssets {
+    fn into_theme(self, kind: ThemeKind, settings_id: String, extension_colors: Arc<ExtensionColors>, registry_fallback: bool) -> Theme {
+        let Self { colors, token_colors, semantic_rules, file_semantic_highlighting } = self;
+        let semantic = SemanticTheme::new(TokenClassificationRegistry::new(), kind, semantic_rules.clone(), Vec::new(), &[]);
         let mut theme = Theme {
-            kind: self.kind,
-            settings_id: self.settings_id.clone(),
-            registry_fallback: false,
+            kind,
+            settings_id,
+            registry_fallback,
             colors,
             custom_colors: HashMap::new(),
             token_rules: token_colors,
@@ -191,7 +197,7 @@ impl ColorThemeEntry {
             file_semantic_highlighting,
             semantic,
             semantic_highlighting: file_semantic_highlighting,
-            extension_colors: self.extension_colors.clone(),
+            extension_colors,
         };
         theme.tokens = crate::syntax::token_theme(&theme, &theme.token_rules);
         theme.set_semantic_customizations(&Value::Null, &Value::Null);
@@ -430,23 +436,7 @@ const ANSI_SETTINGS: [&str; 16] = [
 impl Theme {
     /// `ColorThemeData.createUnloadedThemeForThemeType`: draw a last-resort palette from the built-in registry.
     pub fn registry_defaults(kind: ThemeKind) -> Self {
-        let mut theme = Self {
-            kind,
-            settings_id: "__registry-defaults".into(),
-            registry_fallback: true,
-            colors: HashMap::new(),
-            custom_colors: HashMap::new(),
-            token_rules: Vec::new(),
-            tokens: textmate::Theme::new(&[]),
-            semantic_rules: Vec::new(),
-            file_semantic_highlighting: false,
-            semantic: SemanticTheme::new(TokenClassificationRegistry::new(), kind, Vec::new(), Vec::new(), &[]),
-            semantic_highlighting: false,
-            extension_colors: Arc::default(),
-        };
-        theme.tokens = crate::syntax::token_theme(&theme, &[]);
-        theme.set_semantic_customizations(&Value::Null, &Value::Null);
-        theme
+        ParsedColorThemeAssets::default().into_theme(kind, "__registry-defaults".into(), Arc::default(), true)
     }
 
     /// The theme's color, else the registry default; `None` where upstream resolves to no color.
