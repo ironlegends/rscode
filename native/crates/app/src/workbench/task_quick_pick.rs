@@ -796,30 +796,6 @@ mod tests {
         assert_eq!(capitalize("grunt"), "Grunt");
     }
 
-    #[gpui::test]
-    fn restored_recent_providers_resolve_exactly_and_legacy_ambiguity_is_not_guessed(cx: &mut gpui::TestAppContext) {
-        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("recent-provider-scope", &[], cx);
-        workbench.update(cx, |workbench, _| {
-            let parse = |folder| Task::from_dto(&json!({ "name": "build", "definition": { "type": "fixture" },
-                "source": { "label": "Fixture", "extensionId": "fixture.tasks", "scope": { "scheme": "file", "path": folder } },
-                "execution": { "customExecution": "customExecution" },
-            }), None, Some(Path::new("alpha"))).unwrap();
-            let (alpha, bravo) = (parse("alpha"), parse("bravo"));
-            workbench.add_recent_task(&alpha);
-            workbench.add_recent_task(&bravo);
-            let recent = workbench.recent_tasks(&[]);
-            assert_eq!(recent.len(), 2);
-            assert_eq!(resolve_picked_task(vec![alpha.clone(), bravo.clone()], &recent[0]), Some(bravo.clone()));
-
-            let legacy = json!({ "key": legacy_recent_key(&alpha), "label": alpha.label, "definition": alpha.definition, "folder": alpha.workspace_folder });
-            workbench.store_recent_tasks(vec![legacy]);
-            let legacy = workbench.recent_tasks(&[]).pop().unwrap();
-            assert_eq!(resolve_picked_task(vec![alpha, bravo.clone()], &legacy), None);
-            assert_eq!(resolve_picked_task(vec![bravo.clone()], &legacy), Some(bravo));
-        });
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     #[test]
     fn group_defaults() {
         let task = Task { group: Some(json!({ "_id": "build", "isDefault": true })), ..Task::default() };
@@ -971,5 +947,29 @@ mod tests {
             assert_eq!(workbench.workspace_storage.lock().unwrap().get(PINNED_KEY), Some("[]"));
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn restored_recent_providers_resolve_exactly_and_legacy_ambiguity_is_not_guessed(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("recent-provider-scope", &[], cx);
+        workbench.update(cx, |workbench, _| {
+            let parse = |folder| Task::from_dto(&json!({ "name": "build", "definition": { "type": "fixture" },
+                "source": { "label": "Fixture", "extensionId": "fixture.tasks", "scope": { "scheme": "file", "path": folder } },
+                "execution": { "customExecution": "customExecution" },
+            }), None, Some(Path::new("alpha"))).unwrap();
+            let (alpha, bravo) = (parse("alpha"), parse("bravo"));
+            workbench.add_recent_task(&alpha);
+            workbench.add_recent_task(&bravo);
+            let recent = workbench.recent_tasks(&[]);
+            assert_eq!(recent.len(), 2);
+            assert_eq!(resolve_picked_task(vec![alpha.clone(), bravo.clone()], &recent[0]), Some(bravo.clone()));
+
+            let legacy = json!({ "key": legacy_recent_key(&alpha), "label": alpha.label, "definition": alpha.definition, "folder": alpha.workspace_folder });
+            workbench.store_recent_tasks(vec![legacy]);
+            let legacy = workbench.recent_tasks(&[]).pop().unwrap();
+            assert_eq!(resolve_picked_task(vec![alpha, bravo.clone()], &legacy), None);
+            assert_eq!(resolve_picked_task(vec![bravo.clone()], &legacy), Some(bravo));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
