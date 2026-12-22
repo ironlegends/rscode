@@ -164,8 +164,9 @@ pub(crate) fn guess_compositor() -> &'static str {
     }
 }
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use config::configuration::Overrides;
@@ -324,7 +325,7 @@ fn main() -> anyhow::Result<()> {
     let application = application();
     // A click on the Dock icon without a window opens an empty one, as `app.on('activate')` does in app.ts.
     application.on_reopen(|cx| {
-        if cx.windows().is_empty() {
+        if cx.windows().is_empty() && !cx.try_global::<PendingStartupWindow>().is_some_and(|pending| pending.0) {
             open_window_or_log(WindowRequest::default(), cx);
         }
     });
@@ -356,7 +357,9 @@ fn main() -> anyhow::Result<()> {
             ui.minimized &= exact_restore.is_some();
         }
         let opens_startup = !opens_documents && (!no_cli_paths || restored.is_empty());
+        let (initial_opened, wait_initial) = futures::channel::oneshot::channel();
         cx.spawn(async move |cx| {
+            if wait_initial.await.is_err() { return; }
             let mut opened_urls = futures::StreamExt::chain(futures::stream::iter(launch_urls), urls);
             while let Some(opened) = futures::StreamExt::next(&mut opened_urls).await {
                 let opened = workbench::url_handler::with_following_documents(opened, &mut opened_urls, cx).await;
@@ -368,29 +371,27 @@ fn main() -> anyhow::Result<()> {
         cx.set_global(app);
         #[cfg(target_os = "macos")]
         workbench::watch_macos_quit(cx);
-        for window in restored {
-            open_window_or_log(restored_request(window), cx);
-        }
-        if opens_startup && let Err(error) = open_window(startup, cx) {
-            eprintln!("{error:#}");
-            std::process::exit(1);
-        }
-        // app.ts `resolveShellEnvironment(..., notifyOnError: true)` once the first window opened: to the focused one.
-        if let Some(message) = shell_env_error
-            && let Some(handle) = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|handle| handle.downcast::<Workbench>())
-        {
-            let _ = handle.update(cx, |workbench, window, cx| workbench.show_resolve_shell_env_error(message, window, cx));
-        }
-        workbench::menubar::install(cx);
-        if let Some(launches) = launches {
-            launch::handle_launches(launches, cx);
-        }
-        // windowsMainService.ts `open`: an exact restore of a hidden app hides it again.
-        if exact_restore.is_some_and(|exact| exact.hide_application) {
-            cx.hide();
-        } else {
-            cx.activate(true);
-        }
+        let requests = restored.into_iter().map(|window| (restored_request(window), false))
+            .chain(opens_startup.then_some((startup, true)));
+        open_startup_windows(requests, cx, move |cx| {
+            // app.ts `resolveShellEnvironment(..., notifyOnError: true)` after the first window opens, to the focused one.
+            if let Some(message) = shell_env_error
+                && let Some(handle) = cx.window_stack().unwrap_or_else(|| cx.windows()).into_iter().find_map(|handle| handle.downcast::<Workbench>())
+            {
+                let _ = handle.update(cx, |workbench, window, cx| workbench.show_resolve_shell_env_error(message, window, cx));
+            }
+            workbench::menubar::install(cx);
+            let _ = initial_opened.send(());
+            if let Some(launches) = launches {
+                launch::handle_launches(launches, cx);
+            }
+            // windowsMainService.ts `open`: an exact restore of a hidden app hides it again.
+            if exact_restore.is_some_and(|exact| exact.hide_application) {
+                cx.hide();
+            } else {
+                cx.activate(true);
+            }
+        });
     });
     // extensionHostStarter.ts `onWillShutdown`: the windows are closed; the extension hosts get their grace time to run
     // `deactivate` and exit before the process does. A launch meanwhile starts an instance of its own (main.ts unlinks
@@ -502,17 +503,138 @@ fn the_disable_flags_come_from_the_window_s_own_command_line() {
     assert_eq!(of(&["code"]), (false, Vec::new(), false));
 }
 
-/// `open_window` from a window's command: a failure is logged, the other windows stay.
+/// A Dock reopen must not duplicate a startup window still preparing its first frame.
+struct PendingStartupWindow(bool);
+impl gpui::Global for PendingStartupWindow {}
+
+const ALTERNATE_THEME_WAIT: Duration = Duration::from_secs(2);
+
+fn wait_for_startup_theme(
+    prepared: PreparedWindow, mut pending: workbench::themes::PendingColorTheme, cx: &mut App,
+    ready: impl FnOnce(PreparedWindow, theme::Theme, &mut App) + 'static,
+) {
+    use workbench::themes::{finish_alternate_color_theme, host_color_scheme, read_alternate_color_theme};
+    cx.set_global(PendingStartupWindow(true));
+    let stop = Arc::new(AtomicBool::new(false));
+    let on_quit = {
+        let stop = stop.clone();
+        cx.on_app_quit(move |_| {
+            stop.store(true, Ordering::Relaxed);
+            async {}
+        })
+    };
+    let expires = cx.background_executor().now() + ALTERNATE_THEME_WAIT;
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor();
+        let mut setting = prepared.theme_setting;
+        let theme = loop {
+            let (kind, candidates) = pending;
+            let remaining = expires.saturating_duration_since(executor.now());
+            let loaded = if remaining.is_zero() {
+                None
+            } else {
+                let stop_reader = stop.clone();
+                let read = executor.spawn(async move { read_alternate_color_theme(candidates, &stop_reader) });
+                let Some(loaded) = await_window_theme_assets(read, executor.timer(remaining), &stop).await else { return };
+                loaded
+            };
+            let changed = cx.update(|cx| changed_window_theme_plan(&prepared.settings, &prepared.color_themes, setting, host_color_scheme(cx)));
+            let Some((key, plan)) = changed else {
+                break finish_alternate_color_theme(kind, loaded.filter(|_| executor.now() < expires));
+            };
+            setting = key;
+            match plan {
+                ControlFlow::Break(theme) => break theme,
+                ControlFlow::Continue((kind, _)) if executor.now() >= expires => break theme::Theme::registry_defaults(kind),
+                ControlFlow::Continue(alternates) => pending = alternates,
+            }
+        };
+        drop(on_quit);
+        cx.update(|cx| {
+            cx.global_mut::<PendingStartupWindow>().0 = false;
+            ready(prepared, theme, cx);
+        });
+    }).detach();
+}
+
+fn changed_window_theme_plan(
+    settings: &Mutex<Settings>, entries: &[theme::ColorThemeEntry], previous: &str, host: workbench::themes::HostColorScheme,
+) -> Option<(&'static str, workbench::themes::ColorThemePlan)> {
+    use workbench::themes::{ConfiguredColorTheme, color_theme_setting_id};
+    let (key, snapshot) = {
+        let settings = settings.lock().unwrap();
+        let key = color_theme_setting_id(&settings, host);
+        if key == previous { return None; }
+        (key, ConfiguredColorTheme::snapshot(&settings, host))
+    };
+    Some((key, snapshot.resolve(entries)))
+}
+
+/// `None` cancels startup. An empty completed read picks registry colors, without a late palette swap.
+async fn await_window_theme_assets(
+    read: impl Future<Output = Option<workbench::themes::LoadedAlternateTheme>> + Unpin,
+    deadline: impl Future<Output = ()> + Unpin,
+    stop: &AtomicBool,
+) -> Option<Option<workbench::themes::LoadedAlternateTheme>> {
+    use futures::future::{Either, select};
+    let completed = select(read, deadline).await;
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(match completed {
+        Either::Left((loaded, _)) => loaded,
+        Either::Right(_) => {
+            stop.store(true, Ordering::Relaxed);
+            None
+        }
+    })
+}
+
+/// Keep restored-window order and the primary startup error handler, yielding only for unread alternatives.
+fn open_startup_windows(
+    mut requests: impl Iterator<Item = (WindowRequest, bool)> + 'static, cx: &mut App,
+    done: impl FnOnce(&mut App) + 'static,
+) {
+    fn finish(result: anyhow::Result<gpui::WindowHandle<Workbench>>, primary: bool) {
+        if let Err(error) = result {
+            if primary {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+            eprintln!("[windows] opening a window: {error:#}");
+        }
+    }
+    for (request, primary) in requests.by_ref() {
+        match prepare_window(request, cx) {
+            Err(error) => finish(Err(error), primary),
+            Ok((prepared, ui, ControlFlow::Break(theme))) => finish(open_prepared_window(prepared, ui, theme, cx), primary),
+            Ok((prepared, ui, ControlFlow::Continue(pending))) => {
+                wait_for_startup_theme(prepared, pending, cx, move |prepared, theme, cx| {
+                    finish(open_prepared_window(prepared, ui, theme, cx), primary);
+                    open_startup_windows(requests, cx, done);
+                });
+                return;
+            }
+        }
+    }
+    done(cx);
+}
+
+/// `open_window` from a window command: a failure is logged, the other windows stay.
 pub(crate) fn open_window_or_log(request: WindowRequest, cx: &mut App) {
     if let Err(error) = open_window(request, cx) {
         eprintln!("[windows] opening a window: {error:#}");
     }
 }
 
-/// windowsMainService.ts `openInBrowserWindow`: a window with its own settings, storage, trust, extension host and
-/// workbench, as each reference window has.
+/// Ordinary opens still finish before the next command routes to their windows.
 pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
-    let (prepared, ui) = prepare_window(request, cx)?;
+    let (prepared, ui, plan) = prepare_window(request, cx)?;
+    open_prepared_window(prepared, ui, workbench::themes::resolve_window_theme_inline(plan), cx)
+}
+
+/// windowsMainService.ts `openInBrowserWindow`: each real window starts with its own resolved theme.
+fn open_prepared_window(prepared: PreparedWindow, ui: Option<windows_state::UiState>, theme: theme::Theme, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
     let (mut options, minimized, simple_full_screen) = window_options(&prepared, ui, cx);
     // windowImpl.ts `setFullScreen`: restore the window first so GPUI does not open a native full-screen Space.
     let enters_simple_full_screen = match options.window_bounds {
@@ -529,7 +651,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
         // Once per platform window, not per workbench: the callback has no entity to end with, and a window that
         // loads another workbench (`load_in_window`) keeps it.
         workbench::title_bar_style::refresh_on_decorations_change(window);
-        cx.new(|cx| build_workbench(prepared, window, cx))
+        cx.new(|cx| build_workbench(prepared, theme, window, cx))
     })?;
     if minimized {
         window.update(cx, |_, window, _| window.minimize_window())?;
@@ -546,8 +668,9 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
 /// windowsMainService.ts `open` focuses the window it reused.
 #[cfg(not(test))]
 pub(crate) fn load_in_window(handle: gpui::AnyWindowHandle, request: WindowRequest, activate: bool, cx: &mut App) -> anyhow::Result<()> {
-    let (prepared, _) = prepare_window(request, cx)?;
-    workbench::host::replace_workbench(handle, activate, cx, |window, cx| build_workbench(prepared, window, cx))
+    let (prepared, _, plan) = prepare_window(request, cx)?;
+    let theme = workbench::themes::resolve_window_theme_inline(plan);
+    workbench::host::replace_workbench(handle, activate, cx, |window, cx| build_workbench(prepared, theme, window, cx))
 }
 
 /// A window's request with what `prepare_window` read for it: everything its workbench starts from but the platform
@@ -583,7 +706,7 @@ struct PreparedWindow {
     disable_all_in_env: bool,
     settings: Arc<Mutex<Settings>>,
     workspace_trust: workspace_trust::WorkspaceTrust,
-    theme: theme::Theme,
+    theme_setting: &'static str,
     file_icons: Option<file_icons::FileIconTheme>,
     color_themes: Vec<theme::ColorThemeEntry>,
     keybindings_file: PathBuf,
@@ -594,7 +717,7 @@ struct PreparedWindow {
 /// What a window's workbench starts from, read before there is a platform window: its profile, extensions, storage,
 /// settings, trust and theme; the request goes into the recently opened. With the size, place and mode of a restored
 /// window.
-fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(PreparedWindow, Option<windows_state::UiState>)> {
+fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(PreparedWindow, Option<windows_state::UiState>, workbench::themes::ColorThemePlan)> {
     let WindowRequest { workspace, files, development, host_debug, open_url, screenshot, screenshot_keys, screenshot_input, export_default_keybindings, backup_folder, ui, profile: cli_profile, no_recent_entry, native_title_bar } = request;
     let app = cx.global::<AppState>();
     let (args, runtime, user_data, app_root, builtins, shared_storage) = (app.args.clone(), app.runtime, app.user_data.clone(), app.app_root.clone(), app.builtins.clone(), app.shared_storage.clone());
@@ -714,9 +837,13 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
         }
     }
     let color_themes = theme::color_themes(&extensions)?;
-    let theme = match flag_value("--theme") {
-        Some(theme_id) => load_theme(&extensions, &theme_id)?,
-        None => workbench::themes::resolve_configured_color_theme(&color_themes, &settings, workbench::themes::host_color_scheme(cx)),
+    let (theme_setting, theme) = match flag_value("--theme") {
+        Some(theme_id) => ("", ControlFlow::Break(load_theme(&extensions, &theme_id)?)),
+        None => {
+            use workbench::themes::{color_theme_setting_id, host_color_scheme, plan_configured_color_theme};
+            let host = host_color_scheme(cx);
+            (color_theme_setting_id(&settings, host), plan_configured_color_theme(&color_themes, &settings, host))
+        }
     };
     let file_icons = settings_file_icons_reporting_errors(&extensions, &settings, |error| {
         eprintln!("loading the file icon theme: {error:#}");
@@ -754,14 +881,14 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
         disable_all_in_env,
         settings,
         workspace_trust,
-        theme,
+        theme_setting,
         file_icons,
         color_themes,
         keybindings_file,
         window_decorations,
         extension_tests,
     };
-    Ok((prepared, ui))
+    Ok((prepared, ui, theme))
 }
 
 /// The platform window of a new workbench window, which reads the other windows: windowsStateHandler.ts
@@ -799,7 +926,7 @@ fn window_options(prepared: &PreparedWindow, ui: Option<windows_state::UiState>,
 
 /// The workbench of a window `prepare_window` read, in a new window (`open_window`) or in one that loads again
 /// (`load_in_window`).
-fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui::Context<Workbench>) -> Workbench {
+fn build_workbench(prepared: PreparedWindow, theme: theme::Theme, window: &mut Window, cx: &mut gpui::Context<Workbench>) -> Workbench {
     let PreparedWindow {
         workspace,
         files,
@@ -831,7 +958,6 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
         disable_all_in_env,
         settings,
         workspace_trust,
-        theme,
         file_icons,
         color_themes,
         keybindings_file,
@@ -1066,8 +1192,48 @@ fn save_screenshot(_window: &Window, _path: &std::path::Path) -> anyhow::Result<
 }
 
 #[test]
+fn window_theme_deadline_finishes_once_and_shutdown_prevents_apply() {
+    use futures::executor::block_on;
+    use std::future::{pending, ready};
+    let stop = AtomicBool::new(false);
+    let loaded = block_on(await_window_theme_assets(pending(), ready(()), &stop)).unwrap();
+    let fallback = workbench::themes::finish_alternate_color_theme(theme::ThemeKind::Dark, loaded);
+    assert!(fallback.registry_fallback, "a stalled alternate does not hold window creation");
+    assert!(stop.load(Ordering::Relaxed), "the worker must stop before later reads");
+    assert!(block_on(await_window_theme_assets(ready(None), pending(), &stop)).is_none(), "late completion must not apply");
+}
+
+#[test]
+fn startup_alternate_rechecks_the_setting_when_system_appearance_changes() {
+    use workbench::themes::HostColorScheme;
+    let root = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
+    let mut extension = exthost::scan::scan_extension(&root, true).unwrap();
+    Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
+        { "id": "Pending Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
+        { "id": "Pending Light", "uiTheme": "vs", "path": "themes/light_plus.json" }
+    ]);
+    let candidates = theme::color_themes(&[extension]).unwrap();
+    let user = std::env::temp_dir().join(format!("rscode-startup-appearance-{}", std::process::id()));
+    std::fs::create_dir(&user).unwrap();
+    let file = user.join("settings.json");
+    let original = r#"{ "window.autoDetectColorScheme": true, "workbench.preferredDarkColorTheme": "absent", "workbench.preferredLightColorTheme": "absent" }"#;
+    std::fs::write(&file, original).unwrap();
+    let settings = Mutex::new(Settings::load(Registry::with_extensions(&[]), user.clone(), None));
+    let key = "workbench.preferredDarkColorTheme";
+    let host = |dark| HostColorScheme { dark, high_contrast: false };
+    assert!(changed_window_theme_plan(&settings, &candidates, key, host(true)).is_none());
+    let Some((light_key, ControlFlow::Continue((kind, alternate)))) =
+        changed_window_theme_plan(&settings, &candidates, key, host(false)) else { panic!("select a light alternate") };
+    assert_eq!(light_key, "workbench.preferredLightColorTheme");
+    assert_eq!(kind, theme::ThemeKind::Light);
+    assert_eq!(alternate[0].settings_id, "Pending Light");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    std::fs::remove_dir_all(user).unwrap();
+}
+
+#[test]
 fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
-    use workbench::themes::{HostColorScheme, resolve_configured_color_theme};
+    use workbench::themes::{HostColorScheme, finish_alternate_color_theme, plan_configured_color_theme, read_alternate_color_theme};
     let user = std::env::temp_dir().join(format!("rscode-startup-theme-{}", std::process::id()));
     let settings = Settings::load(Registry::with_extensions(&[]), user, None);
     let alternative = ScannedExtension {
@@ -1082,9 +1248,10 @@ fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
     let extensions = [alternative];
     let available = theme::color_themes(&extensions).unwrap();
     let host = |dark, high_contrast| HostColorScheme { dark, high_contrast };
-    let selected = resolve_configured_color_theme(&available, &settings, host(true, false));
+    let ControlFlow::Continue((kind, candidates)) = plan_configured_color_theme(&available, &settings, host(true, false)) else { panic!("await the eligible contribution") };
+    let selected = finish_alternate_color_theme(kind, read_alternate_color_theme(candidates, &AtomicBool::new(false)));
     assert_eq!(selected.settings_id, "Fixture Dark");
-    let mut fallback = resolve_configured_color_theme(&available[..2], &settings, host(true, false));
+    let ControlFlow::Break(mut fallback) = plan_configured_color_theme(&available[..2], &settings, host(true, false)) else { panic!("registry immediately available") };
     assert_eq!((fallback.kind, fallback.registry_fallback), (theme::ThemeKind::Dark, true));
     assert!(fallback.color("editor.foreground").is_some() && fallback.color("editor.background").is_some());
     assert!(selected.color("fixture.accent").is_some());

@@ -76,21 +76,36 @@ pub fn color_theme_setting_id(settings: &Settings, host: HostColorScheme) -> &'s
     COLOR_THEME_SETTING
 }
 
-/// `workbenchThemeService.ts` `initialize`: configured theme, registered default, enabled theme of the
-/// active kind (dark in manual mode), then the color registry. Never writes settings.
-pub(crate) fn resolve_configured_color_theme(
+/// `workbenchThemeService.ts` `initialize`: prefer configured and registered defaults, then an enabled
+/// theme of the active kind (dark in manual mode), then the registry. No settings write.
+pub(crate) fn plan_configured_color_theme(
     themes: &[ColorThemeEntry], settings: &Settings, host: HostColorScheme,
-) -> Theme {
-    match ConfiguredColorTheme::snapshot(settings, host).resolve(themes) {
+) -> ColorThemePlan {
+    ConfiguredColorTheme::snapshot(settings, host).resolve(themes)
+}
+
+pub(crate) type PendingColorTheme = (ThemeKind, Vec<ColorThemeEntry>);
+pub(crate) type ColorThemePlan = ControlFlow<Theme, PendingColorTheme>;
+pub(crate) type LoadedAlternateTheme = (ColorThemeEntry, ParsedColorThemeAssets);
+
+pub(crate) fn read_alternate_color_theme(candidates: Vec<ColorThemeEntry>, stop: &AtomicBool) -> Option<LoadedAlternateTheme> {
+    candidates.into_iter().take_while(|_| !stop.load(Ordering::Relaxed))
+        .find_map(|entry| entry.read_automatic_assets().ok().map(|data| (entry, data)))
+}
+
+pub(crate) fn finish_alternate_color_theme(kind: ThemeKind, loaded: Option<LoadedAlternateTheme>) -> Theme {
+    loaded.map(|(entry, data)| entry.build_from_assets(data)).unwrap_or_else(|| Theme::registry_defaults(kind))
+}
+
+/// Normal open/reload calls must deliver the window before another URL/CLI request can route to it.
+pub(crate) fn resolve_window_theme_inline(plan: ColorThemePlan) -> Theme {
+    match plan {
         ControlFlow::Break(theme) => theme,
-        ControlFlow::Continue((kind, candidates)) => candidates.into_iter().find_map(|entry| entry.load().ok())
-            .unwrap_or_else(|| Theme::registry_defaults(kind)),
+        ControlFlow::Continue((kind, candidates)) => finish_alternate_color_theme(kind, read_alternate_color_theme(candidates, &AtomicBool::new(false))),
     }
 }
 
-type PendingColorTheme = (ThemeKind, Vec<ColorThemeEntry>);
-
-struct ConfiguredColorTheme {
+pub(crate) struct ConfiguredColorTheme {
     configured: Option<Value>,
     default: Option<String>,
     kind: ThemeKind,
@@ -98,7 +113,7 @@ struct ConfiguredColorTheme {
 
 impl ConfiguredColorTheme {
     /// Own the selection so a settings guard can be dropped before reading any assets.
-    fn snapshot(settings: &Settings, host: HostColorScheme) -> Self {
+    pub(crate) fn snapshot(settings: &Settings, host: HostColorScheme) -> Self {
         let key = color_theme_setting_id(settings, host);
         let configured = settings.get_value(Some(key), &Default::default());
         let default = settings.registry.property(key).expect("the color theme settings are registered").default.as_str().map(str::to_owned);
@@ -112,7 +127,7 @@ impl ConfiguredColorTheme {
     }
 
     /// A resolved palette stops here. Otherwise the caller owns the ordered, still-unread alternates.
-    fn resolve(self, themes: &[ColorThemeEntry]) -> ControlFlow<Theme, PendingColorTheme> {
+    pub(crate) fn resolve(self, themes: &[ColorThemeEntry]) -> ColorThemePlan {
         if let Some(theme) = self.named(themes) {
             return ControlFlow::Break(theme);
         }
@@ -490,19 +505,16 @@ impl Workbench {
 
     fn start_automatic_color_restore(&mut self, cx: &mut Context<Self>) {
         let Some((revision, kind, candidates, stop)) = self.automatic_color_restore.take_next() else { return };
-        let read = cx.background_executor().spawn(async move {
-            candidates.into_iter().take_while(|_| !stop.load(Ordering::Relaxed))
-                .find_map(|entry| entry.read_automatic_assets().ok().map(|data| (entry, data)))
-        });
+        let read = cx.background_executor().spawn(async move { read_alternate_color_theme(candidates, &stop) });
         cx.spawn(async move |workbench, cx| {
             let resolved = read.await;
             let _ = workbench.update(cx, |w, cx| w.complete_automatic_color_restore(revision, kind, resolved, cx));
         }).detach();
     }
 
-    fn complete_automatic_color_restore(&mut self, revision: u64, kind: ThemeKind, resolved: Option<(ColorThemeEntry, ParsedColorThemeAssets)>, cx: &mut Context<Self>) {
+    fn complete_automatic_color_restore(&mut self, revision: u64, kind: ThemeKind, resolved: Option<LoadedAlternateTheme>, cx: &mut Context<Self>) {
         if self.automatic_color_restore.finished(revision) {
-            let theme = resolved.map(|(entry, data)| entry.build_from_assets(data)).unwrap_or_else(|| Theme::registry_defaults(kind));
+            let theme = finish_alternate_color_theme(kind, resolved);
             self.apply_or_hold_automatic_color_theme(theme, cx);
         }
         self.start_automatic_color_restore(cx);
