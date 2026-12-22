@@ -461,14 +461,12 @@ impl Theme {
     }
 
     fn resolve(&self, key: &str) -> Option<Rgba> {
-        self.palette().color(key, true)
-    }
-
-    pub(crate) fn editor_color(&self, key: &str) -> Rgba {
-        self.color(key).unwrap_or_else(|| {
-            // Token styles still need editor colors if the set of contributed defaults later changes.
-            ColorPalette { kind: self.kind, colors: None, custom_colors: None, extension_colors: None }
-                .color(key, false).expect("built-in editor colors have defaults")
+        self.palette().color(key, true).or_else(|| {
+            // Keep renderer and token styles usable if the contributed defaults later change.
+            if !matches!(key, "editor.foreground" | "editor.background") {
+                return None;
+            }
+            ColorPalette { kind: self.kind, colors: None, custom_colors: None, extension_colors: None }.color(key, false)
         })
     }
 
@@ -2115,7 +2113,7 @@ mod tests {
                 { "id": "B Complete", "uiTheme": "vs-dark", "path": "complete.json" }
             ], "colors": [{ "id": "editor.foreground", "defaults": { "light": "#343434" } }] } }).into(),
         };
-        let entries = color_themes(&[extension]).unwrap();
+        let entries = color_themes(std::slice::from_ref(&extension)).unwrap();
         let [sparse, complete] = entries.as_slice() else { panic!("two recovery candidates") };
         assert!(sparse.read_automatic_assets().is_ok(), "parse success is not palette eligibility");
         assert!(!sparse.automatic_palette_is_usable(&sparse.read_automatic_assets().unwrap()));
@@ -2123,6 +2121,14 @@ mod tests {
         let selected = finish_alternate_color_theme(ThemeKind::Dark, read_alternate_color_theme(entries, &std::sync::atomic::AtomicBool::new(false)));
         assert_eq!(selected.settings_id, "B Complete");
         assert_eq!(selected.color("editor.background").map(hex).as_deref(), Some("#101010ff"));
+
+        let mut registered = extension.clone();
+        Arc::make_mut(&mut registered.description)["contributes"]["colors"][0]["defaults"]["dark"] = json!("#c0c0c0");
+        let mut live = color_themes(&[registered]).unwrap()[0].load().unwrap();
+        assert_eq!(live.color("editor.foreground").map(hex).as_deref(), Some("#c0c0c0ff"));
+        live.set_extension_colors(&[extension]);
+        assert_eq!(live.color("editor.foreground"), Theme::registry_defaults(ThemeKind::Dark).color("editor.foreground"));
+        assert!(live.color("fixture.unregistered").is_none());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -2130,9 +2136,13 @@ mod tests {
     fn palette_resolution_handles_missing_values_without_exceeding_its_budget() {
         let theme = Theme::registry_defaults(ThemeKind::Dark);
         let resolver = theme.palette();
-        assert_eq!(theme.editor_color("editor.background"), theme.color("editor.background").unwrap());
+        assert!(theme.color("editor.background").is_some());
         assert!(resolver.resolve("editor.background", true, &mut 0).is_none());
         assert!(resolver.color("missing.fixture.color", true).is_none());
+        static SOLID: ColorValue = ColorValue::Hex("#010203");
+        let composite = ColorValue::Opaque(&SOLID, &SOLID);
+        assert!(resolver.evaluate(&composite, &mut 2).is_none());
+        assert_eq!(resolver.evaluate(&composite, &mut 3).map(hex).as_deref(), Some("#010203ff"));
     }
 
     #[test]

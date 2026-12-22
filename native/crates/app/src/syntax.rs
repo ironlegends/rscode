@@ -32,7 +32,7 @@ const MAX_TOKENIZATION_LINE_LENGTH: usize = 20_000;
 /// `ColorThemeData.tokenColors`: the editor colors as the default rule, then the theme's rules, then
 /// the `token.*-token` defaults unless the theme sets `token.info-token`.
 pub fn token_theme(theme: &Theme, rules: &[Value]) -> textmate::Theme {
-    let editor_hex = |key: &str| css_hex(theme.editor_color(key));
+    let editor_hex = |key: &str| css_hex(theme.color(key).expect("editor colors have registry defaults"));
     let mut result = vec![json!({ "settings": { "foreground": editor_hex("editor.foreground"), "background": editor_hex("editor.background") } })];
     let has_default_tokens = rules.iter().any(|rule| rule["scope"] == "token.info-token" && rule["settings"].is_object());
     let defaults = if has_default_tokens { Vec::new() } else { default_token_colors(theme.kind) };
