@@ -292,7 +292,12 @@ impl Workbench {
                 }
                 debug_assert_eq!(button, CONFIGURE_BUTTON);
                 self.hide_quick_input_by_id(id, window, cx);
-                if task.configures && task.id.starts_with(RECENT_ID_PREFIX) && !super::task_configure::is_contributed(&task) {
+                if task.configures && task.source.is_null()
+                    && task.provider.as_ref().is_none_or(|(_, provider)| task.id.strip_prefix(RECENT_ID_PREFIX) != Some(provider.as_str()))
+                {
+                    // Older snapshots with no proven origin must not turn Configure into a folder write.
+                    self.run_configure_tasks(window, cx);
+                } else if task.configures && task.id.starts_with(RECENT_ID_PREFIX) && !super::task_configure::is_contributed(&task) {
                     if task.from_workspace_file {
                         if let Some(path) = self.workspace().and_then(|workspace| workspace.file.clone()) {
                             self.open_tasks_file(path, false, window, cx);
@@ -712,8 +717,8 @@ impl Workbench {
                 definition: entry["definition"].clone(),
                 workspace_folder: entry["folder"].as_str().map(PathBuf::from),
                 provider: serde_json::from_value(entry["provider"].clone()).ok(),
-                source: entry["configuration"][0].clone(),
-                from_workspace_file: entry["configuration"][1] == true,
+                source: entry["origin"][0].clone(),
+                from_workspace_file: entry["origin"][1] == true,
                 configures: true,
                 ..Task::default()
             };
@@ -748,8 +753,8 @@ impl Workbench {
         if let Some(provider) = &task.provider {
             entry["provider"] = json!(provider);
         }
-        if task.execution.is_some() && task.definition["type"] != CUSTOMIZED_TASK_TYPE && !super::task_configure::is_contributed(task) {
-            entry["configuration"] = json!([task.source, task.from_workspace_file]);
+        if task.execution.is_some() && task.definition["type"] != CUSTOMIZED_TASK_TYPE && !task.source.is_null() {
+            entry["origin"] = json!([task.source, task.from_workspace_file]);
         }
         entries.insert(0, entry);
         entries.truncate(limit);
@@ -1039,8 +1044,8 @@ mod tests {
 
             workbench.tasks = service();
             let mut stored = workbench.stored_recent_tasks();
-            assert_eq!(stored[0]["configuration"][0], json!({ "label": "User" }));
-            stored[0].as_object_mut().unwrap().remove("configuration");
+            assert_eq!(stored[0]["origin"][0], json!({ "label": "User" }));
+            stored[0].as_object_mut().unwrap().remove("origin");
             workbench.store_recent_tasks(stored);
             workbench.show_run_task_picker(None, window, cx);
             let id = workbench.quick_inputs.find_id(|owner| matches!(owner, Owner::Tasks(_))).unwrap();
@@ -1057,6 +1062,26 @@ mod tests {
             workbench.task_pick_event(id, Event::TriggerItemButton(handle, gear as i64, None), window, cx);
             assert_eq!(workbench.editors.active().unwrap().document().path, user_tasks);
         });
+        workbench.update_in(cx, |workbench, window, cx| {
+            let configuration = workbench.configured_tasks().into_iter().find(Task::is_user).unwrap();
+            let mut raw = provider(&bravo, "profile").to_dto();
+            raw["source"]["scope"] = json!(2);
+            raw["_id"] = json!("");
+            let global = Task::from_dto(&raw, definitions.first(), Some(&alpha)).unwrap().customize(&configuration);
+            assert!(global.provider.is_none());
+            workbench.store_recent_tasks(vec![json!({
+                "key": recent_key(&global), "label": global.label, "definition": global.definition, "folder": global.workspace_folder,
+            })]);
+            workbench.show_run_task_picker(None, window, cx);
+            let id = workbench.quick_inputs.find_id(|owner| matches!(owner, Owner::Tasks(_))).unwrap();
+            let Entry::Item(first) = &workbench.quick_inputs.get(id).unwrap().items()[1] else { unreachable!() };
+            let (handle, gear) = (first.handle, first.buttons.iter().position(|button| button.handle == CONFIGURE_BUTTON).unwrap());
+            workbench.task_pick_event(id, Event::TriggerItemButton(handle, gear as i64, None), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| {
+            workbench.quick_inputs.find_id(|owner| matches!(owner, Owner::Tasks(picker) if picker.action == PickAction::Configure)).is_some()
+        }), "a legacy unscoped recent task requires explicit selection, never a folder override");
         for folder in [&alpha, &bravo] {
             assert_eq!(std::fs::read_to_string(folder.join(".vscode/tasks.json")).unwrap(), local);
         }
