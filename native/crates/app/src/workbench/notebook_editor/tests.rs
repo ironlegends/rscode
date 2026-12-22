@@ -103,12 +103,15 @@ fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut
         let cells = &w.host.notebooks.models[0].cells;
         (cells[0].handle, cells[1].handle)
     });
+    run(&workbench, "notebook.fold", cx);
+    assert!(workbench.read_with(cx, |w, _| w.notebook_views.views[&w.active_notebook_editor().unwrap().tab_model_id].collapsed.contains(&markup)));
     run(&workbench, "notebook.cell.edit", cx);
     cx.simulate_keystrokes("shift-enter");
     cx.run_until_parked();
     workbench.update_in(cx, |w, window, _| {
         let editor = w.active_notebook_editor().unwrap();
         assert_eq!(editor.focus, 1, "Shift+Enter selects the already present next cell");
+        assert!(!w.notebook_views.views[&editor.tab_model_id].collapsed.contains(&markup), "the selected cell is visible");
         assert!(!w.notebook_views.views[&editor.tab_model_id].editing.contains(&markup));
         assert!(w.notebook_views.list_focus.is_focused(window));
         assert_eq!(w.notebook_views.views[&editor.tab_model_id].scroll_top, 0., "firstLine keeps the already visible line in place");
@@ -163,6 +166,10 @@ fn without_undo_redo_per_cell_undo_takes_cell_edits_and_cell_text_edits_in_order
     assert_eq!(sources(&workbench, cx), ["1x", ""]);
     run(&workbench, "undo", cx);
     assert_eq!(sources(&workbench, cx), ["1x"]);
+    workbench.read_with(cx, |w, _| {
+        let editor = w.active_notebook_editor().unwrap();
+        assert_eq!((editor.focus, editor.selections.as_slice()), (0, &[(0, 1)][..]));
+    });
     run(&workbench, "undo", cx);
     assert_eq!(sources(&workbench, cx), ["x"]);
     run(&workbench, "redo", cx);

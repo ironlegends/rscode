@@ -417,8 +417,8 @@ impl Workbench {
         let next = model.cells.get(index + 1).map(|cell| cell.handle);
         let adding = insert || next.is_none();
         let editor = adding && (!insert || self.editor_focus.is_focused(window));
-        if kind == MARKUP && let Some(view) = self.notebook_views.views.get_mut(&tab) {
-            view.editing.remove(&handle);
+        if kind == MARKUP && self.notebook_views.views.get_mut(&tab).is_some_and(|view| view.editing.remove(&handle)) {
+            cx.notify();
         }
         let next = if adding {
             if self.host.notebooks.interactives.iter().any(|interactive| interactive.notebook == key) {

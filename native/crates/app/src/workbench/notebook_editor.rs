@@ -677,9 +677,18 @@ impl Workbench {
     pub(super) fn focus_notebook_cell(&mut self, tab: u32, handle: u64, editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(notebook_editor) = self.host.notebooks.editors.iter_mut().find(|notebook_editor| notebook_editor.tab_model_id == tab) else { return };
         notebook_editor.input_focused = false;
-        let Some(index) = self.host.notebooks.models.iter().find(|model| model.uri_string() == notebook_editor.notebook).and_then(|model| model.index_of_handle(handle)) else { return };
+        let Some(model) = self.host.notebooks.models.iter().find(|model| model.uri_string() == notebook_editor.notebook) else { return };
+        let Some(index) = model.index_of_handle(handle) else { return };
         notebook_editor.focus = index;
         notebook_editor.selections = vec![(index, index + 1)];
+        if self.notebook_views.views.get(&tab).is_some_and(|view| !view.collapsed.is_empty()) {
+            // foldingModel.ts opens only the ancestors hiding the selection, not the selected header itself.
+            let ranges = self.notebook_folding_ranges(model);
+            let view = self.notebook_views.views.entry(tab).or_default();
+            for (start, _) in ranges.into_iter().filter(|&(start, end)| start < index && index <= end) {
+                view.collapsed.remove(&model.cells[start].handle);
+            }
+        }
         self.editors_changed(cx);
         match editor {
             true => window.focus(&self.editor_focus, cx),
@@ -1716,7 +1725,20 @@ impl Workbench {
             Direction::Redo => self.apply_notebook_edits(notebook, redo, cx).map(drop),
             Direction::Undo => undo.iter().try_for_each(|edit| self.apply_notebook_edits(notebook, std::slice::from_ref(edit), cx).map(drop)),
         };
-        applied.map_err(|error| error["message"].as_str().unwrap_or("Error").to_owned())
+        applied.map_err(|error| error["message"].as_str().unwrap_or("Error").to_owned())?;
+        if let Some(model) = self.host.notebooks.model(notebook) {
+            let len = model.cells.len();
+            let mut changed = false;
+            for editor in self.host.notebooks.editors.iter_mut().filter(|editor| editor.notebook == notebook && editor.focus >= len) {
+                editor.focus = len.saturating_sub(1);
+                editor.selections = (len > 0).then_some((editor.focus, len)).into_iter().collect();
+                changed = true;
+            }
+            if changed {
+                self.editors_changed(cx);
+            }
+        }
+        Ok(())
     }
 
     /// notebookUndoRedo.ts over `NotebookViewModel.undo` / `redo`: with the notebook editor focused, the
@@ -1760,17 +1782,7 @@ impl Workbench {
             Direction::Redo => service.borrow_mut().redo(&key),
         };
         self.run_undo_steps(service, next, window, cx);
-        let Some(&(first, _, _)) = cells.first() else {
-            let len = self.host.notebooks.model(&key).map_or(0, |model| model.cells.len());
-            if let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab)
-                && editor.focus >= len
-            {
-                editor.focus = len.saturating_sub(1);
-                editor.selections = (len > 0).then_some((editor.focus, len)).into_iter().collect();
-                self.editors_changed(cx);
-            }
-            return Some(crate::commands::Outcome::done());
-        };
+        let Some(&(first, _, _)) = cells.first() else { return Some(crate::commands::Outcome::done()) };
         let view = self.notebook_views.views.entry(tab).or_default();
         view.editing.extend(cells.iter().filter(|(_, _, markup)| *markup).map(|(_, handle, _)| *handle));
         if let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab) {
