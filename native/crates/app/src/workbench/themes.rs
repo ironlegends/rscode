@@ -134,10 +134,10 @@ impl ConfiguredColorTheme {
         }
     }
 
-    /// Only the explicitly configured theme is read inline by live restore. The worker tries its default first.
+    /// Live restore reads a non-default choice inline; even the implicit effective default goes to the worker.
     fn resolve_live(self, themes: &[ColorThemeEntry]) -> ColorThemePlan {
         let [configured, default] = self.named(themes);
-        match configured.and_then(|entry| entry.load().ok()) {
+        match configured.filter(|entry| default.is_none_or(|default| entry.settings_id != default.settings_id)).and_then(|entry| entry.load().ok()) {
             Some(theme) => ControlFlow::Break(theme),
             None => self.pending(themes, default),
         }
