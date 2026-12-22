@@ -46,6 +46,8 @@ fn a_notebook_shown_as_repl_executes_its_last_cell(cx: &mut TestAppContext) {
     let shown = workbench.update_in(cx, |workbench, window, cx| {
         workbench.host.notebooks.held.push(key.clone());
         workbench.add_notebook(uri.clone(), "jupyter-notebook", &data, true, cx);
+        let kernel = json!({"id": "qa/repl", "notebookType": "jupyter-notebook", "label": "QA", "supportedLanguages": ["python"], "extensionLocation": {"scheme": "file", "path": "/ext"}});
+        drop(workbench.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(3), kernel], window, cx));
         workbench.handle_notebook_request("MainThreadNotebookEditors", "$tryShowNotebookDocument", &[uri.clone(), json!("repl"), json!({ "preserveFocus": false })], window, cx)
     });
     cx.run_until_parked();
@@ -76,6 +78,16 @@ fn a_notebook_shown_as_repl_executes_its_last_cell(cx: &mut TestAppContext) {
     run(&workbench, "type", vec![json!({ "text": "1+1" })], cx);
     assert_eq!(sources(&workbench, cx), ["# Notes", "1+1"], "the input box is the last cell");
     run(&workbench, "repl.execute", Vec::new(), cx);
+    let history = workbench.read_with(cx, |w, _| w.host.notebooks.models[0].cells[1].handle);
+    let expect_history_run = |cx: &mut VisualTestContext| {
+        let mut calls = receiver.try_iter().filter(|msg| msg.method == "$executeCells");
+        let call = calls.next().expect("the history cell reaches the kernel");
+        assert_eq!(call.args, vec![json!(3), uri.clone(), json!([history])]);
+        assert!(calls.next().is_none(), "exactly one execution per command");
+        call.reply.unwrap().send(Ok(Value::Null)).unwrap();
+        cx.run_until_parked();
+    };
+    expect_history_run(cx);
     assert_eq!(sources(&workbench, cx), ["# Notes", "1+1", ""]);
     let most_recent = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window)["mostRecentReplEditor"].clone());
     assert_eq!(most_recent, json!(key));
@@ -89,6 +101,7 @@ fn a_notebook_shown_as_repl_executes_its_last_cell(cx: &mut TestAppContext) {
     run(&workbench, "type", vec![json!({ "text": "x" })], cx);
     assert_eq!(sources(&workbench, cx)[1], "1+1", "history cells are read-only");
     run(&workbench, "notebook.cell.executeAndSelectBelow", Vec::new(), cx);
+    expect_history_run(cx);
     assert_eq!(workbench.read_with(cx, |workbench, _| workbench.host.notebooks.editors[0].focus), 1, "Shift+Enter on the last history cell never selects the input");
 
     let (dirty, badge) = workbench.read_with(cx, |workbench, _| (workbench.tab_shows_dirty(workbench.editors.active_index().unwrap()), workbench.dirty_working_copy_count()));
