@@ -1072,18 +1072,21 @@ impl Workbench {
         let owner = Rc::downgrade(run);
         let mut terminals = Vec::new();
         for task in &mut self.tasks.active {
+            let waiters = task.waiters.len() + task.debug_waiters.len();
             task.waiters.retain(|(_, waiter)| waiter.as_ref().is_none_or(|waiter| !waiter.ptr_eq(&owner)));
             task.debug_waiters.retain(|waiter| !waiter.ptr_eq(&owner));
-            if task.debug_owner.as_ref().is_some_and(|started| Rc::ptr_eq(started, run)) {
-                // A terminal still needed by independent work outlives the debug run that started it.
-                task.debug_owner = None;
-                let shared = task.waiters.iter().any(|(reply, _)| !reply.is_canceled())
-                    || task.debug_waiters.iter().filter_map(Weak::upgrade).any(|waiter| {
-                        waiter.inactive_waiter.borrow().as_ref().is_some_and(|reply| !reply.is_canceled())
-                    });
-                if !shared {
-                    terminals.push(task.terminal);
-                }
+            let left = waiters != task.waiters.len() + task.debug_waiters.len();
+            // Keep the creator's provenance until a related cancellation removes the last waiter.
+            // An ordinary Run already relinquishes this ownership when it joins.
+            if !task.debug_owner.as_ref().is_some_and(|started| started.cancel.borrow().is_none() && (left || Rc::ptr_eq(started, run))) {
+                continue;
+            }
+            let shared = task.waiters.iter().any(|(reply, _)| !reply.is_canceled())
+                || task.debug_waiters.iter().filter_map(Weak::upgrade).any(|waiter| {
+                    waiter.inactive_waiter.borrow().as_ref().is_some_and(|reply| !reply.is_canceled())
+                });
+            if !shared {
+                terminals.push(task.terminal);
             }
         }
         for terminal in terminals {
@@ -1344,6 +1347,28 @@ mod tests {
         let messages: Vec<_> = host.try_iter().collect();
         assert!(!messages.iter().any(|message| message.method == "$onDidStartTask"));
         assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
+    }
+
+    #[gpui::test]
+    fn the_last_debug_cancellation_stops_a_shared_prerequisite_in_either_order(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("last-debug-prerequisite", &[], cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            for owner_first in [true, false] {
+                let task = Task { id: "prepare".into(), execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
+                let (owner, borrower) = (Rc::new(DebugTaskRun::default()), Rc::new(DebugTaskRun::default()));
+                let started = workbench.run_task_for_debug(task.clone(), owner.clone(), window, cx);
+                let joined = workbench.run_task_for_debug(task, borrower.clone(), window, cx);
+                assert!(matches!(&started, DebugTaskWait::Exit(_)));
+                assert!(matches!(&joined, DebugTaskWait::Inactive(_, None)));
+                let terminal = workbench.tasks.active[0].terminal;
+                let (first, last) = if owner_first { (&owner, &borrower) } else { (&borrower, &owner) };
+                workbench.cancel_debug_run(first, window, cx);
+                assert!(workbench.runs_task(terminal), "the remaining debug start still needs the terminal");
+                workbench.cancel_debug_run(last, window, cx);
+                assert!(!workbench.runs_task(terminal), "no debug start still needs this unadopted terminal");
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
