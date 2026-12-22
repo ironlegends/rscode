@@ -56,8 +56,8 @@ pub struct Task {
     pub workspace_folder: Option<PathBuf>,
     /// The provider's scope is independent of the task's configuration source and default cwd.
     pub provider: Option<(PathBuf, String)>,
-    // Only needed by a folderless custom execution after its configuration replaces its local ID.
-    pub(crate) folderless_callback: Option<String>,
+    // A configured folderless alias replaces both the provider ID and source in its DTO.
+    pub(crate) folderless_provider: Option<(String, String)>,
     /// Configured in the workspace file, even when its execution directory is the first folder.
     pub from_workspace_file: bool,
     /// A tasks.json entry for a contributed type (`ConfiguringTask`), merged with the provided task when run.
@@ -126,7 +126,7 @@ impl Task {
         };
         Some(Task {
             provider: folder.map(|folder| (folder, id.clone())),
-            folderless_callback: None,
+            folderless_provider: None,
             id,
             label: format!("{}: {name}", source["label"].as_str().unwrap_or_default()),
             name: name.to_owned(),
@@ -154,8 +154,8 @@ impl Task {
     pub fn customize(&self, configuration: &Task) -> Task {
         let mut task = self.clone();
         task.id = self.configuration_id(configuration);
-        if task.provider.is_none() && task.execution.as_ref().is_some_and(|execution| execution["customExecution"] == "customExecution") {
-            task.folderless_callback = Some(self.custom_execution_id().to_owned());
+        if task.provider.is_none() {
+            task.folderless_provider.get_or_insert_with(|| (self.source["extensionId"].as_str().unwrap_or_default().to_owned(), self.id.clone()));
         }
         task.name = configuration.name.clone();
         task.label = configuration.label.clone();
@@ -205,7 +205,7 @@ impl Task {
 
     pub(crate) fn custom_execution_id(&self) -> &str {
         // The extension registered its callback under the provider ID, not the configured alias.
-        self.provider.as_ref().map(|(_, id)| id.as_str()).or(self.folderless_callback.as_deref()).unwrap_or(&self.id)
+        self.provider.as_ref().map(|(_, id)| id.as_str()).or_else(|| self.folderless_provider.as_ref().map(|(_, id)| id.as_str())).unwrap_or(&self.id)
     }
 
     /// `ConfiguringTask` matching: same type and the configuration's key equals the provided task's.
@@ -385,7 +385,7 @@ fn common_properties(external: &Value, globals: &Map<String, Value>, custom: boo
         run_options: external["runOptions"].clone(),
         workspace_folder: None,
         provider: None,
-        folderless_callback: None,
+        folderless_provider: None,
         from_workspace_file: false,
         configures: false,
     }

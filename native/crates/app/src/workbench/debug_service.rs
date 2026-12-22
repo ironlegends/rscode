@@ -115,7 +115,7 @@ pub struct DebugService {
     /// breakpointsView.ts `hintDelayer`, pending.
     pub breakpoints_hint_delay: Option<gpui::Task<()>>,
     /// debugTaskRunner.ts `globalCancellation`: each task run a start waits for.
-    pub(super) task_cancels: Vec<(std::rc::Rc<super::task_service::TaskRun>, Option<u32>, oneshot::Sender<()>)>,
+    pub(super) task_cancels: Vec<(std::rc::Rc<super::task_service::TaskRun>, Option<String>, oneshot::Sender<()>)>,
 }
 
 impl DebugService {
@@ -1205,18 +1205,11 @@ impl Workbench {
 
     /// debugService.ts `stopSession`: terminate one session, or all.
     pub(crate) fn stop_session(&mut self, session_id: Option<String>, disconnect: bool, suspend: bool, window: &mut Window, cx: &mut Context<Self>) -> Reply {
+        self.cancel_debug_tasks(session_id.as_deref());
         let ids: Vec<String> = match session_id {
             Some(id) => vec![id],
             None => self.debug.sessions.iter().map(|session| session.id.clone()).collect(),
         };
-        if ids.is_empty() {
-            self.cancel_debug_tasks(None);
-        }
-        for id in &ids {
-            if let Some(handle) = self.debug.session(id).map(|session| session.handle) {
-                self.cancel_debug_tasks(Some(handle));
-            }
-        }
         let (sender, receiver) = oneshot::channel();
         let stops: Vec<Reply> = ids.into_iter().map(|id| if disconnect { self.disconnect_session(id, false, if suspend { Debuggee::Suspend } else { Debuggee::Keep }, window, cx) } else { self.terminate_session(id, false, window, cx) }).collect();
         cx.background_executor()
@@ -1330,8 +1323,11 @@ impl Workbench {
     /// `restart_data` (a `terminated` event's `restart`) disconnects instead of terminating and runs no tasks.
     pub(super) fn restart_session(&mut self, session_id: String, restart_data: Option<Value>, window: &mut Window, cx: &mut Context<Self>) -> Reply {
         let (sender, receiver) = oneshot::channel();
+        let (guard, subscription) = self.track_debug_task(Some(&session_id));
         cx.spawn_in(window, async move |this, cx| {
-            let result = match restart_flow(&this, cx, &session_id, restart_data).await {
+            let restart = restart_flow(&this, cx, &session_id, restart_data, &guard).await;
+            drop(subscription);
+            let result = match restart {
                 Ok(()) => Ok(Value::Null),
                 Err(message) => {
                     let _ = on_workbench(&this, cx, |workbench, _, _| workbench.notify_error(message.clone()));
@@ -1957,7 +1953,7 @@ async fn finish_session(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     let debug_type = config["type"].as_str().unwrap_or_default().to_owned();
     let registered = on_workbench(this, cx, |workbench, _, _| workbench.debug.adapter_types.contains(&debug_type))?;
     let Some(mut config) = substitute_variables(this, cx, &folder_uri, config, &inputs).await? else { return Ok(false) };
-    if !run_debug_tasks(this, cx, tasks, &config, folder.as_deref()).await? {
+    if !run_debug_tasks(this, cx, tasks, &config, folder.as_deref(), None).await? {
         return Ok(false);
     }
     let Some(resolved) = resolve_with_substituted_variables(this, cx, &folder_uri, config).await? else { return Ok(false) };
@@ -2030,13 +2026,14 @@ async fn finish_session(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     }
 }
 
-async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, session_id: &str, restart_data: Option<Value>) -> Result<(), String> {
+async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, session_id: &str, restart_data: Option<Value>, guard: &super::task_service::TaskRun) -> Result<(), String> {
+    let restart = Some((session_id, guard));
     // debugSession.ts `saveBeforeRestart`: `options.saveBeforeRestart ?? !options.parentSession`.
-    let Some((handle, save_before_restart)) = on_workbench(this, cx, |workbench, _, _| {
+    let save_before_restart = on_workbench(this, cx, |workbench, _, _| {
         let session = workbench.debug.session(session_id)?;
-        Some((session.handle, session.options["suppressSaveBeforeStart"].as_bool().map_or(session.parent.is_none(), |suppress| !suppress)))
-    })? else { return Ok(()) };
-    if save_before_restart {
+        Some(session.options["suppressSaveBeforeStart"].as_bool().map_or(session.parent.is_none(), |suppress| !suppress))
+    })?;
+    if save_before_restart == Some(true) {
         save_all_before_debug_start(this, cx).await?;
     }
     on_workbench(this, cx, |workbench, _, _| {
@@ -2044,14 +2041,14 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
             breakpoint.sessions_did_trigger.retain(|id| id != session_id);
         }
     })?;
-    let tasks = if restart_data.is_some() { DebugTasks::None } else { DebugTasks::Restart(handle) };
+    let tasks = if restart_data.is_some() { DebugTasks::None } else { DebugTasks::Restart };
     // An extension host session reloads its development window instead.
     let extension_host = on_workbench(this, cx, |workbench, _, _| {
         let session = workbench.debug.session(session_id)?;
         Some((workbench.extension_host_debug_session(session_id)?.id.clone(), session.configuration.clone(), session.folder_uri.as_ref().and_then(crate::debug::configuration_folder)))
     })?;
     if let Some((extension_session_id, configuration, folder)) = extension_host {
-        if run_debug_tasks(this, cx, tasks, &configuration, folder.as_deref()).await? {
+        if run_debug_tasks(this, cx, tasks, &configuration, folder.as_deref(), restart).await? {
             on_workbench(this, cx, |_, _, cx| super::host::run_in_extension_development_host(&extension_session_id, "workbench.action.reloadWindow", cx))?;
         }
         return Ok(());
@@ -2102,7 +2099,7 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     })?;
     let Some(configuration) = configuration else { return Ok(()) };
     if supports_restart {
-        if run_debug_tasks(this, cx, tasks, &configuration, folder.as_deref()).await? {
+        if run_debug_tasks(this, cx, tasks, &configuration, folder.as_deref(), restart).await? {
             let reply = on_workbench(this, cx, |workbench, _, _| workbench.restart_request(session_id))?;
             answer(reply).await?;
         }
@@ -2116,7 +2113,7 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     })?;
     let _ = stop.await;
     cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-    if !run_debug_tasks(this, cx, tasks, &configuration, folder.as_deref()).await? || resolved.is_none() {
+    if !run_debug_tasks(this, cx, tasks, &configuration, folder.as_deref(), restart).await? || resolved.is_none() {
         return Ok(());
     }
     on_workbench(this, cx, |workbench, window, cx| workbench.relaunch_session(session_id, window, cx))?;

@@ -33,33 +33,37 @@ pub(super) enum TaskSummary {
 pub(crate) enum DebugTasks {
     PreLaunch,
     /// debugService.ts `restartSession`'s `runTasks`.
-    Restart(u32),
+    Restart,
     /// An automatic restart (`restartData`) runs none.
     None,
 }
 
+/// A restart outlives its original adapter, including the delay before a replacement is launched.
+type Restart<'a> = Option<(&'a str, &'a TaskRun)>;
+
 /// The tasks of `tasks` from the configuration: whether the session may start.
-pub(super) async fn run_debug_tasks(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, tasks: DebugTasks, config: &Value, folder: Option<&Path>) -> Result<bool, String> {
-    match tasks {
+pub(super) async fn run_debug_tasks(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, tasks: DebugTasks, config: &Value, folder: Option<&Path>, restart: Restart<'_>) -> Result<bool, String> {
+    let allowed = match tasks {
         DebugTasks::None => Ok(true),
         DebugTasks::PreLaunch => run_task_and_check_errors(this, cx, &config["preLaunchTask"], folder, None).await,
-        DebugTasks::Restart(handle) => {
+        DebugTasks::Restart => {
             for hook in ["preRestartTask", "postDebugTask"] {
                 // Upstream does not gate these hooks on errors, but an explicit Stop still ends the restart.
-                if run_task(this, cx, &config[hook], folder, Some(handle)).await? == Some(TaskSummary::Cancelled) {
+                if run_task(this, cx, &config[hook], folder, restart).await? == Some(TaskSummary::Cancelled) {
                     return Ok(false);
                 }
             }
-            if !run_task_and_check_errors(this, cx, &config["preLaunchTask"], folder, Some(handle)).await? {
+            if !run_task_and_check_errors(this, cx, &config["preLaunchTask"], folder, restart).await? {
                 return Ok(false);
             }
-            run_task_and_check_errors(this, cx, &config["postRestartTask"], folder, Some(handle)).await
+            run_task_and_check_errors(this, cx, &config["postRestartTask"], folder, restart).await
         }
-    }
+    }?;
+    Ok(allowed && restart.is_none_or(|(_, guard)| !guard.cancelled.get()))
 }
 
 /// `runTaskAndCheckErrors`: whether the session may start (`TaskRunResult.Success`).
-pub(super) async fn run_task_and_check_errors(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, restart: Option<u32>) -> Result<bool, String> {
+pub(super) async fn run_task_and_check_errors(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, restart: Restart<'_>) -> Result<bool, String> {
     if no_task(task_id) {
         return Ok(true);
     }
@@ -155,17 +159,13 @@ async fn prepare_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
 
 /// `runTask`: the summary of the task's run, `None` with no task or when it did not need to run; an error for a
 /// task that cannot be found or a background task that never reports its start.
-pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, restart: Option<u32>) -> Result<Option<TaskSummary>, String> {
+pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, restart: Restart<'_>) -> Result<Option<TaskSummary>, String> {
+    if restart.is_some_and(|(_, guard)| guard.cancelled.get()) { return Ok(Some(TaskSummary::Cancelled)); }
     if no_task(task_id) {
         return Ok(None);
     }
-    let run = Rc::new(TaskRun::default());
-    let mut cancelled = on_workbench(this, cx, |workbench, _, _| {
-        let (cancel, cancelled) = oneshot::channel();
-        workbench.debug.task_cancels.retain(|(_, _, cancel)| !cancel.is_canceled());
-        workbench.debug.task_cancels.push((run.clone(), restart, cancel));
-        cancelled.fuse()
-    })?;
+    let (run, cancelled) = on_workbench(this, cx, |workbench, _, _| workbench.track_debug_task(restart.map(|(id, _)| id)))?;
+    let mut cancelled = cancelled.fuse();
     let task = {
         let preparation = prepare_task(this, cx, task_id, folder).fuse();
         futures::pin_mut!(preparation);
@@ -297,9 +297,17 @@ fn task_label(task_id: &Value) -> String {
 }
 
 impl Workbench {
-    /// `TaskRunner.cancel`: every task run a debug start waits for ends as cancelled.
-    pub(super) fn cancel_debug_tasks(&mut self, restart: Option<u32>) {
-        for (run, _, cancel) in self.debug.task_cancels.extract_if(.., |(_, handle, _)| restart.is_none() || *handle == restart) {
+    pub(super) fn track_debug_task(&mut self, restart: Option<&str>) -> (Rc<TaskRun>, oneshot::Receiver<()>) {
+        let run = Rc::new(TaskRun::default());
+        let (cancel, cancelled) = oneshot::channel();
+        self.debug.task_cancels.retain(|(_, _, cancel)| !cancel.is_canceled());
+        self.debug.task_cancels.push((run.clone(), restart.map(str::to_owned), cancel));
+        (run, cancelled)
+    }
+
+    /// Stop one restart or all pending debug work.
+    pub(super) fn cancel_debug_tasks(&mut self, restart: Option<&str>) {
+        for (run, _, cancel) in self.debug.task_cancels.extract_if(.., |(_, owner, _)| restart.is_none() || owner.as_deref() == restart) {
             run.cancelled.set(true);
             let _ = cancel.send(());
         }
@@ -515,36 +523,46 @@ mod tests {
         });
         let before = workbench.read_with(cx, |workbench, _| workbench.terminal_view.instances.len());
         let mut release = Some(release);
-        for stop_at_prompt in [true, false] {
+        for (round, (native_restart, stop)) in [(false, "delay"), (false, "active"), (false, "all"), (true, "active"), (true, "other")].into_iter().enumerate() {
             let mut result = workbench.update_in(cx, |workbench, window, cx| {
                 workbench.debug.sessions.clear();
                 let config = json!({"type": "mock", "preRestartTask": "compile"});
                 for (id, handle) in [("active", 10), ("other", 11)] {
-                    let mut session = crate::debug::session::Session::new(id.into(), handle + if stop_at_prompt { 0 } else { 2 }, config.clone(), config.clone(), None, json!({"suppressSaveBeforeStart": true}));
-                    session.capabilities = json!({"supportsRestartRequest": true});
+                    let mut session = crate::debug::session::Session::new(id.into(), handle + 2 * round as u32, config.clone(), config.clone(), None, json!({"suppressSaveBeforeStart": true}));
+                    session.capabilities = json!({"supportsRestartRequest": native_restart});
                     workbench.debug.sessions.push(session);
                 }
                 workbench.restart_session("active".into(), None, window, cx)
             });
             cx.run_until_parked();
-            workbench.update_in(cx, |workbench, window, cx| {
-                let input = workbench.quick_inputs.current().expect("real task input");
-                let id = input.id;
-                assert_eq!(input.prompt.as_deref(), Some("Build word"));
-                let id_to_stop = if stop_at_prompt { "active" } else { "other" };
-                drop(workbench.stop_session(Some(id_to_stop.into()), false, false, window, cx));
-                workbench.quick_inputs.get_mut(id).unwrap().accept_from_ui();
-                workbench.flush_quick_input_events(window, cx);
-            });
-            cx.run_until_parked();
-            assert_eq!(pending.borrow().is_some(), stop_at_prompt);
-            if !stop_at_prompt {
+            if !native_restart {
+                workbench.update_in(cx, |workbench, window, cx| workbench.session_ended("active", window, cx));
+                cx.run_until_parked();
+                if stop == "delay" {
+                    workbench.update_in(cx, |workbench, window, cx| drop(workbench.stop_session(Some("active".into()), false, false, window, cx)));
+                }
+                cx.executor().advance_clock(Duration::from_millis(300));
+                cx.run_until_parked();
+            }
+            if stop != "delay" {
+                workbench.update_in(cx, |workbench, window, cx| {
+                    let input = workbench.quick_inputs.current().expect("real task input");
+                    let id = input.id;
+                    assert_eq!(input.prompt.as_deref(), Some("Build word"));
+                    drop(workbench.stop_session((stop != "all").then(|| stop.to_owned()), false, false, window, cx));
+                    workbench.quick_inputs.get_mut(id).unwrap().accept_from_ui();
+                    workbench.flush_quick_input_events(window, cx);
+                });
+                cx.run_until_parked();
+            }
+            assert_eq!(pending.borrow().is_some(), stop != "other");
+            if stop == "other" {
                 workbench.update_in(cx, |workbench, window, cx| drop(workbench.stop_session(Some("active".into()), false, false, window, cx)));
                 release.take().unwrap().send(Ok(json!("completed normally"))).unwrap();
                 cx.run_until_parked();
             }
             assert_eq!(result.try_recv(), Ok(Some(Ok(Value::Null))));
-            assert!(!host.try_iter().any(|message| message.method == "$sendDAMessage" && message.args[1]["command"] == "restart"));
+            assert!(!host.try_iter().any(|m| m.method == "$startDASession" || (m.method == "$sendDAMessage" && m.args[1]["command"] == "restart")));
             assert_eq!(workbench.read_with(cx, |workbench, _| workbench.terminal_view.instances.len()), before);
         }
         std::fs::remove_dir_all(dir).unwrap();

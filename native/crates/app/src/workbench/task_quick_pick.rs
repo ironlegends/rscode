@@ -698,6 +698,7 @@ impl Workbench {
                 definition: entry["definition"].clone(),
                 workspace_folder: entry["folder"].as_str().map(PathBuf::from),
                 provider: serde_json::from_value(entry["provider"].clone()).ok(),
+                folderless_provider: serde_json::from_value(entry["origin"][2].clone()).ok(),
                 source: entry["origin"][0].clone(),
                 from_workspace_file: entry["origin"][1] == true,
                 configures: true,
@@ -729,7 +730,7 @@ impl Workbench {
             entry["provider"] = json!(provider);
         }
         if task.execution.is_some() && task.definition["type"] != CUSTOMIZED_TASK_TYPE && !task.source.is_null() {
-            entry["origin"] = json!([task.source, task.from_workspace_file]);
+            entry["origin"] = json!([task.source, task.from_workspace_file, task.folderless_provider]);
         }
         entries.insert(0, entry);
         entries.truncate(limit);
@@ -754,7 +755,8 @@ fn resolve_picked_task<'a>(tasks: &'a [Task], selected: &Task) -> Option<&'a Tas
     if selected.source.is_null() { return None; }
     match selected.id.strip_prefix(RECENT_ID_PREFIX) {
         Some(id) => tasks.iter().find(|candidate| candidate.id == id && candidate.definition["_key"] == selected.definition["_key"]
-            && candidate.source == selected.source && candidate.from_workspace_file == selected.from_workspace_file && candidate.provider == selected.provider),
+            && candidate.source == selected.source && candidate.from_workspace_file == selected.from_workspace_file
+            && candidate.provider == selected.provider && candidate.folderless_provider == selected.folderless_provider),
         None => tasks.iter().find(|candidate| candidate.matches_picked_configuration(selected)),
     }
 }
@@ -1050,6 +1052,11 @@ mod tests {
             }
             workbench.add_recent_task(&aliases[1]);
             let restored = workbench.recent_tasks(&configured).remove(0);
+            assert_eq!(resolve_picked_task(&aliases, &restored), Some(&aliases[1]), "unchanged folderless provider");
+            let mut replacement = folderless("compile");
+            replacement.source["extensionId"] = json!("other.extension");
+            let other = super::super::task_service::merge_tasks(configured.clone(), vec![replacement]);
+            assert!(resolve_picked_task(&other, &restored).is_none(), "a different extension cannot reuse the callback ID");
             let rebound = super::super::task_service::merge_tasks(configured.clone(), vec![folderless("compile"), provider(&bravo, "compile")]);
             assert!(resolve_picked_task(&rebound, &restored).is_none(), "a changed provider requires a fresh pick");
             let global = folderless("profile").customize(configured.iter().find(|task| task.is_user()).unwrap());
