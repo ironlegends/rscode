@@ -156,13 +156,7 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
 }
 
 fn settle_run(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, run: &Rc<DebugTaskRun>, accepted: bool) {
-    let _ = on_workbench(this, cx, |workbench, window, cx| {
-        if accepted {
-            workbench.accept_debug_run(run);
-        } else {
-            workbench.cancel_debug_run(run, window, cx);
-        }
-    });
+    let _ = on_workbench(this, cx, |workbench, window, cx| workbench.finish_debug_run(run, accepted, window, cx));
 }
 
 async fn wait_for_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, run: &Rc<DebugTaskRun>) -> Result<Option<TaskSummary>, String> {

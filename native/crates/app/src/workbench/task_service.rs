@@ -1060,29 +1060,30 @@ impl Workbench {
         DebugTaskWait::Inactive(receiver, Some(ended))
     }
 
-    pub(super) fn accept_debug_run(&mut self, run: &Rc<DebugTaskRun>) {
-        let borrower = Rc::downgrade(run);
-        for task in &mut self.tasks.active {
-            let pending = task.debug_waiters.len();
-            task.debug_waiters.retain(|run| !run.ptr_eq(&borrower));
-            if pending != task.debug_waiters.len() {
-                task.debug_owner = None;
-            }
-        }
+    pub(super) fn cancel_debug_run(&mut self, run: &Rc<DebugTaskRun>, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_debug_run(run, false, window, cx);
     }
 
-    pub(super) fn cancel_debug_run(&mut self, run: &Rc<DebugTaskRun>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cancel) = run.cancel.take() {
-            let _ = cancel.send(());
+    pub(super) fn finish_debug_run(&mut self, run: &Rc<DebugTaskRun>, accepted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !accepted {
+            if let Some(cancel) = run.cancel.take() {
+                let _ = cancel.send(());
+            }
+            drop(run.inactive_waiter.take());
         }
-        drop(run.inactive_waiter.take());
         let owner = Rc::downgrade(run);
         let mut terminals = Vec::new();
         for task in &mut self.tasks.active {
-            let waiters = task.waiters.len() + task.debug_waiters.len();
-            task.waiters.retain(|(_, waiter)| waiter.as_ref().is_none_or(|waiter| !waiter.ptr_eq(&owner)));
+            let pending = task.debug_waiters.len();
             task.debug_waiters.retain(|waiter| !waiter.ptr_eq(&owner));
-            let left = waiters != task.waiters.len() + task.debug_waiters.len();
+            let left = pending != task.debug_waiters.len();
+            if accepted {
+                if left { task.debug_owner = None; }
+                continue;
+            }
+            let waiting = task.waiters.len();
+            task.waiters.retain(|(_, waiter)| waiter.as_ref().is_none_or(|waiter| !waiter.ptr_eq(&owner)));
+            let left = left || waiting != task.waiters.len();
             // Keep the creator's provenance until a related cancellation removes the last waiter.
             // An ordinary Run already relinquishes this ownership when it joins.
             if !task.debug_owner.as_ref().is_some_and(|started| started.cancel.borrow().is_none() && (left || Rc::ptr_eq(started, run))) {
@@ -1398,7 +1399,7 @@ mod tests {
             assert_eq!(ready.try_recv(), Ok(Some(false)), "the borrowing debug session can proceed");
             workbench.cancel_debug_run(&dependency, window, cx);
             assert!(workbench.runs_task(terminal), "a pending diagnostics decision still needs the watch");
-            workbench.accept_debug_run(&borrower);
+            workbench.finish_debug_run(&borrower, true, window, cx);
             workbench.cancel_debug_run(&borrower, window, cx);
             assert!(workbench.runs_task(terminal), "the accepted session adopts the watch");
             workbench.kill_terminal(terminal, window, cx);
