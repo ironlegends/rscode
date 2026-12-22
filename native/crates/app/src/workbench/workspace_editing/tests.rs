@@ -291,11 +291,14 @@ fn shutdown_saves_the_final_workspace_without_overwriting_another_window(cx: &mu
     let original = std::fs::read(&occupied).unwrap();
     let source = dir.join("Workspaces/closing/workspace.json");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-    std::fs::write(&source, r#"{"folders":[],"settings":{"window.confirmSaveUntitledWorkspace":true}}"#).unwrap();
-    let workspace = Workspace::open(source.clone());
-    let settings = Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()));
+    let open = |_: &mut gpui::Window, cx: &mut gpui::Context<Workbench>| {
+        std::fs::write(&source, r#"{"folders":[],"settings":{"window.confirmSaveUntitledWorkspace":true}}"#).unwrap();
+        let workspace = Workspace::open(source.clone());
+        let settings = Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()));
+        Workbench::new(theme.clone(), Path::new(env!("VSCODE_SRC")).into(), Some(workspace), Languages::new(&[]), Arc::new(Mutex::new(settings)), HostSync::new(std::sync::mpsc::channel().0), cx)
+    };
     cx.update(|_, cx| cx.set_global(crate::AppState { args: vec![], runtime: exthost::Runtime::Bun, user_data: dir.clone(), app_root: dir.clone(), builtins: vec![], user_extensions_folder: dir.join("extensions"), shared_storage: Arc::new(Mutex::new(storage::Storage::in_memory())) }));
-    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, Path::new(env!("VSCODE_SRC")).into(), Some(workspace), Languages::new(&[]), Arc::new(Mutex::new(settings)), HostSync::new(std::sync::mpsc::channel().0), cx));
+    let (workbench, cx) = cx.add_window_view(&open);
     workbench.update_in(cx, |w, window, cx| w.open_file(source.clone(), true, window, cx));
     cx.run_until_parked();
     workbench.update_in(cx, |w, window, cx| _ = w.execute_command("type", vec![json!({ "text": "// final edit\n" })], window, cx));
@@ -321,16 +324,25 @@ fn shutdown_saves_the_final_workspace_without_overwriting_another_window(cx: &mu
     }
     answer_workspace_close(&workbench, 0, cx);
     let target = source.with_file_name("saved.code-workspace"); // The picker defaults to this directory.
+    std::fs::write(&target, "confirmed overwrite").unwrap();
     cx.simulate_new_path_selection(|_| Some(target.clone()));
     cx.run_until_parked();
-    assert!(!target.exists(), "wait for the dirty workspace editor");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "confirmed overwrite", "wait for the dirty workspace editor");
     workbench.update(cx, |w, cx| w.close_custom_dialog(0, cx)); // Save the dirty editor.
     cx.run_until_parked();
     let saved = std::fs::read_to_string(&target).unwrap();
     assert!(saved.contains("// final edit"));
     let saved_settings = Settings::load(Registry::with_extensions(&[]), dir.join("User"), Some(Workspace::open(target)));
-    assert_eq!(saved_settings.configuration.inspect("window.confirmSaveUntitledWorkspace", &Default::default()).workspace.value, Some(json!(false)));
+    let key = "window.confirmSaveUntitledWorkspace";
+    let setting = saved_settings.configuration.inspect(key, &Default::default());
+    assert_eq!(setting.workspace.value, Some(json!(false)));
+    assert_ne!(setting.user_local.value, Some(json!(false)));
     assert!(!source.exists());
+    let (discarded, cx) = cx.add_window_view(open);
+    answer_workspace_close(&discarded, 1, cx);
+    assert!(!source.exists());
+    let next = Settings::load(Registry::with_extensions(&[]), dir.join("User"), None);
+    assert_eq!(next.configuration.inspect(key, &Default::default()).user_local.value, Some(json!(false)));
 }
 
 /// abstractWorkspaceEditingService.ts `updateFolders`: replacing the folder of a single-folder window (one of any

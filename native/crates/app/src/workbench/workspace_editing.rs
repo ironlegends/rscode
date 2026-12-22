@@ -2,7 +2,7 @@
 //! `removeRootFolder` command of fileCommands.ts: adding and removing workspace folders, untitled workspaces in
 //! `<user data>/Workspaces`, Save Workspace As, Duplicate Workspace and `$updateWorkspaceFolders`.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -589,23 +589,31 @@ fn workspace_digest(mut file: &File) -> io::Result<[u8; 32]> {
 impl UntitledShutdown {
     /// Commit once the working copies are saved and no participant vetoed.
     pub(super) fn save(self, workbench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) -> Result<PathBuf, ()> {
+        let key = "window.confirmSaveUntitledWorkspace";
         if let Some((target, original)) = self.target {
             if !workbench.is_valid_target_workspace_path(&target, window, cx) {
                 return Err(());
             }
             let write = |text: &str| -> io::Result<()> {
-                let Some(original) = original else { return File::create_new(&target)?.write_all(text.as_bytes()) };
-                // Compare and update the same file handle; do not truncate a changed target.
-                let mut options = OpenOptions::new();
+                // Never truncate until we have checked the same handle; never overwrite a newly created path.
+                let mut options = File::options();
                 #[cfg(windows)]
                 std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
-                let mut file = options.read(true).write(true).open(&target)?;
-                if workspace_digest(&file)? != original {
-                    return Err(io::Error::other("The selected workspace changed. Choose the save destination again."));
+                let mut file = options.read(true).write(true).create_new(original.is_none()).open(&target)?;
+                let changed = || io::Error::other("The selected workspace changed. Choose the save destination again.");
+                if let Some(original) = original {
+                    if workspace_digest(&file)? != original { return Err(changed()); }
+                    file.rewind()?;
                 }
-                file.rewind()?;
                 file.write_all(text.as_bytes())?;
-                file.set_len(text.len() as u64)
+                file.set_len(text.len() as u64)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+                    if id(file.metadata()?) != id(target.metadata()?) { return Err(changed()); }
+                }
+                Ok(())
             };
             if let Err(error) = workbench.save_workspace_file_as(&self.source, &target, write, cx) {
                 workbench.notify_error(format!("Unable to save workspace '{}': {error}", target.display()));
@@ -618,9 +626,13 @@ impl UntitledShutdown {
                 // Resolve the preference against the surviving workspace, not the temporary file.
                 workbench.settings.lock().unwrap().set_workspace(Workspace::open(target));
             }
+        } else if self.always_discard && !workbench.settings.lock().unwrap().is_active_layout_setting(key) {
+            // The temporary workspace is going away; keep the choice in the user profile.
+            workbench.update_user_setting(key, json!(false));
+            return Ok(self.source);
         }
         if self.always_discard {
-            workbench.update_setting("window.confirmSaveUntitledWorkspace", json!(false));
+            workbench.update_setting(key, json!(false));
         }
         Ok(self.source)
     }
