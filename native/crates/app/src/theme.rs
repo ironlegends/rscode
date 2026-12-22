@@ -171,6 +171,11 @@ impl ColorThemeEntry {
         Ok(assets)
     }
 
+    pub(crate) fn automatic_palette_is_usable(&self, assets: &ParsedColorThemeAssets) -> bool {
+        let palette = ColorPalette { kind: self.kind, colors: Some(&assets.colors), custom_colors: None, extension_colors: Some(&self.extension_colors) };
+        ["editor.foreground", "editor.background"].into_iter().all(|key| palette.color(key, true).is_some())
+    }
+
     pub(crate) fn build_from_assets(&self, assets: ParsedColorThemeAssets) -> Theme {
         let ParsedColorThemeAssets { colors, token_colors, semantic_rules, file_semantic_highlighting } = assets;
         let semantic = SemanticTheme::new(TokenClassificationRegistry::new(), self.kind, semantic_rules.clone(), Vec::new(), &[]);
@@ -451,45 +456,25 @@ impl Theme {
         self.resolve(key).map(|color| Rgba { a: ((color.a * 100.).round() / 100. * 255.).round() / 255., ..color })
     }
 
+    fn palette(&self) -> ColorPalette<'_> {
+        ColorPalette { kind: self.kind, colors: Some(&self.colors), custom_colors: Some(&self.custom_colors), extension_colors: Some(&self.extension_colors) }
+    }
+
     fn resolve(&self, key: &str) -> Option<Rgba> {
-        match self.custom_colors.get(key) {
-            Some(Some(color)) => Some(*color),
-            Some(None) => self.default_color(key),
-            None => self.theme_color(key),
-        }
+        self.palette().color(key, true)
     }
 
-    /// `getColor(color, true, ignoreOverrides)`: the theme file's color, else the default, without the user's.
-    fn theme_color(&self, key: &str) -> Option<Rgba> {
-        match self.colors.get(key) {
-            Some(color) => Some(*color),
-            None => self.default_color(key),
-        }
-    }
-
-    fn default_color(&self, key: &str) -> Option<Rgba> {
-        if let Some(defaults) = self.extension_colors.get(key) {
-            let index = match self.kind {
-                ThemeKind::Dark => 0,
-                ThemeKind::Light => 1,
-                ThemeKind::HighContrastDark => 2,
-                ThemeKind::HighContrastLight => 3,
-            };
-            // `parseColorValue`: a `#` value is a color, anything else the id of another color.
-            return match defaults[index].as_deref()? {
-                hex if hex.starts_with('#') => parse_hex(hex),
-                id => self.resolve(id),
-            };
-        }
-        self.evaluate(&registry_default(key, self.kind))
+    pub(crate) fn editor_color(&self, key: &str) -> Rgba {
+        self.color(key).unwrap_or_else(|| {
+            // Token styles still need editor colors if the set of contributed defaults later changes.
+            ColorPalette { kind: self.kind, colors: None, custom_colors: None, extension_colors: None }
+                .color(key, false).expect("built-in editor colors have defaults")
+        })
     }
 
     /// `ColorThemeData.defines`: the theme file or a customization sets the color, `"default"` unsets it.
     pub fn defines(&self, key: &str) -> bool {
-        match self.custom_colors.get(key) {
-            Some(color) => color.is_some(),
-            None => self.colors.contains_key(key),
-        }
+        self.palette().defines(key)
     }
 
     /// `--vscode-tab-divider` under Modern UI (modernTabColorCustomizations.ts, tabDividerColor.ts): a customized
@@ -753,26 +738,74 @@ impl Theme {
         };
         Some(make_opaque(self.resolve(key)?, parse_hex(workbench).expect("a hex color")))
     }
+}
 
-    fn evaluate(&self, value: &ColorValue) -> Option<Rgba> {
+/// Resolve the same palette on either thread, before allocating UI-local token caches.
+struct ColorPalette<'a> {
+    kind: ThemeKind,
+    colors: Option<&'a HashMap<String, Rgba>>,
+    custom_colors: Option<&'a HashMap<String, Option<Rgba>>>,
+    extension_colors: Option<&'a ExtensionColors>,
+}
+
+impl ColorPalette<'_> {
+    fn color(&self, key: &str, overrides: bool) -> Option<Rgba> {
+        self.resolve(key, overrides, &mut 256)
+    }
+
+    fn resolve(&self, key: &str, overrides: bool, remaining: &mut u16) -> Option<Rgba> {
+        // Spend one shared budget on both color references and registry expressions.
+        *remaining = remaining.checked_sub(1)?;
+        let custom = self.custom_colors.filter(|_| overrides).and_then(|colors| colors.get(key));
+        if let Some(custom) = custom {
+            if let Some(color) = custom {
+                return Some(*color);
+            }
+        } else if let Some(color) = self.colors.and_then(|colors| colors.get(key)) {
+            return Some(*color);
+        }
+        if let Some(defaults) = self.extension_colors.and_then(|colors| colors.get(key)) {
+            let index = match self.kind {
+                ThemeKind::Dark => 0,
+                ThemeKind::Light => 1,
+                ThemeKind::HighContrastDark => 2,
+                ThemeKind::HighContrastLight => 3,
+            };
+            return match defaults[index].as_deref()? {
+                hex if hex.starts_with('#') => parse_hex(hex),
+                id => self.resolve(id, true, remaining),
+            };
+        }
+        self.evaluate(&registry_default(key, self.kind), remaining)
+    }
+
+    fn defines(&self, key: &str) -> bool {
+        match self.custom_colors.and_then(|colors| colors.get(key)) {
+            Some(color) => color.is_some(),
+            None => self.colors.is_some_and(|colors| colors.contains_key(key)),
+        }
+    }
+
+    fn evaluate(&self, value: &ColorValue, remaining: &mut u16) -> Option<Rgba> {
+        *remaining = remaining.checked_sub(1)?;
         match value {
             ColorValue::None => None,
             ColorValue::Hex(hex) => Some(parse_hex(hex).expect("registry hex")),
-            ColorValue::Key(key) => self.resolve(key),
-            ColorValue::Transparent(inner, factor) => self.evaluate(inner).map(|color| Rgba { a: (color.a * factor).min(1.), ..color }),
-            ColorValue::Opacity(inner, opacity) => self.evaluate(inner).map(|color| Rgba { a: *opacity, ..color }),
-            ColorValue::Darken(inner, factor) => self.evaluate(inner).map(|color| darken(color, *factor)),
-            ColorValue::Lighten(inner, factor) => self.evaluate(inner).map(|color| lighten(color, *factor)),
-            ColorValue::Opaque(inner, background) => Some(make_opaque(self.evaluate(inner)?, self.evaluate(background)?)),
+            ColorValue::Key(key) => self.resolve(key, true, remaining),
+            ColorValue::Transparent(inner, factor) => self.evaluate(inner, remaining).map(|color| Rgba { a: (color.a * factor).min(1.), ..color }),
+            ColorValue::Opacity(inner, opacity) => self.evaluate(inner, remaining).map(|color| Rgba { a: *opacity, ..color }),
+            ColorValue::Darken(inner, factor) => self.evaluate(inner, remaining).map(|color| darken(color, *factor)),
+            ColorValue::Lighten(inner, factor) => self.evaluate(inner, remaining).map(|color| lighten(color, *factor)),
+            ColorValue::Opaque(inner, background) => Some(make_opaque(self.evaluate(inner, remaining)?, self.evaluate(background, remaining)?)),
             ColorValue::LessProminent(inner, background, factor, transparency) => {
-                let color = self.evaluate(inner)?;
-                let Some(background) = self.evaluate(background) else {
+                let color = self.evaluate(inner, remaining)?;
+                let Some(background) = self.evaluate(background, remaining) else {
                     return Some(Rgba { a: color.a * factor * transparency, ..color });
                 };
                 Some(less_prominent(color, background, *factor, *transparency))
             }
-            ColorValue::IfDefinedThenElse(key, then, otherwise) => self.evaluate(if self.defines(key) { then } else { otherwise }),
-            ColorValue::ThemeColor(key) => self.theme_color(key),
+            ColorValue::IfDefinedThenElse(key, then, otherwise) => self.evaluate(if self.defines(key) { then } else { otherwise }, remaining),
+            ColorValue::ThemeColor(key) => self.resolve(key, false, remaining),
         }
     }
 }
@@ -2068,6 +2101,41 @@ mod tests {
     }
 
     #[test]
+    fn recovery_selects_the_first_palette_with_required_editor_colors() {
+        use crate::workbench::themes::{finish_alternate_color_theme, read_alternate_color_theme};
+        let folder = std::env::temp_dir().join(format!("rscode-recovery-palette-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("sparse.json"), "{}").unwrap();
+        std::fs::write(folder.join("complete.json"), r##"{ "colors": { "editor.foreground": "#D0D0D0", "editor.background": "#101010" } }"##).unwrap();
+        let extension = ScannedExtension {
+            id: "fixture.recovery".into(),
+            location: folder.clone(),
+            description: json!({ "contributes": { "themes": [
+                { "id": "A Sparse", "uiTheme": "vs-dark", "path": "sparse.json" },
+                { "id": "B Complete", "uiTheme": "vs-dark", "path": "complete.json" }
+            ], "colors": [{ "id": "editor.foreground", "defaults": { "light": "#343434" } }] } }).into(),
+        };
+        let entries = color_themes(&[extension]).unwrap();
+        let [sparse, complete] = entries.as_slice() else { panic!("two recovery candidates") };
+        assert!(sparse.read_automatic_assets().is_ok(), "parse success is not palette eligibility");
+        assert!(!sparse.automatic_palette_is_usable(&sparse.read_automatic_assets().unwrap()));
+        assert!(complete.automatic_palette_is_usable(&complete.read_automatic_assets().unwrap()));
+        let selected = finish_alternate_color_theme(ThemeKind::Dark, read_alternate_color_theme(entries, &std::sync::atomic::AtomicBool::new(false)));
+        assert_eq!(selected.settings_id, "B Complete");
+        assert_eq!(selected.color("editor.background").map(hex).as_deref(), Some("#101010ff"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn palette_resolution_handles_missing_values_without_exceeding_its_budget() {
+        let theme = Theme::registry_defaults(ThemeKind::Dark);
+        let resolver = theme.palette();
+        assert_eq!(theme.editor_color("editor.background"), theme.color("editor.background").unwrap());
+        assert!(resolver.resolve("editor.background", true, &mut 0).is_none());
+        assert!(resolver.color("missing.fixture.color", true).is_none());
+    }
+
+    #[test]
     fn color_theme_asset_data_can_be_prepared_off_the_ui_thread() {
         let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
         let defaults = scan_extension(&folder, true).unwrap();
@@ -2692,9 +2760,9 @@ mod tests {
         let mut theme = builtin_theme("Dark Modern");
         theme.colors = HashMap::from([("editor.background".to_string(), parse_hex("#202020").unwrap())]);
         theme.set_customizations(&json!({ "editor.background": "#123456" }), &json!({}));
-        assert_eq!([theme.color("editor.background"), theme.theme_color("editor.background")].map(|color| hex(color.unwrap())), ["#123456ff", "#202020ff"]);
+        assert_eq!([theme.color("editor.background"), theme.palette().color("editor.background", false)].map(|color| hex(color.unwrap())), ["#123456ff", "#202020ff"]);
         theme.set_customizations(&json!({ "editor.background": "default" }), &json!({}));
-        assert_eq!([theme.color("editor.background"), theme.theme_color("editor.background")].map(|color| hex(color.unwrap())), ["#1e1e1eff", "#202020ff"]);
+        assert_eq!([theme.color("editor.background"), theme.palette().color("editor.background", false)].map(|color| hex(color.unwrap())), ["#1e1e1eff", "#202020ff"]);
     }
 
     /// colorThemeData.ts `error.invalidformat.tokenColors`, `error.cannotparse`, `error.plist.invalidformat` and

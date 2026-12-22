@@ -89,8 +89,10 @@ pub(crate) type ColorThemePlan = ControlFlow<Theme, PendingColorTheme>;
 pub(crate) type LoadedAlternateTheme = (ColorThemeEntry, ParsedColorThemeAssets);
 
 pub(crate) fn read_alternate_color_theme(candidates: Vec<ColorThemeEntry>, stop: &AtomicBool) -> Option<LoadedAlternateTheme> {
-    candidates.into_iter().take_while(|_| !stop.load(Ordering::Relaxed))
-        .find_map(|entry| entry.read_automatic_assets().ok().map(|data| (entry, data)))
+    candidates.into_iter().take_while(|_| !stop.load(Ordering::Relaxed)).find_map(|entry| {
+        let data = entry.read_automatic_assets().ok()?;
+        entry.automatic_palette_is_usable(&data).then_some((entry, data))
+    })
 }
 
 pub(crate) fn finish_alternate_color_theme(kind: ThemeKind, loaded: Option<LoadedAlternateTheme>) -> Theme {
