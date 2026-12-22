@@ -160,6 +160,7 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
 
 #[gpui::test]
 fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     use super::ThemeKind;
     let dir = std::env::temp_dir().join(crate::test_name());
     std::fs::create_dir_all(&dir).unwrap();
