@@ -398,13 +398,16 @@ impl Workbench {
         let theme_type = picker.theme_type;
         match event {
             Event::ChangeActive(handles) => {
-                let (theme, original_color) = handles.first().map_or_else(
-                    || (picker.current.clone(), picker.original_color.clone()),
-                    |handle| (picker.picks[*handle as usize].clone(), None),
-                );
                 let preview = cx.spawn_in(window, async move |workbench, cx| {
                     cx.background_executor().timer(PREVIEW_DELAY).await;
-                    let _ = workbench.update(cx, |workbench, cx| workbench.preview_picker_theme(theme_type, &theme, original_color, cx));
+                    let _ = workbench.update(cx, |w, cx| {
+                        let Some(Owner::ColorThemes(picker)) = w.quick_inputs.owner(id) else { return };
+                        let (theme, original_color) = handles.first().map_or_else(
+                            || (picker.current.clone(), picker.original_color.clone()),
+                            |handle| (picker.picks[*handle as usize].clone(), None),
+                        );
+                        w.preview_picker_theme(theme_type, &theme, original_color, cx);
+                    });
                 });
                 if let Some(Owner::ColorThemes(picker)) = self.quick_inputs.owner_mut(id) {
                     picker.preview = Some(preview);
@@ -477,19 +480,19 @@ impl Workbench {
 
     /// `restoreColorTheme`: true if the current palette was updated now, false if the read is pending.
     pub(crate) fn restore_color_theme(&mut self, mode: ThemeRestore, cx: &mut Context<Self>) -> bool {
-        self.automatic_color_restore.supersede();
+        let previous = &mut self.automatic_color_restore;
+        // A replacement preference read must deliver any asset refresh it supersedes, even for the same ID.
+        let reload = mode != ThemeRestore::Preference || previous.ready.is_some() || previous.queued.is_some()
+            || previous.running.as_ref().is_some_and(|stop| !stop.load(Ordering::Relaxed));
+        previous.supersede();
+        // Cancel only hovers that predate this request, not one scheduled during its asset read.
+        if let Some(picker) = Self::active_color_picker(&mut self.quick_inputs) { picker.preview = None; }
         let plan = ConfiguredColorTheme::snapshot(&self.settings.lock().unwrap(), self.host_colors);
         let result = plan.resolve(&self.color_themes, mode);
         let applied = result.is_break();
         match result {
-            ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, mode != ThemeRestore::Preference, cx),
-            ControlFlow::Continue(alternates) => {
-                // Discard an earlier queued hover, not the cancellation snapshot of the still-visible preview.
-                if let Some(picker) = Self::active_color_picker(&mut self.quick_inputs) {
-                    picker.preview = None;
-                }
-                self.queue_automatic_color_restore(alternates, cx);
-            }
+            ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, reload, cx),
+            ControlFlow::Continue(alternates) => self.queue_automatic_color_restore(alternates, cx),
         }
         applied
     }
@@ -527,12 +530,10 @@ impl Workbench {
     }
 
     fn finish_color_theme_restore(&mut self, theme: Theme, reload: bool, cx: &mut Context<Self>) {
-        // A registry refresh can replace assets behind an unchanged ID; an inactive preference cannot.
         if reload || !self.color_theme_matches(&theme) { self.apply_color_theme(theme, cx); }
         if let Some(picker) = Self::active_color_picker(&mut self.quick_inputs) {
             picker.current.clone_from(&self.theme.settings_id);
             picker.original_color = Some(Arc::new(self.theme.clone()));
-            picker.preview = None;
         }
     }
 

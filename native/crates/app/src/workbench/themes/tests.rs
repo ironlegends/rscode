@@ -96,7 +96,8 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
     let dark = dir.join("dark.json");
-    std::fs::write(&dark, r##"{ "colors": { "editor.background": "#123456" } }"##).unwrap();
+    let initial = r##"{ "colors": { "editor.background": "#123456" } }"##;
+    std::fs::write(&dark, initial).unwrap();
     let settings_file = dir.join("settings.json");
     let saved = r#"{ "window.autoDetectColorScheme": true, "workbench.preferredDarkColorTheme": "Fixture Dark", "workbench.preferredLightColorTheme": "missing-light", "workbench.iconTheme": "missing-icons" }"#;
     let (workbench, cx) = fallback_workbench(cx, dir, saved, json!([
@@ -139,15 +140,28 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
         w.host = HostSync::new(sender);
         assert!(w.restore_color_theme(ThemeRestore::Preference, cx));
         assert!(messages.try_recv().is_err(), "an unchanged preference must not resend the theme");
+        std::fs::write(&dark, initial).unwrap();
+        w.restore_color_theme(ThemeRestore::Registry, cx);
+        let inactive = config::model::Change { keys: vec!["workbench.preferredLightColorTheme".into()], ..Default::default() };
+        w.configuration_changed(&inactive, w.model_creation_options(), cx);
     });
+    finish_read(&workbench, cx);
+    assert_eq!(workbench.read_with(cx, |w, _| w.theme.color("editor.background")), previous, "inactive change must not swallow the same-ID refresh");
     preview(cx, "workbench.action.selectTheme", "Fixture Light");
-    workbench.update(cx, |w, cx| {
+    workbench.update_in(cx, |w, window, cx| {
         w.color_themes.retain(|entry| entry.settings_id != "Fixture Light");
         w.restore_color_theme(ThemeRestore::Registry, cx);
+        let id = w.quick_inputs.current().unwrap().id;
+        let next = Workbench::active_color_picker(&mut w.quick_inputs).unwrap().picks.iter().position(|id| id == "__registry-defaults").unwrap();
+        w.color_theme_picker_event(id, super::Event::ChangeActive(vec![next as i64]), window, cx);
     });
     finish_read(&workbench, cx);
     assert_eq!(color(cx).1, "Fixture Dark", "the removed preview must yield without closing the picker");
+    cx.executor().advance_clock(super::PREVIEW_DELAY);
+    cx.run_until_parked();
+    assert_eq!(color(cx), (ThemeKind::Light, "__registry-defaults".into(), false), "a newer hover survives recovery");
     cx.simulate_keystrokes("escape");
+    assert_eq!(color(cx).1, "Fixture Dark");
     workbench.update(cx, |w, _| w.color_themes = color_themes(&w.extensions).unwrap());
     preview(cx, "workbench.action.selectTheme", "Fixture Light");
     assert_eq!(color(cx), light);
