@@ -132,6 +132,36 @@ fn interactive_variables_ask_in_order_and_remember_the_last_values(cx: &mut Test
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[gpui::test]
+fn a_folderless_provider_alias_uses_its_authoring_folders_inputs(cx: &mut TestAppContext) {
+    use crate::tasks::configuration::Task;
+    let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("task-input-origin", &[], cx);
+    let (alpha, bravo) = (dir.join("alpha"), dir.join("bravo"));
+    let workspace_file = dir.join("both.code-workspace");
+    std::fs::write(&workspace_file, r#"{ "folders": [{ "path": "alpha" }, { "path": "bravo" }] }"#).unwrap();
+    for (folder, word) in [(&alpha, "alpha"), (&bravo, "bravo")] {
+        std::fs::create_dir_all(folder.join(".vscode")).unwrap();
+        std::fs::write(folder.join(".vscode/tasks.json"), json!({"version": "2.0.0", "tasks": [],
+            "inputs": [{ "id": "word", "type": "promptString", "description": word, "default": word }]
+        }).to_string()).unwrap();
+    }
+    let workspace = config::workspace::Workspace::from_file(workspace_file);
+    let global = Task::from_dto(&json!({"_id":"global-build","name":"build","definition":{"type":"fixture"},
+        "source":{"label":"Fixture","extensionId":"qa.fixture","scope":1},"execution":{"customExecution":"customExecution"}
+    }), None, Some(&alpha)).unwrap();
+    let configured = Task { id: "bravo-build".into(), configures: true, definition: global.definition.clone(),
+        workspace_folder: Some(bravo.clone()), source: json!({"label":"Workspace","scope":{"scheme":"file","path":bravo}}), ..Task::default() };
+    let mut merged = crate::workbench::task_service::merge_tasks(vec![configured], vec![global]);
+    let task = merged.remove(0);
+    assert_eq!(task.workspace_folder.as_deref(), Some(alpha.as_path()), "the provider's cwd is unchanged");
+    assert!(task.provider.is_none(), "the extension contribution has no provider folder");
+    workbench.update(cx, |workbench, _| {
+        *workbench.settings.lock().unwrap() = Settings::load(Registry::core(), dir.join("User"), Some(workspace));
+        assert_eq!(workbench.task_inputs(&task).unwrap()[0]["default"], "bravo");
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_input_lru_keeps_the_five_newest() {
     let lru = (0..7).fold(Vec::new(), |lru, index| super::with_input(lru, &format!("tasks.{index}"), "v"));

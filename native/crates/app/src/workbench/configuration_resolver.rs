@@ -82,7 +82,8 @@ impl Workbench {
     /// `resolveInputs` uses the task configuration source, not the task's default execution directory.
     pub(super) fn task_inputs(&self, task: &crate::tasks::configuration::Task) -> Option<Vec<Value>> {
         let settings = self.settings.lock().unwrap();
-        let folder = task.provider.as_ref().map(|(folder, _)| folder.as_path()).or(task.workspace_folder.as_deref());
+        let source_folder = (!task.from_workspace_file && !task.is_user()).then(|| crate::debug::configuration_folder(&task.source["scope"])).flatten();
+        let folder = source_folder.as_deref().or_else(|| task.provider.as_ref().map(|(folder, _)| folder.as_path())).or(task.workspace_folder.as_deref());
         let overrides = Overrides { resource: folder, override_identifier: None };
         let inspected = settings.configuration.inspect("tasks", &overrides);
         let inputs = |tasks: Value| tasks["inputs"].as_array().cloned();
