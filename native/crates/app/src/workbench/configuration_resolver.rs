@@ -90,6 +90,7 @@ impl Workbench {
             return inspected.user_local.value.and_then(inputs);
         }
         let configured = if task.from_workspace_file { inspected.workspace.value } else { inspected.workspace_folder.value };
+        // No inputs array falls back to the merged value for this same resource, as in resolveInputs.
         configured.and_then(inputs).or_else(|| settings.get_value(Some("tasks"), &overrides).and_then(inputs))
     }
 }

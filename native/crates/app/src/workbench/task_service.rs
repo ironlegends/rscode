@@ -630,6 +630,10 @@ impl Workbench {
         if task.execution.is_some() && instances.len() >= limit {
             let newest = *instances.last().expect("the limit is at least one instance");
             let active = &mut self.tasks.active[newest];
+            if debug.is_none() {
+                // An ordinary Run can drop its result yet still deliberately adopt this terminal.
+                active.debug_owner = None;
+            }
             active.waiters.push((reply, debug.as_ref().map(|launch| Rc::downgrade(&launch.run))));
             if let Some(DebugTaskLaunch { run, root: true }) = &debug {
                 if active.busy {
@@ -1346,19 +1350,25 @@ mod tests {
     fn cancelling_debug_preserves_an_owned_dependency_that_ordinary_work_joined(cx: &mut gpui::TestAppContext) {
         let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("shared-debug-dependency", &[], cx);
         workbench.update_in(cx, |workbench, window, cx| {
-            let task = Task { id: "prepare".into(), execution: Some(json!({ "customExecution": "customExecution" })),
-                run_options: json!({ "instancePolicy": "silent" }), ..Task::default() };
-            let run = Rc::new(DebugTaskRun::default());
-            let mut owning = workbench.run_task_with_cancel(task.clone(), Some(DebugTaskLaunch { run: run.clone(), root: false }), window, cx);
-            let mut borrower = workbench.run_task(task, window, cx);
-            let terminal = workbench.tasks.active[0].terminal;
-            assert_eq!(workbench.tasks.active[0].waiters.len(), 2);
-            workbench.cancel_debug_run(&run, window, cx);
-            assert_eq!(owning.try_recv(), Err(oneshot::Canceled));
-            assert_eq!(borrower.try_recv(), Ok(None), "the independent run still waits on the same terminal");
-            assert!(workbench.runs_task(terminal));
-            workbench.task_process_exited(terminal, Some(0), window, cx);
-            assert_eq!(borrower.try_recv(), Ok(Some(Some(0))));
+            for keep_reply in [true, false] {
+                let task = Task { id: "prepare".into(), execution: Some(json!({ "customExecution": "customExecution" })),
+                    run_options: json!({ "instancePolicy": "silent" }), ..Task::default() };
+                let run = Rc::new(DebugTaskRun::default());
+                let mut owning = workbench.run_task_with_cancel(task.clone(), Some(DebugTaskLaunch { run: run.clone(), root: false }), window, cx);
+                let mut borrower = keep_reply.then_some(workbench.run_task(task, window, cx));
+                let terminal = workbench.tasks.active[0].terminal;
+                assert_eq!(workbench.tasks.active[0].waiters.len(), 2);
+                workbench.cancel_debug_run(&run, window, cx);
+                assert_eq!(owning.try_recv(), Err(oneshot::Canceled));
+                assert!(workbench.runs_task(terminal), "an ordinary run is independent even when its caller drops the result");
+                if let Some(borrower) = borrower.as_mut() {
+                    assert_eq!(borrower.try_recv(), Ok(None));
+                }
+                workbench.task_process_exited(terminal, Some(0), window, cx);
+                if let Some(borrower) = borrower.as_mut() {
+                    assert_eq!(borrower.try_recv(), Ok(Some(Some(0))));
+                }
+            }
         });
         std::fs::remove_dir_all(dir).unwrap();
     }

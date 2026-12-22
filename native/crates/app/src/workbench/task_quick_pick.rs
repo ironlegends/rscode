@@ -1022,7 +1022,7 @@ mod tests {
             "folders": [{ "path": "alpha" }, { "path": "bravo" }],
             "tasks": serde_json::from_str::<Value>(&config("Workspace compile", "workspace", "workspace")).unwrap(),
         }).to_string()).unwrap();
-        let workspace = config::workspace::Workspace::from_file(workspace_file);
+        let workspace = config::workspace::Workspace::from_file(workspace_file.clone());
         let contribution = json!({ "taskDefinitions": [{
             "type": "fixture", "required": ["target"], "properties": { "target": { "type": "string" } }
         }] });
@@ -1035,8 +1035,8 @@ mod tests {
             "execution": { "customExecution": "customExecution" },
         }), definitions.first(), Some(&alpha)).unwrap();
         workbench.update_in(cx, |workbench, window, cx| {
-            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, Some(workspace.clone()));
-            workbench.folder = Some(crate::explorer::FileTree::new(workspace, workbench.settings.clone()));
+            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), Some(workspace.clone()));
+            workbench.folder = Some(crate::explorer::FileTree::new(workspace.clone(), workbench.settings.clone()));
             workbench.tasks = service();
             let merge = |workbench: &mut Workbench| super::super::task_service::merge_tasks(workbench.configured_tasks(), vec![
                 provider(&alpha, "compile"), provider(&bravo, "compile"), provider(&bravo, "profile"), provider(&bravo, "workspace"),
@@ -1095,6 +1095,15 @@ mod tests {
             assert_eq!(std::fs::read_to_string(folder.join(".vscode/tasks.json")).unwrap(), local);
         }
         assert_eq!(std::fs::read_to_string(user_tasks).unwrap(), profile);
+        let mut contents: Value = serde_json::from_str(&std::fs::read_to_string(&workspace_file).unwrap()).unwrap();
+        contents["tasks"].as_object_mut().unwrap().remove("inputs");
+        std::fs::write(&workspace_file, contents.to_string()).unwrap();
+        workbench.update(cx, |workbench, _| {
+            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, Some(workspace));
+            let shared = workbench.configured_tasks().into_iter().find(|task| task.from_workspace_file).unwrap();
+            let task = provider(&bravo, "workspace").customize(&shared);
+            assert_eq!(workbench.task_inputs(&task).unwrap()[0]["description"], "bravo", "merged fallback uses the provider resource, not the default cwd");
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
