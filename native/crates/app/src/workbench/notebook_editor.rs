@@ -293,6 +293,7 @@ impl Drop for BackLayer {
 #[derive(Clone, Copy)]
 pub(super) enum CellReveal {
     InView,
+    FirstLineInView,
     Center,
     CenterIfOutside,
     Top,
@@ -1090,14 +1091,18 @@ impl Workbench {
         let Some(model) = self.host.notebooks.editor(tab).and_then(|editor| self.host.notebooks.model(&editor.notebook)) else { return };
         let rows = self.notebook_rows(tab, model);
         let (Some(first), Some(last)) = (rows.get(start), rows.get(end.max(start + 1) - 1)) else { return };
-        let (top, bottom) = (first.layout.top, last.layout.top + last.layout.height);
+        let reveal_height = match reveal {
+            // notebookCellList.ts reveals through the first line's baseline, not the cell's full height.
+            CellReveal::FirstLineInView => (layout::CELL_TOP_MARGIN + layout::EDITOR_TOP_PADDING + self.notebook_line_height()).min(last.layout.height),
+            _ => last.layout.height,
+        };
+        let (top, bottom) = (first.layout.top, last.layout.top + reveal_height);
         let view = self.notebook_views.views.entry(tab).or_default();
         let height = f32::from(view.bounds.get().size.height);
         let center = |top: f32, bottom: f32| (top + bottom) / 2. - height / 2.;
         let scroll_top = match reveal {
-            CellReveal::InView if top < view.scroll_top || bottom - top > height => top,
-            CellReveal::InView if bottom > view.scroll_top + height => bottom - height,
-            CellReveal::InView => view.scroll_top,
+            CellReveal::InView | CellReveal::FirstLineInView if top < view.scroll_top || bottom - top > height => top,
+            CellReveal::InView | CellReveal::FirstLineInView => view.scroll_top.max(bottom - height),
             CellReveal::Center => center(top, first.layout.top + first.layout.height),
             CellReveal::CenterIfOutside if top < view.scroll_top || top > view.scroll_top + height => center(top, first.layout.top + first.layout.height),
             CellReveal::CenterIfOutside => view.scroll_top,
@@ -1755,7 +1760,17 @@ impl Workbench {
             Direction::Redo => service.borrow_mut().redo(&key),
         };
         self.run_undo_steps(service, next, window, cx);
-        let Some(&(first, _, _)) = cells.first() else { return Some(crate::commands::Outcome::done()) };
+        let Some(&(first, _, _)) = cells.first() else {
+            let len = self.host.notebooks.model(&key).map_or(0, |model| model.cells.len());
+            if let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab)
+                && editor.focus >= len
+            {
+                editor.focus = len.saturating_sub(1);
+                editor.selections = (len > 0).then_some((editor.focus, len)).into_iter().collect();
+                self.editors_changed(cx);
+            }
+            return Some(crate::commands::Outcome::done());
+        };
         let view = self.notebook_views.views.entry(tab).or_default();
         view.editing.extend(cells.iter().filter(|(_, _, markup)| *markup).map(|(_, handle, _)| *handle));
         if let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab) {

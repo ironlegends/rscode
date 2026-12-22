@@ -432,8 +432,14 @@ impl Workbench {
                 self.notebook_views.views.entry(tab).or_default().editing.insert(next);
             }
             self.focus_notebook_cell(tab, next, editor, window, cx);
-            if insert || self.setting("notebook.scrollToRevealCell") != "none" {
-                self.reveal_notebook_cells(tab, index + 1, index + 2, CellReveal::InView, cx);
+            let reveal = if insert { Value::Null } else { self.setting("notebook.scrolling.revealNextCellOnExecute") };
+            let reveal = match reveal.as_str() {
+                Some("none") => None,
+                Some("firstLine") => Some(CellReveal::FirstLineInView),
+                _ => Some(CellReveal::InView),
+            };
+            if let Some(reveal) = reveal {
+                self.reveal_notebook_cells(tab, index + 1, index + 2, reveal, cx);
             }
         }
         if kind == CODE { self.execute_notebook_cells(&key, vec![handle], window, cx) } else { Outcome::done() }

@@ -87,9 +87,10 @@ fn sources(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> V
 
 #[gpui::test]
 fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut TestAppContext) {
+    let tall = "x\n".repeat(150);
     let (workbench, cx, host) = workbench_with_cells(json!([
         { "cellKind": 1, "language": "markdown", "source": "# note", "outputs": [] },
-        { "cellKind": 2, "language": "python", "source": "x", "outputs": [] },
+        { "cellKind": 2, "language": "python", "source": tall, "outputs": [] },
         { "cellKind": 1, "language": "markdown", "source": "tail", "outputs": [] },
     ]), cx);
     let (markup, code) = workbench.update_in(cx, |w, window, cx| {
@@ -98,6 +99,7 @@ fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut
         drop(w.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(3), kernel], window, cx));
         let uri = w.host.notebooks.models[0].uri.clone();
         w.host.notebooks.kernels.select(Some("qa/run"), "jupyter-notebook", &uri);
+        w.update_setting("notebook.scrolling.revealNextCellOnExecute", json!("firstLine"));
         let cells = &w.host.notebooks.models[0].cells;
         (cells[0].handle, cells[1].handle)
     });
@@ -109,19 +111,40 @@ fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut
         assert_eq!(editor.focus, 1, "Shift+Enter selects the already present next cell");
         assert!(!w.notebook_views.views[&editor.tab_model_id].editing.contains(&markup));
         assert!(w.notebook_views.list_focus.is_focused(window));
+        assert_eq!(w.notebook_views.views[&editor.tab_model_id].scroll_top, 0., "firstLine keeps the already visible line in place");
     });
-    assert_eq!(sources(&workbench, cx), ["# note", "x", "tail"]);
+    assert_eq!(sources(&workbench, cx), ["# note", tall.as_str(), "tail"]);
     assert!(!host.try_iter().any(|msg| msg.method == "$executeCells"), "Markdown was never sent to the kernel");
 
+    workbench.update_in(cx, |w, window, cx| {
+        w.update_setting("notebook.scrolling.revealNextCellOnExecute", json!("fullCell"));
+        let tab = w.active_notebook_editor().unwrap().tab_model_id;
+        w.focus_notebook_cell(tab, markup, false, window, cx);
+    });
+    cx.simulate_keystrokes("shift-enter");
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |w, _| w.notebook_views.views[&w.active_notebook_editor().unwrap().tab_model_id].scroll_top > 0.),
+        "fullCell scrolls to the tall cell");
     cx.simulate_keystrokes("alt-enter");
     cx.run_until_parked();
-    assert_eq!(sources(&workbench, cx), ["# note", "x", "", "tail"]);
+    assert_eq!(sources(&workbench, cx), ["# note", tall.as_str(), "", "tail"]);
     workbench.update_in(cx, |w, window, _| {
         assert_eq!(w.active_notebook_editor().unwrap().focus, 2);
         assert!(w.notebook_views.list_focus.is_focused(window), "Alt+Enter preserves container focus");
     });
     let execution = host.try_iter().find(|msg| msg.method == "$executeCells").expect("the original code cell executes");
     assert_eq!(execution.args[2], json!([code]));
+
+    run(&workbench, "notebook.focusBottom", cx);
+    cx.simulate_keystrokes("alt-enter");
+    cx.run_until_parked();
+    assert_eq!(sources(&workbench, cx).len(), 5);
+    run(&workbench, "undo", cx);
+    assert_eq!(sources(&workbench, cx), ["# note", tall.as_str(), "", "tail"]);
+    workbench.read_with(cx, |w, _| {
+        let editor = w.active_notebook_editor().unwrap();
+        assert_eq!((editor.focus, editor.selections.as_slice()), (3, &[(3, 4)][..]), "Undo restores a valid final cell");
+    });
 }
 
 /// notebook.contribution.ts: with `notebook.undoRedoPerCell` off a cell's text edits go on the notebook's stack, so
