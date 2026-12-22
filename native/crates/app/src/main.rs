@@ -515,30 +515,26 @@ fn wait_for_startup_theme(
 ) {
     use workbench::themes::{finish_alternate_color_theme, host_color_scheme, read_alternate_color_theme};
     cx.set_global(PendingStartupWindow(true));
-    let stop = Arc::new(AtomicBool::new(false));
-    let on_quit = {
-        let stop = stop.clone();
-        cx.on_app_quit(move |_| {
-            stop.store(true, Ordering::Relaxed);
-            async {}
-        })
-    };
+    let quitting = Arc::new(AtomicBool::new(false));
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let on_quit = stop_startup_theme_on_quit(cx, quitting.clone(), stop_reader.clone());
     let expires = cx.background_executor().now() + ALTERNATE_THEME_WAIT;
     cx.spawn(async move |cx| {
         let executor = cx.background_executor();
         let mut setting = prepared.theme_setting;
         let theme = loop {
             let (kind, candidates) = pending;
-            let remaining = expires.saturating_duration_since(executor.now());
+            let Some(remaining) = startup_theme_time_remaining(&quitting, expires, executor.now()) else { return };
             let loaded = if remaining.is_zero() {
                 None
             } else {
-                let stop_reader = stop.clone();
-                let read = executor.spawn(async move { read_alternate_color_theme(candidates, &stop_reader) });
-                let Some(loaded) = await_window_theme_assets(read, executor.timer(remaining), &stop).await else { return };
+                let worker_stop = stop_reader.clone();
+                let read = executor.spawn(async move { read_alternate_color_theme(candidates, &worker_stop) });
+                let Some(loaded) = await_window_theme_assets(read, executor.timer(remaining), &quitting, &stop_reader).await else { return };
                 loaded
             };
             let changed = cx.update(|cx| changed_window_theme_plan(&prepared.settings, &prepared.color_themes, setting, host_color_scheme(cx)));
+            if quitting.load(Ordering::Relaxed) { return; }
             let Some((key, plan)) = changed else {
                 break finish_alternate_color_theme(kind, loaded.filter(|_| executor.now() < expires));
             };
@@ -549,12 +545,26 @@ fn wait_for_startup_theme(
                 ControlFlow::Continue(alternates) => pending = alternates,
             }
         };
-        drop(on_quit);
         cx.update(|cx| {
-            cx.global_mut::<PendingStartupWindow>().0 = false;
-            ready(prepared, theme, cx);
+            if !quitting.load(Ordering::Relaxed) {
+                cx.global_mut::<PendingStartupWindow>().0 = false;
+                ready(prepared, theme, cx);
+            }
         });
+        drop(on_quit);
     }).detach();
+}
+
+fn stop_startup_theme_on_quit(cx: &App, quitting: Arc<AtomicBool>, stop_reader: Arc<AtomicBool>) -> gpui::Subscription {
+    cx.on_app_quit(move |_| {
+        quitting.store(true, Ordering::Relaxed);
+        stop_reader.store(true, Ordering::Relaxed);
+        async {}
+    })
+}
+
+fn startup_theme_time_remaining(quitting: &AtomicBool, expires: gpui::Instant, now: gpui::Instant) -> Option<Duration> {
+    (!quitting.load(Ordering::Relaxed)).then(|| expires.saturating_duration_since(now))
 }
 
 fn changed_window_theme_plan(
@@ -574,17 +584,17 @@ fn changed_window_theme_plan(
 async fn await_window_theme_assets(
     read: impl Future<Output = Option<workbench::themes::LoadedAlternateTheme>> + Unpin,
     deadline: impl Future<Output = ()> + Unpin,
-    stop: &AtomicBool,
+    quitting: &AtomicBool, stop_reader: &AtomicBool,
 ) -> Option<Option<workbench::themes::LoadedAlternateTheme>> {
     use futures::future::{Either, select};
     let completed = select(read, deadline).await;
-    if stop.load(Ordering::Relaxed) {
+    if quitting.load(Ordering::Relaxed) {
         return None;
     }
     Some(match completed {
         Either::Left((loaded, _)) => loaded,
         Either::Right(_) => {
-            stop.store(true, Ordering::Relaxed);
+            stop_reader.store(true, Ordering::Relaxed);
             None
         }
     })
@@ -1195,12 +1205,30 @@ fn save_screenshot(_window: &Window, _path: &std::path::Path) -> anyhow::Result<
 fn window_theme_deadline_finishes_once_and_shutdown_prevents_apply() {
     use futures::executor::block_on;
     use std::future::{pending, ready};
-    let stop = AtomicBool::new(false);
-    let loaded = block_on(await_window_theme_assets(pending(), ready(()), &stop)).unwrap();
+    let quitting = AtomicBool::new(false);
+    let stop_reader = AtomicBool::new(false);
+    let loaded = block_on(await_window_theme_assets(pending(), ready(()), &quitting, &stop_reader)).unwrap();
     let fallback = workbench::themes::finish_alternate_color_theme(theme::ThemeKind::Dark, loaded);
     assert!(fallback.registry_fallback, "a stalled alternate does not hold window creation");
-    assert!(stop.load(Ordering::Relaxed), "the worker must stop before later reads");
-    assert!(block_on(await_window_theme_assets(ready(None), pending(), &stop)).is_none(), "late completion must not apply");
+    assert!(stop_reader.load(Ordering::Relaxed), "the worker must stop before later reads");
+    assert!(!quitting.load(Ordering::Relaxed), "the deadline is not an app quit");
+    quitting.store(true, Ordering::Relaxed);
+    assert!(block_on(await_window_theme_assets(ready(None), pending(), &quitting, &stop_reader)).is_none(), "shutdown must not apply a result");
+}
+
+#[gpui::test]
+fn quit_before_the_first_startup_theme_poll_wins_over_an_expired_deadline(cx: &mut gpui::TestAppContext) {
+    let quitting = Arc::new(AtomicBool::new(false));
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let on_quit = cx.update(|cx| stop_startup_theme_on_quit(cx, quitting.clone(), stop_reader.clone()));
+    let expires = cx.executor().now() + ALTERNATE_THEME_WAIT;
+    cx.quit();
+    cx.executor().advance_clock(ALTERNATE_THEME_WAIT + Duration::from_millis(1));
+    let now = cx.executor().now();
+    assert!(now >= expires);
+    assert!(stop_reader.load(Ordering::Relaxed), "GPUI shutdown stops the outstanding worker");
+    assert!(startup_theme_time_remaining(&quitting, expires, now).is_none(), "shutdown forbids even a fallback palette on its first poll");
+    drop(on_quit);
 }
 
 #[test]

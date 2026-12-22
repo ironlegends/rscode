@@ -101,7 +101,8 @@ pub(crate) fn finish_alternate_color_theme(kind: ThemeKind, loaded: Option<Loade
 pub(crate) fn resolve_window_theme_inline(plan: ColorThemePlan) -> Theme {
     match plan {
         ControlFlow::Break(theme) => theme,
-        ControlFlow::Continue((kind, candidates)) => finish_alternate_color_theme(kind, read_alternate_color_theme(candidates, &AtomicBool::new(false))),
+        ControlFlow::Continue((kind, candidates)) => candidates.into_iter().find_map(|entry| entry.load().ok())
+            .unwrap_or_else(|| Theme::registry_defaults(kind)),
     }
 }
 
