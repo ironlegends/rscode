@@ -492,7 +492,7 @@ impl Workbench {
         let Some((revision, kind, candidates, stop)) = self.automatic_color_restore.take_next() else { return };
         let read = cx.background_executor().spawn(async move {
             candidates.into_iter().take_while(|_| !stop.load(Ordering::Relaxed))
-                .find_map(|entry| entry.read_assets().ok().map(|data| (entry, data)))
+                .find_map(|entry| entry.read_automatic_assets().ok().map(|data| (entry, data)))
         });
         cx.spawn(async move |workbench, cx| {
             let resolved = read.await;

@@ -94,8 +94,8 @@ const COLORS: [(&str, &[&str]); 77] = [
 const ANSI: [(&str, &str); 8] = [("black", "Black"), ("blue", "Blue"), ("cyan", "Cyan"), ("green", "Green"), ("magenta", "Magenta"), ("red", "Red"), ("white", "White"), ("yellow", "Yellow")];
 
 /// The theme `name` of the family file at `path` as a VS Code color theme document: `{ colors, tokenColors }`.
-pub fn color_theme(path: &Path, name: &str) -> anyhow::Result<Value> {
-    let family = read_family(path)?;
+pub fn color_theme(path: &Path, name: &str, read: impl FnOnce(&Path) -> std::io::Result<String>) -> anyhow::Result<Value> {
+    let family = read_family(path, read)?;
     let theme = family_theme(&family, name, path)?;
     Ok(convert_theme(&theme["style"]))
 }
@@ -165,7 +165,7 @@ fn resolve_syntax_key<'a>(syntax: &'a Value, key: &str) -> Option<&'a Value> {
 /// resolved against the extension's folder `root`. A dark icon theme of a family with a light one takes the light
 /// one's associations for light color themes (the `light` section).
 pub fn icon_theme(path: &Path, name: &str, root: &Path) -> anyhow::Result<Value> {
-    let family = read_family(path)?;
+    let family = read_family(path, |path| std::fs::read_to_string(path))?;
     let theme = family_theme(&family, name, path)?;
     let mut definitions = Map::new();
     let mut document = icon_associations(theme, root, "", &mut definitions);
@@ -218,8 +218,8 @@ fn icon_associations(theme: &Value, root: &Path, prefix: &str, definitions: &mut
     section
 }
 
-fn read_family(path: &Path) -> anyhow::Result<Value> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+fn read_family(path: &Path, read: impl FnOnce(&Path) -> std::io::Result<String>) -> anyhow::Result<Value> {
+    let text = read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_str(&crate::theme::strip_jsonc(&text)).with_context(|| format!("parsing {}", path.display()))
 }
 

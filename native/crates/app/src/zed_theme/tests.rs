@@ -16,9 +16,9 @@ fn golden(name: &str, theme: &Value) {
 #[test]
 fn a_theme_family_converts_to_vscode_themes() {
     let family = Path::new(FIXTURE).join("family.json");
-    golden("family-dark", &color_theme(&family, "Fixture Dark").unwrap());
-    golden("family-light", &color_theme(&family, "Fixture Light").unwrap());
-    assert!(color_theme(&family, "Missing").is_err());
+    golden("family-dark", &color_theme(&family, "Fixture Dark", |path| std::fs::read_to_string(path)).unwrap());
+    golden("family-light", &color_theme(&family, "Fixture Light", |path| std::fs::read_to_string(path)).unwrap());
+    assert!(color_theme(&family, "Missing", |path| std::fs::read_to_string(path)).is_err());
 }
 
 fn package(name: &str) -> PathBuf {
@@ -37,7 +37,7 @@ fn a_zed_theme_colors_zed_captures_as_zed_does() {
     let extension = exthost::scan::scan_extension(&folder, false).unwrap();
     let entries = crate::theme::color_themes(std::slice::from_ref(&extension)).unwrap();
     assert_eq!(entries.iter().map(|entry| (entry.label.as_str(), entry.kind)).collect::<Vec<_>>(), [("Fixture Dark", crate::theme::ThemeKind::Dark), ("Fixture Light", crate::theme::ThemeKind::Light)]);
-    let theme = entries[0].load().unwrap();
+    let theme = entries[0].build_from_assets(entries[0].read_automatic_assets().unwrap());
     let family: Value = serde_json::from_str(&std::fs::read_to_string(folder.join("themes/family.json")).unwrap()).unwrap();
     let syntax = &family["themes"][0]["style"]["syntax"];
     let captures = ["attribute", "boolean", "comment", "comment.doc", "constant", "constant.builtin", "constructor", "function", "function.call", "function.method", "keyword", "keyword.control", "number", "operator", "property", "punctuation.bracket", "punctuation.delimiter", "string", "string.escape", "string.special", "tag", "type", "type.builtin", "variable", "variable.special"];

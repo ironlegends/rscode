@@ -2,7 +2,8 @@
 //! color registry default for every key the theme leaves out (src/vs/platform/theme/common/colorUtils.ts).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -112,12 +113,14 @@ pub struct ColorThemeEntry {
     pub kind: ThemeKind,
     pub extension_id: String,
     path: PathBuf,
+    extension_root: PathBuf,
     /// The theme's name in the Zed theme family file at `path`.
     zed_theme: Option<String>,
     extension_colors: Arc<ExtensionColors>,
 }
 
 /// The file's declarations, separate from TextMate's thread-local caches.
+#[derive(Default)]
 pub(crate) struct ParsedColorThemeAssets {
     colors: HashMap<String, Rgba>,
     token_colors: Vec<Value>,
@@ -148,13 +151,24 @@ impl ColorThemeEntry {
     }
 
     pub(crate) fn read_assets(&self) -> anyhow::Result<ParsedColorThemeAssets> {
-        let (mut colors, mut token_colors) = (HashMap::new(), Vec::new());
-        let (mut semantic_rules, mut file_semantic_highlighting) = (Vec::new(), false);
+        self.read_assets_using(|path| std::fs::read_to_string(path))
+    }
+
+    /// Automatic recovery can probe a theme the user did not select. Only read ordinary package assets there.
+    pub(crate) fn read_automatic_assets(&self) -> anyhow::Result<ParsedColorThemeAssets> {
+        const MAX_THEME_BYTES: u64 = 8 * 1024 * 1024;
+        let root = self.extension_root.canonicalize()?;
+        let mut remaining = MAX_THEME_BYTES;
+        self.read_assets_using(|path| read_automatic_theme_file(path, &self.extension_root, &root, &mut remaining))
+    }
+
+    fn read_assets_using(&self, mut read: impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<ParsedColorThemeAssets> {
+        let mut assets = ParsedColorThemeAssets::default();
         match &self.zed_theme {
-            Some(name) => read_zed_colors(&self.path, name, &mut colors, &mut token_colors)?,
-            None => read_colors(&self.path, &mut colors, &mut token_colors, &mut semantic_rules, &mut file_semantic_highlighting, 0)?,
+            Some(name) => read_zed_colors(&self.path, name, &mut assets.colors, &mut assets.token_rules, &mut read)?,
+            None => read_colors(&self.path, &mut assets, 0, &mut read)?,
         }
-        Ok(ParsedColorThemeAssets { colors, token_colors, semantic_rules, file_semantic_highlighting })
+        Ok(assets)
     }
 
     pub(crate) fn build_from_assets(&self, assets: ParsedColorThemeAssets) -> Theme {
@@ -180,6 +194,35 @@ impl ColorThemeEntry {
     }
 }
 
+/// Recognize a regular lexical package asset before resolving it and limit bytes across its whole theme.
+fn read_automatic_theme_file(path: &Path, package: &Path, root: &Path, remaining: &mut u64) -> io::Result<String> {
+    let relative = path.strip_prefix(package).ok().and_then(|path| path.components().try_fold(0usize, |depth, segment| match segment {
+        Component::Normal(_) => Some(depth + 1),
+        Component::CurDir => Some(depth),
+        Component::ParentDir => depth.checked_sub(1),
+        _ => None,
+    }));
+    let outside = || io::Error::new(io::ErrorKind::PermissionDenied, "not a regular theme package asset");
+    if relative.is_none_or(|depth| depth == 0) {
+        return Err(outside());
+    }
+    let file = path.canonicalize()?;
+    if !file.starts_with(root) || !std::fs::metadata(&file)?.is_file() {
+        return Err(outside());
+    }
+    let file = std::fs::File::open(file)?;
+    if !file.metadata()?.is_file() {
+        return Err(outside());
+    }
+    let mut text = String::new();
+    let read = file.take(*remaining + 1).read_to_string(&mut text)? as u64;
+    if read > *remaining {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "automatic theme assets exceed the byte limit"));
+    }
+    *remaining -= read;
+    Ok(text)
+}
+
 /// `contributes.themes` of every extension (`ThemeRegistry.onExtensionsRead`); a contribution without a path is skipped.
 pub fn color_themes(extensions: &[ScannedExtension]) -> anyhow::Result<Vec<ColorThemeEntry>> {
     let extension_colors = Arc::new(extension_colors(extensions));
@@ -199,7 +242,7 @@ pub fn color_themes(extensions: &[ScannedExtension]) -> anyhow::Result<Vec<Color
             };
             let description = theme["description"].as_str().map(str::to_owned);
             let zed_theme = theme[exthost::zed_manifest::THEME_KEY].as_str().map(str::to_owned);
-            entries.push(ColorThemeEntry { settings_id, label, description, kind, extension_id: extension.id.clone(), path: extension.location.join(path), zed_theme, extension_colors: extension_colors.clone() });
+            entries.push(ColorThemeEntry { settings_id, label, description, kind, extension_id: extension.id.clone(), path: extension.location.join(path), extension_root: extension.location.clone(), zed_theme, extension_colors: extension_colors.clone() });
         }
     }
     Ok(entries)
@@ -245,17 +288,18 @@ pub fn load_theme(extensions: &[ScannedExtension], settings_id: &str) -> anyhow:
 
 /// `_loadColorTheme`: merges the included file first, so the including theme wins; a file that is not `.json` is a
 /// TextMate theme.
-fn read_colors(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>, semantic_rules: &mut Vec<SemanticTokenRule>, semantic_highlighting: &mut bool, include_depth: usize) -> anyhow::Result<()> {
+fn read_colors(path: &Path, assets: &mut ParsedColorThemeAssets, include_depth: usize, read: &mut impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<()> {
     // Regular themes compose a few files; bound recursive stack use before probing other candidates.
     anyhow::ensure!(include_depth < 64, "color theme includes exceed 64 files");
     if path.extension().is_none_or(|extension| extension != "json") {
-        return read_syntax_tokens(path, colors, token_colors);
+        return read_syntax_tokens(path, &mut assets.colors, &mut assets.token_rules, read);
     }
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text = read(path).with_context(|| format!("reading {}", path.display()))?;
     let theme: Value = serde_json::from_str(&strip_jsonc(&text)).with_context(|| format!("parsing {}", path.display()))?;
     if let Some(include) = theme["include"].as_str() {
-        read_colors(&path.parent().unwrap().join(include), colors, token_colors, semantic_rules, semantic_highlighting, include_depth + 1)?;
+        read_colors(&path.parent().unwrap().join(include), assets, include_depth + 1, read)?;
     }
+    let ParsedColorThemeAssets { colors, token_rules: token_colors, semantic_rules, file_semantic_highlighting: semantic_highlighting } = assets;
     if let Some(settings) = theme["settings"].as_array() {
         convert_settings(settings, colors, token_colors);
         return Ok(());
@@ -271,7 +315,7 @@ fn read_colors(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &m
     }
     match &theme["tokenColors"] {
         Value::Array(rules) => token_colors.extend(rules.iter().cloned()),
-        Value::String(file) => read_syntax_tokens(&path.parent().unwrap().join(file), colors, token_colors)?,
+        Value::String(file) => read_syntax_tokens(&path.parent().unwrap().join(file), colors, token_colors, read)?,
         Value::Null => {}
         _ => anyhow::bail!(crate::nls::localize_args(
             "vs/workbench/services/themes/common/colorThemeData#error.invalidformat.tokenColors",
@@ -283,8 +327,8 @@ fn read_colors(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &m
 }
 
 /// A theme of a Zed theme family file, converted (`crate::zed_theme::color_theme`).
-fn read_zed_colors(path: &Path, name: &str, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>) -> anyhow::Result<()> {
-    let document = crate::zed_theme::color_theme(path, name)?;
+fn read_zed_colors(path: &Path, name: &str, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>, read: &mut impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<()> {
+    let document = crate::zed_theme::color_theme(path, name, read)?;
     for (key, value) in document["colors"].as_object().into_iter().flatten() {
         if let Some(color) = value.as_str().and_then(parse_hex) {
             colors.insert(key.clone(), color);
@@ -295,8 +339,8 @@ fn read_zed_colors(path: &Path, name: &str, colors: &mut HashMap<String, Rgba>, 
 }
 
 /// `_loadSyntaxTokens`: the `settings` rules of a .tmTheme plist.
-fn read_syntax_tokens(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>) -> anyhow::Result<()> {
-    let content = std::fs::read_to_string(path).map_err(|error| {
+fn read_syntax_tokens(path: &Path, colors: &mut HashMap<String, Rgba>, token_colors: &mut Vec<Value>, read: &mut impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<()> {
+    let content = read(path).map_err(|error| {
         anyhow::anyhow!(crate::nls::localize_args(
             "vs/workbench/services/themes/common/colorThemeData#error.cannotload",
             "Problems loading tmTheme file {0}: {1}",
@@ -2007,12 +2051,29 @@ mod tests {
     }
 
     #[test]
+    fn automatic_theme_reader_shares_the_byte_budget_across_assets() {
+        let folder = std::env::temp_dir().join(format!("rscode-automatic-assets-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let first = folder.join("first.json");
+        let second = folder.join("second.json");
+        std::fs::write(&first, "{}").unwrap();
+        std::fs::write(&second, "{ }").unwrap();
+        let root = folder.canonicalize().unwrap();
+        let mut left = 4;
+        assert_eq!(read_automatic_theme_file(&first, &folder, &root, &mut left).unwrap(), "{}");
+        assert_eq!(left, 2);
+        assert_eq!(read_automatic_theme_file(&second, &folder, &root, &mut left).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "{ }");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn color_theme_asset_data_can_be_prepared_off_the_ui_thread() {
         let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
         let defaults = scan_extension(&folder, true).unwrap();
         let entry = color_themes(&[defaults]).unwrap().into_iter().find(|entry| entry.settings_id == "Dark Modern").unwrap();
         let reader = entry.clone();
-        let data = std::thread::spawn(move || reader.read_assets().unwrap()).join().unwrap();
+        let data = std::thread::spawn(move || reader.read_automatic_assets().unwrap()).join().unwrap();
         let theme = entry.build_from_assets(data);
         let direct = entry.load().unwrap();
         assert_eq!(theme.settings_id, direct.settings_id);
@@ -2087,8 +2148,14 @@ mod tests {
         </array></dict></plist>"#;
         std::fs::write(folder.join("themes/plain.tmTheme"), plist).unwrap();
         let extension = scan_extension(&folder, false).unwrap();
-        for id in ["Json", "Tm"] {
-            let theme = load_theme(std::slice::from_ref(&extension), id).unwrap();
+        let entries = color_themes(std::slice::from_ref(&extension)).unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.settings_id.as_str()).collect::<Vec<_>>(), ["Json", "Tm"]);
+        for entry in entries {
+            let id = &entry.settings_id;
+            let theme = entry.build_from_assets(entry.read_automatic_assets().unwrap());
+            let explicit = entry.load().unwrap();
+            assert_eq!(theme.colors, explicit.colors);
+            assert_eq!(theme.token_rules, explicit.token_rules);
             assert_eq!(hex(theme.colors["editor.background"]), "#102030ff", "{id}: the tmTheme's colors win");
             assert_eq!(hex(theme.colors["editorCursor.foreground"]), "#405060ff");
             assert_eq!(hex(theme.colors["terminal.ansiRed"]), "#aa0000ff");
