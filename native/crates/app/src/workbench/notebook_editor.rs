@@ -685,7 +685,7 @@ impl Workbench {
             // foldingModel.ts opens only the ancestors hiding the selection, not the selected header itself.
             let ranges = self.notebook_folding_ranges(model);
             let view = self.notebook_views.views.entry(tab).or_default();
-            for (start, _) in ranges.into_iter().filter(|&(start, end)| start < index && index <= end) {
+            for &(start, _) in ranges.iter().filter(|&&(start, end)| start < index && index <= end) {
                 view.collapsed.remove(&model.cells[start].handle);
             }
         }
@@ -990,10 +990,10 @@ impl Workbench {
         let repl = self.host.notebooks.interactives.iter().any(|interactive| interactive.repl && interactive.notebook == model.uri_string());
         let cells = &model.cells[..model.cells.len() - usize::from(repl)];
         // foldingModel.ts: the header cells with a section; those collapsed hide the rest of their section.
-        let ranges = if repl { Vec::new() } else { self.notebook_folding_ranges_with(model, &editors) };
+        let ranges = if repl { &[][..] } else { model.folding_ranges.get_or_init(|| self.notebook_folding_ranges_with(model, &editors)).as_slice() };
         let collapsed = |handle: u64| view.is_some_and(|view| view.collapsed.contains(&handle));
         let mut hidden = HashSet::new();
-        for (start, end) in &ranges {
+        for (start, end) in ranges {
             if collapsed(model.cells[*start].handle) && !hidden.contains(start) {
                 hidden.extend(start + 1..=*end);
             }
@@ -1725,20 +1725,7 @@ impl Workbench {
             Direction::Redo => self.apply_notebook_edits(notebook, redo, cx).map(drop),
             Direction::Undo => undo.iter().try_for_each(|edit| self.apply_notebook_edits(notebook, std::slice::from_ref(edit), cx).map(drop)),
         };
-        applied.map_err(|error| error["message"].as_str().unwrap_or("Error").to_owned())?;
-        if let Some(model) = self.host.notebooks.model(notebook) {
-            let len = model.cells.len();
-            let mut changed = false;
-            for editor in self.host.notebooks.editors.iter_mut().filter(|editor| editor.notebook == notebook && editor.focus >= len) {
-                editor.focus = len.saturating_sub(1);
-                editor.selections = (len > 0).then_some((editor.focus, len)).into_iter().collect();
-                changed = true;
-            }
-            if changed {
-                self.editors_changed(cx);
-            }
-        }
-        Ok(())
+        applied.map_err(|error| error["message"].as_str().unwrap_or("Error").to_owned())
     }
 
     /// notebookUndoRedo.ts over `NotebookViewModel.undo` / `redo`: with the notebook editor focused, the

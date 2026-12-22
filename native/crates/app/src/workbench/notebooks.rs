@@ -380,10 +380,24 @@ impl Workbench {
                 model.cells.iter().skip(start).take(count).map(|cell| cell.handle).collect::<Vec<_>>()
             })
             .collect();
+        let old_len = model.cells.len();
         let mut applied = model.apply_edits(edits).map_err(|error| serialized_error(&error))?;
         let (uri, dirty, view_type) = (model.uri.clone(), model.dirty, model.view_type.clone());
         // mainThreadNotebookDocuments.ts only passes metadata for ChangeDocumentMetadata.
         let metadata = applied.document_metadata_changed.then(|| model.metadata.clone());
+        let len = model.cells.len();
+        if len < old_len {
+            for editor in self.host.notebooks.editors.iter_mut().filter(|editor| editor.notebook == key) {
+                editor.selections.retain_mut(|(start, end)| {
+                    *end = (*end).min(len);
+                    *start < *end
+                });
+                editor.focus = editor.focus.min(len.saturating_sub(1));
+                if len > 0 && editor.selections.is_empty() {
+                    editor.selections.push((editor.focus, editor.focus + 1));
+                }
+            }
+        }
         // replEditor.ts `handleAppend`: a REPL editor that gets a cell is the most recent one.
         if !applied.added.is_empty() && self.host.notebooks.interactives.iter().any(|interactive| interactive.repl && interactive.notebook == key) {
             self.host.notebooks.most_recent_repl = Some(key.to_owned());

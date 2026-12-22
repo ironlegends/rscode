@@ -319,7 +319,7 @@ impl Workbench {
             let model = workbench.host.notebooks.model(&key).expect("found above");
             let index = model.index_of_handle(handle).expect("found above");
             let ranges = workbench.notebook_folding_ranges(model);
-            let Some((start, end)) = outline::section_of(&ranges, index) else { return Outcome::done() };
+            let Some((start, end)) = outline::section_of(ranges, index) else { return Outcome::done() };
             let handles = model.cells[start..=end].iter().filter(|cell| cell.kind == CODE).map(|cell| cell.handle).collect();
             workbench.execute_notebook_cells(&key, handles, window, cx)
         });
@@ -407,33 +407,35 @@ impl Workbench {
 
     /// executeActions.ts: render markup or execute the original code cell after moving its notebook focus.
     fn execute_cell_and_advance(&mut self, args: &[Value], insert: bool, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
-        let Some((key, handle)) = self.cell_from_args(args) else { return Outcome::done() };
-        let Some(tab) = self.active_notebook_editor().filter(|editor| editor.notebook == key)
-            .or_else(|| self.host.notebooks.editors.iter().find(|editor| editor.notebook == key)).map(|editor| editor.tab_model_id)
-        else { return Outcome::done() };
-        let model = self.host.notebooks.model(&key).expect("found above");
-        let index = model.index_of_handle(handle).expect("found above");
-        let kind = model.cells[index].kind;
+        let Some(active) = self.active_notebook_editor() else { return Outcome::done() };
+        let (tab, key) = (active.tab_model_id, active.notebook.clone());
+        let model = self.host.notebooks.model(&key).expect("an open notebook");
+        // NotebookCellAction accepts a toolbar cell context, not NotebookMultiCellAction's range/document arguments.
+        let index = match args.first().filter(|arg| arg["ui"] == true) {
+            Some(arg) if args.get(1) == Some(&model.uri) => arg["start"].as_u64().map_or(active.focus, |index| index as usize),
+            Some(_) => return Outcome::done(),
+            None => active.focus,
+        };
+        let Some(cell) = model.cells.get(index) else { return Outcome::done() };
+        let (handle, kind) = (cell.handle, cell.kind);
         let next = model.cells.get(index + 1).map(|cell| cell.handle);
         let adding = insert || next.is_none();
         let editor = adding && (!insert || self.editor_focus.is_focused(window));
         if kind == MARKUP && self.notebook_views.views.get_mut(&tab).is_some_and(|view| view.editing.remove(&handle)) {
             cx.notify();
         }
-        let next = if adding {
-            if self.host.notebooks.interactives.iter().any(|interactive| interactive.notebook == key) {
-                None
-            } else {
-                self.insert_notebook_cell(&key, handle, kind, false, false, cx)
-            }
-        } else { next };
+        let next = match adding {
+            false => next,
+            true if self.host.notebooks.interactives.iter().any(|interactive| interactive.notebook == key) => None,
+            true => self.insert_notebook_cell(&key, handle, kind, false, false, cx),
+        };
         if let Some(next) = next {
             if editor && kind == MARKUP {
                 self.notebook_views.views.entry(tab).or_default().editing.insert(next);
             }
             self.focus_notebook_cell(tab, next, editor, window, cx);
-            let reveal = if insert { Value::Null } else { self.setting("notebook.scrolling.revealNextCellOnExecute") };
-            let reveal = match reveal.as_str() {
+            let setting = if insert { Value::Null } else { self.setting("notebook.scrolling.revealNextCellOnExecute") };
+            let reveal = match setting.as_str() {
                 Some("none") => None,
                 Some("firstLine") => Some(CellReveal::FirstLineInView),
                 _ => Some(CellReveal::InView),
@@ -461,9 +463,8 @@ impl Workbench {
     }
 
     /// foldingModel.ts `recompute` over the notebook's cells.
-    pub(in crate::workbench) fn notebook_folding_ranges(&self, model: &NotebookModel) -> Vec<(usize, usize)> {
-        let editors = self.cell_editors();
-        self.notebook_folding_ranges_with(model, &editors)
+    pub(in crate::workbench) fn notebook_folding_ranges<'a>(&self, model: &'a NotebookModel) -> &'a [(usize, usize)] {
+        model.folding_ranges.get_or_init(|| self.notebook_folding_ranges_with(model, &self.cell_editors()))
     }
 
     pub(in crate::workbench) fn notebook_folding_ranges_with(&self, model: &NotebookModel, editors: &super::CellEditors) -> Vec<(usize, usize)> {

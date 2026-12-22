@@ -97,8 +97,6 @@ fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut
         let kernel = json!({"id": "qa/run", "notebookType": "jupyter-notebook", "label": "QA",
             "supportedLanguages": ["python"], "extensionLocation": {"scheme": "file", "path": "/ext"}});
         drop(w.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(3), kernel], window, cx));
-        let uri = w.host.notebooks.models[0].uri.clone();
-        w.host.notebooks.kernels.select(Some("qa/run"), "jupyter-notebook", &uri);
         w.update_setting("notebook.scrolling.revealNextCellOnExecute", json!("firstLine"));
         let cells = &w.host.notebooks.models[0].cells;
         (cells[0].handle, cells[1].handle)
@@ -123,8 +121,9 @@ fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut
         w.update_setting("notebook.scrolling.revealNextCellOnExecute", json!("fullCell"));
         let tab = w.active_notebook_editor().unwrap().tab_model_id;
         w.focus_notebook_cell(tab, markup, false, window, cx);
+        // NotebookCellAction ignores public multi-cell arguments; an unknown URI must not divert execution.
+        drop(w.execute_command("notebook.cell.executeAndSelectBelow", vec![json!({"start": 1, "end": 2}), json!({"scheme": "untitled", "path": "other.ipynb"})], window, cx));
     });
-    cx.simulate_keystrokes("shift-enter");
     cx.run_until_parked();
     assert!(workbench.read_with(cx, |w, _| w.notebook_views.views[&w.active_notebook_editor().unwrap().tab_model_id].scroll_top > 0.),
         "fullCell scrolls to the tall cell");
@@ -164,6 +163,11 @@ fn without_undo_redo_per_cell_undo_takes_cell_edits_and_cell_text_edits_in_order
     assert_eq!(sources(&workbench, cx), ["1x"]);
     run(&workbench, "notebook.cell.insertCodeCellBelow", cx);
     assert_eq!(sources(&workbench, cx), ["1x", ""]);
+    workbench.update(cx, |w, _| {
+        let editor = w.host.notebooks.editors.first_mut().unwrap();
+        editor.focus = 0;
+        editor.selections = vec![(0, 2), (1, 2)];
+    });
     run(&workbench, "undo", cx);
     assert_eq!(sources(&workbench, cx), ["1x"]);
     workbench.read_with(cx, |w, _| {

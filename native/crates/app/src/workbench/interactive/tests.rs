@@ -91,6 +91,13 @@ fn the_interactive_window_executes_its_input_as_cells(cx: &mut TestAppContext) {
     let value: Value = serde_json::from_str(saved["value"].as_str().unwrap()).unwrap();
     assert_eq!((value["inputResource"]["path"].clone(), value["name"].clone()), (json!("/InteractiveInput-1"), json!("Interactive-1")));
 
+    run(&workbench, "notebook.cell.changeToMarkdown", Vec::new(), cx);
+    let handle = workbench.read_with(cx, |w, _| w.host.notebooks.models[0].cells[0].handle);
+    let editor: &'static str = format!("notebook-cell-editor-{handle}").leak();
+    assert!(cx.debug_bounds(editor).is_some());
+    run(&workbench, "notebook.cell.executeAndSelectBelow", Vec::new(), cx);
+    assert!(cx.debug_bounds(editor).is_none(), "last interactive Markdown cell renders its preview without a focus change");
+
     receiver.try_iter().count();
     run(&workbench, "workbench.action.closeActiveEditor", Vec::new(), cx);
     let methods: Vec<&str> = receiver.try_iter().map(|message| message.method).collect();

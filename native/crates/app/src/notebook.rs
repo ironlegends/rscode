@@ -330,6 +330,8 @@ pub struct NotebookModel {
     pub metadata: Value,
     pub cells: Vec<Cell>,
     pub version_id: u64,
+    /// Derived from cell order and Markdown headings; all views share the same fold ranges.
+    pub folding_ranges: std::cell::OnceCell<Vec<(usize, usize)>>,
     next_handle: u64,
     pub dirty: bool,
     /// notebookEditorModelResolverServiceImpl.ts `isScratchpad`: changes never make it dirty (an interactive window
@@ -346,7 +348,7 @@ pub struct NotebookModel {
 impl NotebookModel {
     /// `NotebookTextModel` from `NotebookData` (a `NotebookDataDto`); the new cells' texts are returned with it.
     pub fn new(uri: Value, view_type: &str, data: &Value, transient: Value) -> (Self, Vec<NewCellText>) {
-        let mut model = NotebookModel { uri, view_type: view_type.to_owned(), metadata: object_or_empty(&data["metadata"]), cells: Vec::new(), version_id: 0, next_handle: 0, dirty: false, scratchpad: false, repl_working_copy: false, modified: false, transient };
+        let mut model = NotebookModel { uri, view_type: view_type.to_owned(), metadata: object_or_empty(&data["metadata"]), cells: Vec::new(), version_id: 0, folding_ranges: Default::default(), next_handle: 0, dirty: false, scratchpad: false, repl_working_copy: false, modified: false, transient };
         let cells = data["cells"].as_array().cloned().unwrap_or_default();
         let (cells, texts) = model.create_cells(&cells);
         model.cells = cells;
@@ -481,6 +483,7 @@ impl NotebookModel {
                 if count == 0 && dtos.is_empty() {
                     return Ok(false);
                 }
+                self.folding_ranges.take();
                 let (cells, texts) = self.create_cells(&dtos);
                 let dtos: Vec<Value> = cells.iter().zip(&texts).map(|(cell, text)| cell_dto(cell, &text.source)).collect();
                 let added = cells.len();
@@ -497,6 +500,7 @@ impl NotebookModel {
                 if index + length > self.cells.len() || new_index + length > self.cells.len() {
                     return Err(format!("model index out of range {index}"));
                 }
+                self.folding_ranges.take();
                 let moved: Vec<Cell> = self.cells.drain(index..index + length).collect();
                 self.cells.splice(new_index..new_index, moved);
                 applied.undo.insert(0, json!({ "editType": edit::MOVE, "index": new_index, "length": length, "newIdx": index }));
