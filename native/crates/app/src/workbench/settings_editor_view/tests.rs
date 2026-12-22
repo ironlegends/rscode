@@ -9,11 +9,15 @@ use config::service::Settings;
 use exthost::scan::scan_extension;
 use gpui::{TestAppContext, VisualTestContext};
 
-use crate::host_sync::HostSync;
+use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
 use crate::theme::load_theme;
 
 fn settings_editor_window(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
+    settings_editor_window_with_host(cx, std::sync::mpsc::channel().0)
+}
+
+fn settings_editor_window_with_host(cx: &mut TestAppContext, host: std::sync::mpsc::Sender<HostMessage>) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
@@ -22,7 +26,7 @@ fn settings_editor_window(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, 
     std::fs::create_dir_all(dir.join("User")).unwrap();
     let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
     let (workbench, cx) = cx.add_window_view(|_, cx| {
-        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        let mut workbench = Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(host), cx);
         workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("User/keybindings.json"));
         workbench
     });
@@ -43,7 +47,8 @@ fn contribute_custom_settings_editor(workbench: &mut Workbench) {
 
 #[gpui::test]
 fn switch_to_json_routes_a_late_custom_editor_to_its_original_group(cx: &mut TestAppContext) {
-    let (workbench, cx) = settings_editor_window(cx);
+    let (sender, host) = std::sync::mpsc::channel();
+    let (workbench, cx) = settings_editor_window_with_host(cx, sender);
     let (left, source) = workbench.update_in(cx, |w, window, cx| {
         w.close_modal_editor(window, cx);
         let left = w.editors.id;
@@ -57,6 +62,9 @@ fn switch_to_json_routes_a_late_custom_editor_to_its_original_group(cx: &mut Tes
     cx.run_until_parked();
     let action = cx.debug_bounds("settings.switchToJSON").expect("Open Settings (JSON) in the source group");
     cx.simulate_click(action.center(), gpui::Modifiers::default());
+    let activation = host.try_iter().find(|message| message.method == "$activateByEvent" && message.args[0] == "onCustomEditor:port.settings-test").unwrap();
+    activation.reply.unwrap().send(Ok(Value::Null)).unwrap();
+    cx.run_until_parked();
     workbench.update_in(cx, |w, window, cx| {
         let has_json = |w: &Workbench, group| w.editors.group_tabs(group).0.iter().any(|tab| tab.document().scheme == files::user_data::SCHEME && tab.document().path.ends_with("settings.json"));
         assert!(!has_json(w, source), "wait for the registered resolver");
@@ -67,6 +75,28 @@ fn switch_to_json_routes_a_late_custom_editor_to_its_original_group(cx: &mut Tes
         assert!(has_json(w, source));
         assert!(!has_json(w, left));
         assert_eq!(w.editors.id, left, "the later focus change stands");
+    });
+}
+
+#[gpui::test]
+fn switch_to_json_activation_error_settles_the_pending_group_open(cx: &mut TestAppContext) {
+    let (sender, host) = std::sync::mpsc::channel();
+    let (workbench, cx) = settings_editor_window_with_host(cx, sender);
+    let outcome = workbench.update_in(cx, |w, window, cx| {
+        w.move_modal_editor_to_main(window, cx);
+        contribute_custom_settings_editor(w);
+        w.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx)
+    });
+    let crate::commands::Outcome::Pending(mut reply) = outcome else { panic!("pending custom group open") };
+    let activation = host.try_iter().find(|message| message.method == "$activateByEvent" && message.args[0] == "onCustomEditor:port.settings-test").unwrap();
+    let error = json!({"message": "fixture activation failed"});
+    activation.reply.unwrap().send(Err(error.clone())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(reply.try_recv().unwrap(), Some(Err(error)));
+    workbench.update_in(cx, |w, window, cx| {
+        let args = [json!({"id": "port.settings-test"}), json!("port.settings-test"), json!({}), json!({})];
+        drop(w.handle_custom_editors_request("$registerTextEditorProvider", &args, window, cx));
+        assert!(w.webview_panels.panels.iter().all(|panel| panel.view_type != "port.settings-test"));
     });
 }
 

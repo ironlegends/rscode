@@ -235,7 +235,9 @@ impl Workbench {
         };
         match view_type {
             Some(view_type) if self.is_notebook_type(&view_type) => {
-                self.detach_custom_editors(resource);
+                if source.is_none() {
+                    self.detach_custom_editors(resource);
+                }
                 self.open_notebook_in_group(resource.clone(), view_type, options, source, window, cx)
             }
             Some(view_type) => match media_kind(&view_type) {
@@ -878,7 +880,7 @@ impl Workbench {
         let custom_editors = &mut self.webview_panels.custom_editors;
         custom_editors.next_open_id += 1;
         let id = custom_editors.next_open_id;
-        if matches!(placement, PendingPlacement::Replace(..)) && !custom_editors.providers.contains_key(&view_type) {
+        if matches!(placement, PendingPlacement::Group(..) | PendingPlacement::Replace(..)) && !custom_editors.providers.contains_key(&view_type) {
             cx.spawn(async move |workbench, cx| {
                 let error = match activation.await {
                     // RevivalPool waits for a resolver even after the activation event has completed.
@@ -1194,7 +1196,11 @@ impl Workbench {
 
     /// Removes the active group's custom text editors of `resource`, as reopening it with another editor does.
     pub(super) fn detach_custom_editors(&mut self, resource: &Value) {
-        let tabs: Vec<u32> = self.editors.editors.iter().map(|editor| editor.model_id).collect();
+        self.detach_custom_editors_in_group(self.editors.id, resource);
+    }
+
+    pub(super) fn detach_custom_editors_in_group(&mut self, group: u32, resource: &Value) {
+        let tabs: Vec<u32> = self.editors.group_tabs(group).0.iter().map(|editor| editor.model_id).collect();
         self.detach_custom_text_editors(|panel| panel.editor.is_some_and(|tab| tabs.contains(&tab)) && panel.custom.as_ref().is_some_and(|custom| custom.resource == *resource));
     }
 
