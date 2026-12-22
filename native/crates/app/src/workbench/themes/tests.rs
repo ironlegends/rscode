@@ -97,12 +97,14 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
     let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.clone(), None)));
     let mut extension = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     Arc::make_mut(&mut extension.description)["contributes"]["themes"] = json!([
-        { "id": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
-        { "id": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" }
+        { "id": "Fixture Dark", "label": "Fixture Dark", "uiTheme": "vs-dark", "path": "themes/dark_plus.json" },
+        { "id": "Fixture Light", "label": "Fixture Light", "uiTheme": "vs", "path": "themes/light_plus.json" },
+        { "id": "Missing Asset", "label": "Missing Asset", "uiTheme": "vs", "path": "themes/rscode-test-missing.json" }
     ]);
     let (workbench, cx) = cx.add_window_view(|_, cx| {
         let registry = crate::theme::Theme::registry_defaults(ThemeKind::Dark);
         let mut workbench = Workbench::new(registry, app_root, None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx);
+        workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("keybindings.json"));
         workbench.color_themes = color_themes(&[extension]).unwrap();
         workbench.host_colors = HostColorScheme { dark: true, high_contrast: false };
         workbench
@@ -118,7 +120,8 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
     let hold = |cx: &mut gpui::VisualTestContext| workbench.update(cx, |w, cx| {
         w.apply_color_theme(crate::theme::Theme::registry_defaults(ThemeKind::Dark), cx);
         w.automatic_color_restore.supersede();
-        w.automatic_color_restore.queued = Some((ThemeKind::Dark, vec![w.color_themes[0].clone()]));
+        let entry = w.color_themes.iter().find(|entry| entry.settings_id == "Fixture Dark").unwrap().clone();
+        w.automatic_color_restore.queued = Some((ThemeKind::Dark, vec![entry]));
         let (revision, kind, mut candidates, _) = w.automatic_color_restore.take_next().unwrap();
         let entry = candidates.pop().unwrap();
         let assets = entry.read_assets().unwrap();
@@ -127,35 +130,58 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
     let release = |cx: &mut gpui::VisualTestContext, (revision, kind, entry, assets)| workbench.update(cx, |w, cx| {
         w.complete_automatic_color_restore(revision, kind, Some((entry, assets)), cx);
     });
-    let pick_light = |cx: &mut gpui::VisualTestContext| {
+    let pick = |cx: &mut gpui::VisualTestContext, query| {
         workbench.update_in(cx, |w, window, cx| drop(w.execute_command("workbench.action.selectTheme", Vec::new(), window, cx)));
-        cx.simulate_input("Fixture Light");
+        cx.simulate_input(query);
     };
-    for result_before_hover in [false, true] {
-        let mut held = Some(hold(cx));
-        pick_light(cx);
-        if result_before_hover {
-            release(cx, held.take().unwrap());
-            assert_eq!(color(cx), "__registry-defaults", "do not apply the worker result while the picker is active");
+    let closed = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.quick_inputs.current().is_none());
+    for release_after in ["filter", "preview", "escape"] {
+        let mut pending = Some(hold(cx));
+        pick(cx, "Fixture Light");
+        if release_after == "filter" {
+            release(cx, pending.take().unwrap());
+            assert_eq!(color(cx), "__registry-defaults", "completion must not apply before hover");
         }
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
         assert_eq!(color(cx), "Fixture Light", "worker completion does not drop the hover debounce");
+        if release_after == "preview" {
+            release(cx, pending.take().unwrap());
+            assert_eq!(color(cx), "Fixture Light", "completion must not replace a visible preview");
+        }
         cx.simulate_keystrokes("escape");
-        if let Some(held) = held {
+        assert!(closed(cx));
+        if let Some(pending) = pending {
             assert_eq!(color(cx), "__registry-defaults", "restore the snapshot while the read is pending");
-            release(cx, held);
+            release(cx, pending);
         }
         assert_eq!(color(cx), "Fixture Dark", "Escape does not discard the automatic result");
         assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
     }
+
     let ready = hold(cx);
-    pick_light(cx);
+    pick(cx, "Missing Asset");
     release(cx, ready);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    assert_eq!(color(cx), "Fixture Light");
-    assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&settings_path).unwrap()).unwrap()["workbench.colorTheme"], json!("Fixture Light"));
+    assert!(closed(cx));
+    assert_eq!(color(cx), "Fixture Dark", "a broken choice does not discard the held result");
+    assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
+
+    for result_held in [false, true] {
+        let mut pending = Some(hold(cx));
+        pick(cx, "Fixture Light");
+        if result_held {
+            release(cx, pending.take().unwrap());
+        }
+        cx.simulate_keystrokes("enter");
+        assert!(closed(cx));
+        cx.run_until_parked();
+        if let Some(pending) = pending {
+            release(cx, pending);
+        }
+        assert_eq!(color(cx), "Fixture Light", "a successful choice wins over held and running results");
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&settings_path).unwrap()).unwrap()["workbench.colorTheme"], json!("Fixture Light"));
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

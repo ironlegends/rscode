@@ -310,12 +310,13 @@ impl Workbench {
         }
     }
 
-    fn set_theme(&mut self, theme_type: ThemeType, settings_id: &str, target: SettingTarget, cx: &mut Context<Self>) {
+    fn set_theme(&mut self, theme_type: ThemeType, settings_id: &str, target: SettingTarget, cx: &mut Context<Self>) -> bool {
         match theme_type {
-            ThemeType::Color => self.set_color_theme(settings_id, target, cx),
+            ThemeType::Color => return self.set_color_theme(settings_id, target, cx),
             ThemeType::FileIcon => self.set_file_icon_theme(settings_id, target, cx),
             ThemeType::ProductIcon => self.set_product_icon_theme(settings_id, target, cx),
         }
+        true
     }
 
     /// `WorkbenchThemeService.setFileIconTheme`: `""` is the None theme, written as `null`; a theme that fails to load
@@ -393,12 +394,12 @@ impl Workbench {
             Event::Accept(_) => {
                 let Some(input) = self.quick_inputs.get(id) else { return };
                 let Some(&handle) = input.selected_handles().first() else { return };
-                let theme = picker.picks[handle as usize].clone();
+                let theme = picker.picks.get(handle as usize).cloned();
+                let completed = theme.is_some_and(|theme| self.set_theme(theme_type, &theme, SettingTarget::Auto, cx));
                 if let Some(Owner::ColorThemes(picker)) = self.quick_inputs.owner_mut(id) {
-                    picker.completed = true;
+                    picker.completed = completed;
                     picker.preview = None;
                 }
-                self.set_theme(theme_type, &theme, SettingTarget::Auto, cx);
                 self.hide_quick_input_by_id(id, window, cx);
             }
             Event::TriggerButton(..) => {
@@ -551,33 +552,39 @@ impl Workbench {
     }
 
     /// `WorkbenchThemeService.setColorTheme`: applies the theme, tells the extension host its kind, and writes
-    /// `workbench.colorTheme` unless previewing (`ThemeConfiguration.writeConfiguration`). A theme that fails to
-    /// load leaves the current one, as the picker's error path does.
-    pub fn set_color_theme(&mut self, settings_id: &str, target: SettingTarget, cx: &mut Context<Self>) {
-        if target == SettingTarget::Auto {
-            self.automatic_color_restore.supersede();
-        }
-        if self.theme.registry_fallback || self.theme.settings_id != settings_id {
-            let Some(entry) = self.color_themes.iter().find(|entry| entry.settings_id == settings_id) else { return };
-            let theme = match entry.load() {
-                Ok(theme) => theme,
-                Err(error) => {
-                    eprintln!("loading color theme {settings_id}: {error:#}");
-                    return;
-                }
-            };
-            self.apply_color_theme(theme, cx);
+    /// `workbench.colorTheme` unless previewing (`ThemeConfiguration.writeConfiguration`). Only a registered,
+    /// successfully accepted color choice supersedes an automatic restore; a failed acceptance hides like Cancel.
+    pub fn set_color_theme(&mut self, settings_id: &str, target: SettingTarget, cx: &mut Context<Self>) -> bool {
+        let needs_load = self.theme.registry_fallback || self.theme.settings_id != settings_id;
+        if needs_load || target == SettingTarget::Auto {
+            let Some(entry) = self.color_themes.iter().find(|entry| entry.settings_id == settings_id) else { return false };
+            if needs_load {
+                let theme = match entry.load() {
+                    Ok(theme) => theme,
+                    Err(error) => {
+                        eprintln!("loading color theme {settings_id}: {error:#}");
+                        return false;
+                    }
+                };
+                self.apply_color_theme(theme, cx);
+            }
         }
         if target == SettingTarget::Preview {
-            return;
+            return true;
         }
         let mut settings = self.settings.lock().unwrap();
         let key = color_theme_setting_id(&settings, self.host_colors);
         match settings.update_value_derived(key, Some(&json!(settings_id))) {
             Ok(change) if !change.is_empty() => self.host.send_configuration_change(&settings, &change),
             Ok(_) => {}
-            Err(error) => eprintln!("writing {key}: {error}"),
+            Err(error) => {
+                eprintln!("writing {key}: {error}");
+                return false;
+            }
         }
+        drop(settings);
+        self.automatic_color_restore.supersede();
+        true
     }
 
     fn color_theme_matches(&self, theme: &Theme) -> bool {
