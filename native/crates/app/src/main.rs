@@ -717,7 +717,7 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
     let color_themes = theme::color_themes(&extensions)?;
     let theme = match flag_value("--theme") {
         Some(theme_id) => ControlFlow::Break(load_theme(&extensions, &theme_id)?),
-        None => workbench::themes::ConfiguredColorTheme::snapshot(&settings, workbench::themes::host_color_scheme(cx)).resolve(&color_themes, true),
+        None => workbench::themes::ConfiguredColorTheme::snapshot(&settings, workbench::themes::host_color_scheme(cx)).resolve(&color_themes, workbench::themes::ThemeRestore::Startup),
     };
     let file_icons = settings_file_icons_reporting_errors(&extensions, &settings, |error| {
         eprintln!("loading the file icon theme: {error:#}");

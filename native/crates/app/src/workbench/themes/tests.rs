@@ -12,10 +12,11 @@ use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::theme::{color_themes, load_theme};
 use crate::workbench::Workbench;
+use super::ThemeRestore;
 
 #[test]
 fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
-    use super::{ConfiguredColorTheme, ControlFlow, HostColorScheme, ThemeKind, admit_window_theme, finish_alternate_color_theme, read_alternate_color_theme};
+    use super::{ConfiguredColorTheme, ControlFlow, HostColorScheme, ThemeKind, admit_window_theme, finish_alternate_color_theme, read_pending_color_theme};
     let folder = Path::new(env!("VSCODE_SRC")).join("extensions/theme-defaults");
     let defaults = scan_extension(&folder, true).unwrap();
     let mut extension = defaults.clone();
@@ -30,16 +31,16 @@ fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
     let settings = crate::default_settings();
     let plan = || ConfiguredColorTheme::snapshot(&settings.lock().unwrap(), HostColorScheme { dark: true, high_contrast: false });
     let available = color_themes(std::slice::from_ref(&extension)).unwrap();
-    let (initial, pending) = admit_window_theme(plan().resolve(&available, true));
+    let (initial, pending) = admit_window_theme(plan().resolve(&available, ThemeRestore::Startup));
     assert!(initial.registry_fallback && initial.color("editor.foreground").is_some() && initial.color("editor.background").is_some());
-    let (kind, entries) = pending.expect("unselected alternate assets remain unread before admission");
+    let (kind, named, entries) = pending.expect("unselected alternate assets remain unread before admission");
     assert_eq!(kind, ThemeKind::Dark);
     assert_eq!(entries.iter().map(|entry| entry.settings_id.as_str()).collect::<Vec<_>>(), ["Broken Dark", "Fixture Dark"]);
-    let selected = finish_alternate_color_theme(kind, read_alternate_color_theme(entries, &false.into()));
+    let selected = finish_alternate_color_theme(kind, read_pending_color_theme(named, entries, &false.into()));
     assert_eq!(selected.settings_id, "Fixture Dark");
     assert!(selected.color("fixture.accent").is_some());
 
-    let ControlFlow::Break(mut fallback) = plan().resolve(&available[..2], true) else { panic!("registry immediately available") };
+    let ControlFlow::Break(mut fallback) = plan().resolve(&available[..2], ThemeRestore::Startup) else { panic!("registry immediately available") };
     assert!(fallback.registry_fallback && fallback.kind == ThemeKind::Dark);
     assert!(fallback.color("editor.foreground").is_some() && fallback.color("editor.background").is_some());
     assert!(fallback.color("fixture.accent").is_none());
@@ -55,8 +56,8 @@ fn startup_fallback_theme_uses_an_enabled_theme_or_registry_colors() {
     Arc::make_mut(&mut large.description)["contributes"]["themes"] = json!([{ "id": "Dark 2026", "uiTheme": "vs-dark", "path": "large.json" }]);
     let named = color_themes(&[large]).unwrap();
     assert!(named[0].read_automatic_assets().is_err());
-    for startup in [true, false] {
-        assert!(matches!(plan().resolve(&named, startup), ControlFlow::Break(theme) if !theme.registry_fallback && theme.settings_id == "Dark 2026"));
+    for mode in [ThemeRestore::Startup, ThemeRestore::Preference] {
+        assert!(matches!(plan().resolve(&named, mode), ControlFlow::Break(theme) if !theme.registry_fallback && theme.settings_id == "Dark 2026"));
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -122,13 +123,16 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     cx.simulate_keystrokes("escape");
     assert_eq!(icons(cx), None);
 
-    workbench.update(cx, |w, cx| {
+    let previous = workbench.update(cx, |w, cx| {
         w.set_color_theme("Fixture Dark", SettingTarget::Preview, cx);
         let previous = w.theme.color("editor.background");
         std::fs::write(&dark, r##"{ "colors": { "editor.background": "#334455" } }"##).unwrap();
-        assert!(w.restore_color_theme(cx), "new assets applied synchronously despite the unchanged ID");
-        assert_ne!(w.theme.color("editor.background"), previous, "same-ID asset refresh");
+        assert!(!w.restore_color_theme(ThemeRestore::Registry, cx));
+        assert_eq!(w.theme.color("editor.background"), previous, "refresh returned before applying new assets");
+        previous
     });
+    finish_read(&workbench, cx);
+    assert_ne!(workbench.read_with(cx, |w, _| w.theme.color("editor.background")), previous, "same-ID asset refresh");
     preview(cx, "workbench.action.selectTheme", "Fixture Light");
     assert_eq!(color(cx), light);
     std::fs::remove_file(&dark).unwrap();
@@ -138,12 +142,13 @@ fn cancelled_fallback_theme_previews_restore_appearance_without_writing(cx: &mut
     preview(cx, "workbench.action.selectTheme", "Fixture Light");
     // Dispatch the hide in the same foreground turn, before the worker can publish its result.
     workbench.update_in(cx, |w, window, cx| {
+        w.color_themes.retain(|entry| entry.settings_id != "Fixture Dark");
         w.host_colors.dark = false;
-        w.restore_color_theme(cx);
+        w.restore_color_theme(ThemeRestore::Registry, cx);
         let picker = w.quick_inputs.current().unwrap().id;
         w.hide_quick_input_by_id(picker, window, cx);
         w.flush_quick_input_events(window, cx);
-        assert_eq!(w.theme.settings_id, "Fixture Dark", "an unapplied fallback must not take over the cancellation snapshot");
+        assert_eq!(w.theme.settings_id, "Fixture Light", "Escape must not reapply a removed contribution");
     });
     finish_read(&workbench, cx);
     assert_eq!(color(cx), light);
@@ -173,7 +178,7 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
     ]));
     let color = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |w, _| w.theme.settings_id.clone());
     workbench.update(cx, |w, cx| {
-        assert!(!w.restore_color_theme(cx), "optional read has not applied a palette");
+        assert!(!w.restore_color_theme(ThemeRestore::Preference, cx), "optional read has not applied a palette");
         assert!(w.theme.registry_fallback, "the UI callback finishes before the alternate is applied");
     });
     finish_read(&workbench, cx);
@@ -183,15 +188,15 @@ fn automatic_alternate_load_does_not_block_or_replace_an_explicit_theme(cx: &mut
         w.apply_color_theme(crate::theme::Theme::registry_defaults(ThemeKind::Dark), cx);
         w.automatic_color_restore.supersede();
         let entry = w.color_themes.iter().find(|entry| entry.settings_id == "Fixture Dark").unwrap().clone();
-        w.automatic_color_restore.queued = Some((ThemeKind::Dark, vec![entry]));
-        let ((kind, candidates), stop) = w.automatic_color_restore.take_next().unwrap();
-        (kind, super::read_alternate_color_theme(candidates, &stop).unwrap())
+        w.automatic_color_restore.queued = Some((ThemeKind::Dark, None, vec![entry]));
+        let ((kind, named, candidates), stop) = w.automatic_color_restore.take_next().unwrap();
+        (kind, super::read_pending_color_theme(named, candidates, &stop).unwrap())
     });
     let release = |cx: &mut gpui::VisualTestContext, (kind, loaded)| workbench.update(cx, |w, cx| {
         w.complete_automatic_color_restore(kind, Some(loaded), cx);
     });
     workbench.update(cx, |w, cx| {
-        let (palette, alternates) = super::admit_window_theme(super::ControlFlow::Continue((ThemeKind::Dark, w.color_themes.iter().filter(|entry| entry.kind == ThemeKind::Dark).cloned().collect())));
+        let (palette, alternates) = super::admit_window_theme(super::ControlFlow::Continue((ThemeKind::Dark, None, w.color_themes.iter().filter(|entry| entry.kind == ThemeKind::Dark).cloned().collect())));
         assert!(palette.registry_fallback, "the ordinary window is usable before the unselected assets are read");
         w.apply_color_theme(palette, cx);
         w.queue_automatic_color_restore(alternates.unwrap(), cx);
@@ -493,10 +498,10 @@ fn the_host_color_scheme_picks_the_preferred_theme_setting(cx: &mut TestAppConte
     });
     workbench.update(cx, |workbench, cx| {
         workbench.host_colors = scheme(false, false);
-        workbench.restore_color_theme(cx);
+        workbench.restore_color_theme(ThemeRestore::Preference, cx);
         assert_eq!(workbench.theme.settings_id, "Solarized Light");
         workbench.host_colors = scheme(true, false);
-        workbench.restore_color_theme(cx);
+        workbench.restore_color_theme(ThemeRestore::Preference, cx);
         assert_eq!(workbench.theme.settings_id, "Solarized Dark");
         // A pick writes the setting the scheme reads.
         workbench.set_color_theme("Dark Modern", SettingTarget::Auto, cx);

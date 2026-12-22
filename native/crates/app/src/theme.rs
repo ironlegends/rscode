@@ -151,7 +151,7 @@ impl ColorThemeEntry {
     }
 
     pub(crate) fn read_assets(&self) -> anyhow::Result<ParsedColorThemeAssets> {
-        self.read_assets_using(|path| std::fs::read_to_string(path))
+        self.read_assets_using(false, |path| std::fs::read_to_string(path))
     }
 
     /// Automatic recovery can probe a theme the user did not select. Only read ordinary package assets there.
@@ -159,14 +159,14 @@ impl ColorThemeEntry {
         const MAX_THEME_BYTES: u64 = 8 * 1024 * 1024;
         let root = self.extension_root.canonicalize()?;
         let mut remaining = MAX_THEME_BYTES;
-        self.read_assets_using(|path| read_automatic_theme_file(path, &self.extension_root, &root, &mut remaining))
+        self.read_assets_using(true, |path| read_automatic_theme_file(path, &self.extension_root, &root, &mut remaining))
     }
 
-    fn read_assets_using(&self, mut read: impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<ParsedColorThemeAssets> {
+    fn read_assets_using(&self, automatic: bool, mut read: impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<ParsedColorThemeAssets> {
         let mut assets = ParsedColorThemeAssets::default();
         match &self.zed_theme {
             Some(name) => read_zed_colors(&self.path, name, &mut assets.colors, &mut assets.token_colors, &mut read)?,
-            None => read_colors(&self.path, &mut assets, 0, &mut read)?,
+            None => read_colors(&self.path, &mut assets, automatic, &mut read)?,
         }
         Ok(assets)
     }
@@ -299,23 +299,39 @@ pub fn load_theme(extensions: &[ScannedExtension], settings_id: &str) -> anyhow:
 
 /// `_loadColorTheme`: merges the included file first, so the including theme wins; a file that is not `.json` is a
 /// TextMate theme.
-fn read_colors(path: &Path, assets: &mut ParsedColorThemeAssets, include_depth: usize, read: &mut impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<()> {
-    // Regular themes compose a few files; bound recursive stack use before probing other candidates.
-    anyhow::ensure!(include_depth < 64, "color theme includes exceed 64 files");
-    if path.extension().is_none_or(|extension| extension != "json") {
-        return read_syntax_tokens(path, &mut assets.colors, &mut assets.token_colors, read);
+fn read_colors(path: &Path, assets: &mut ParsedColorThemeAssets, automatic: bool, read: &mut impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<()> {
+    let mut path = path.to_owned();
+    let mut chain = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        anyhow::ensure!(!automatic || chain.len() < 64, "automatic color theme includes exceed 64 files");
+        if path.extension().is_none_or(|extension| extension != "json") {
+            read_syntax_tokens(&path, &mut assets.colors, &mut assets.token_colors, read)?;
+            break;
+        }
+        let text = read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let theme: Value = serde_json::from_str(&strip_jsonc(&text)).with_context(|| format!("parsing {}", path.display()))?;
+        let next = theme["include"].as_str().map(|include| path.parent().unwrap().join(include));
+        if next.is_some() && !automatic {
+            anyhow::ensure!(seen.insert(path.canonicalize()?), "cyclic color theme include: {}", path.display());
+        }
+        chain.push((path, theme));
+        let Some(next) = next else { break };
+        path = next;
     }
-    let text = read(path).with_context(|| format!("reading {}", path.display()))?;
-    let theme: Value = serde_json::from_str(&strip_jsonc(&text)).with_context(|| format!("parsing {}", path.display()))?;
-    if let Some(include) = theme["include"].as_str() {
-        read_colors(&path.parent().unwrap().join(include), assets, include_depth + 1, read)?;
+    for (path, theme) in chain.into_iter().rev() {
+        merge_theme_layer(&path, &theme, assets, read)?;
     }
+    Ok(())
+}
+
+fn merge_theme_layer(path: &Path, theme: &Value, assets: &mut ParsedColorThemeAssets, read: &mut impl FnMut(&Path) -> io::Result<String>) -> anyhow::Result<()> {
     let ParsedColorThemeAssets { colors, token_colors, semantic_rules, file_semantic_highlighting: semantic_highlighting } = assets;
     if let Some(settings) = theme["settings"].as_array() {
         convert_settings(settings, colors, token_colors);
         return Ok(());
     }
-    read_theme_file_semantics(&theme, semantic_rules, semantic_highlighting);
+    read_theme_file_semantics(theme, semantic_rules, semantic_highlighting);
     if let Some(entries) = theme["colors"].as_object() {
         for (key, value) in entries {
             // A null or malformed value leaves the key to the registry default, as Color.fromHex does upstream.
@@ -2090,7 +2106,7 @@ mod tests {
 
     #[test]
     fn recovery_selects_the_first_palette_with_required_editor_colors() {
-        use crate::workbench::themes::{finish_alternate_color_theme, read_alternate_color_theme};
+        use crate::workbench::themes::{finish_alternate_color_theme, read_pending_color_theme};
         let folder = std::env::temp_dir().join(format!("rscode-recovery-palette-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("sparse.json"), "{}").unwrap();
@@ -2108,7 +2124,7 @@ mod tests {
         assert!(sparse.read_automatic_assets().is_ok(), "parse success is not palette eligibility");
         assert!(!sparse.automatic_palette_is_usable(&sparse.read_automatic_assets().unwrap()));
         assert!(complete.automatic_palette_is_usable(&complete.read_automatic_assets().unwrap()));
-        let selected = finish_alternate_color_theme(ThemeKind::Dark, read_alternate_color_theme(entries, &std::sync::atomic::AtomicBool::new(false)));
+        let selected = finish_alternate_color_theme(ThemeKind::Dark, read_pending_color_theme(None, entries, &std::sync::atomic::AtomicBool::new(false)));
         assert_eq!(selected.settings_id, "B Complete");
         assert_eq!(selected.color("editor.background").map(hex).as_deref(), Some("#101010ff"));
 
@@ -2165,13 +2181,14 @@ mod tests {
             { "id": "Within", "path": "1.json" }, { "id": "Beyond", "path": "0.json" }
         ] } }).into() };
         let entries = color_themes(&[extension]).unwrap();
-        let within = entries[0].load();
-        let exceeding = entries[1].load();
+        assert!(entries[0].read_automatic_assets().is_ok());
+        assert!(entries[1].read_automatic_assets().is_err());
+        let explicit = entries[1].load().unwrap();
+        assert_eq!(hex(explicit.color("editor.background").unwrap()), "#123456ff");
+        assert_eq!(hex(explicit.color("editor.foreground").unwrap()), "#eeeeeeff");
+        std::fs::write(folder.join("64.json"), r#"{ "include": "0.json" }"#).unwrap();
+        assert!(entries[1].load().is_err());
         std::fs::remove_dir_all(folder).unwrap();
-        let within = within.unwrap();
-        assert_eq!(hex(within.color("editor.background").unwrap()), "#123456ff");
-        assert_eq!(hex(within.color("editor.foreground").unwrap()), "#eeeeeeff");
-        assert!(exceeding.is_err(), "65 included JSON files must return a recoverable load error");
     }
 
     #[test]

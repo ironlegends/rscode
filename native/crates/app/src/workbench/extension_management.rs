@@ -752,7 +752,7 @@ impl Workbench {
         self.set_running_zed_extensions(&running);
         self.extensions = running;
         // workbenchThemeService.ts: a theme registry change restores the themes the settings name, which an install may have brought.
-        if !self.restore_color_theme(cx) {
+        if !self.restore_color_theme(super::themes::ThemeRestore::Registry, cx) {
             self.customize_theme();
         }
         self.restore_file_icon_theme();

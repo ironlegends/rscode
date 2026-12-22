@@ -76,11 +76,17 @@ pub fn color_theme_setting_id(settings: &Settings, host: HostColorScheme) -> &'s
     COLOR_THEME_SETTING
 }
 
-pub(crate) type PendingColorTheme = (ThemeKind, Vec<ColorThemeEntry>);
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ThemeRestore { Startup, Preference, Registry }
+
+pub(crate) type PendingColorTheme = (ThemeKind, Option<ColorThemeEntry>, Vec<ColorThemeEntry>);
 pub(crate) type ColorThemePlan = ControlFlow<Theme, PendingColorTheme>;
 pub(crate) type LoadedAlternateTheme = (ColorThemeEntry, ParsedColorThemeAssets);
 
-pub(crate) fn read_alternate_color_theme(candidates: Vec<ColorThemeEntry>, stop: &AtomicBool) -> Option<LoadedAlternateTheme> {
+pub(crate) fn read_pending_color_theme(named: Option<ColorThemeEntry>, candidates: Vec<ColorThemeEntry>, stop: &AtomicBool) -> Option<LoadedAlternateTheme> {
+    if let Some(entry) = named && !stop.load(Ordering::Relaxed) && let Ok(data) = entry.read_assets() {
+        return Some((entry, data));
+    }
     candidates.into_iter().take_while(|_| !stop.load(Ordering::Relaxed)).find_map(|entry| {
         let data = entry.read_automatic_assets().ok()?;
         entry.automatic_palette_is_usable(&data).then_some((entry, data))
@@ -122,23 +128,26 @@ impl ConfiguredColorTheme {
 
     /// A configured theme always uses ordinary named-theme loading, including a registered default.
     /// Startup also tries the fallback default directly; live recovery queues that unselected asset.
-    pub(crate) fn resolve(self, themes: &[ColorThemeEntry], startup: bool) -> ColorThemePlan {
+    pub(crate) fn resolve(self, themes: &[ColorThemeEntry], mode: ThemeRestore) -> ColorThemePlan {
         let find = |id: &str| themes.iter().find(|entry| entry.settings_id == id);
         let configured = self.configured.as_ref().and_then(Value::as_str);
         let default = self.default.as_deref().filter(|id| Some(*id) != configured).and_then(find);
-        let selected = configured.and_then(find).into_iter().chain(default.filter(|_| startup));
-        if let Some(theme) = selected.into_iter().find_map(|entry| entry.load().ok()) {
+        let selected = configured.and_then(find);
+        if mode != ThemeRestore::Registry
+            && let Some(theme) = selected.into_iter().chain(default.filter(|_| mode == ThemeRestore::Startup)).find_map(|entry| entry.load().ok()) {
             return ControlFlow::Break(theme);
         }
         let mut seen = std::collections::HashSet::new();
-        let fallback = default.filter(|_| !startup);
+        let named = selected.filter(|_| mode == ThemeRestore::Registry);
+        seen.extend(selected.map(|entry| entry.settings_id.as_str()));
+        let fallback = default.filter(|_| mode != ThemeRestore::Startup);
         seen.extend(fallback.map(|entry| entry.settings_id.as_str()));
         let alternates = themes.iter().filter(|entry| seen.insert(entry.settings_id.as_str()) && entry.kind == self.kind);
         let candidates: Vec<_> = fallback.into_iter().chain(alternates).cloned().collect();
-        if candidates.is_empty() {
+        if named.is_none() && candidates.is_empty() {
             ControlFlow::Break(Theme::registry_defaults(self.kind))
         } else {
-            ControlFlow::Continue((self.kind, candidates))
+            ControlFlow::Continue((self.kind, named.cloned(), candidates))
         }
     }
 }
@@ -315,7 +324,7 @@ impl Workbench {
 
     fn preview_picker_theme(&mut self, theme_type: ThemeType, id: &str, original_color: Option<Arc<Theme>>, cx: &mut Context<Self>) {
         if let Some(theme) = original_color {
-            if self.color_theme_matches(&theme) { return; }
+            if self.color_theme_matches(&theme) || (!theme.registry_fallback && !self.color_themes.iter().any(|entry| entry.settings_id == id)) { return; }
             let mut theme = Arc::unwrap_or_clone(theme);
             theme.set_extension_colors(&self.extensions);
             self.apply_color_theme(theme, cx);
@@ -464,10 +473,10 @@ impl Workbench {
     }
 
     /// `restoreColorTheme`: true if the current palette was updated now, false if the read is pending.
-    pub(crate) fn restore_color_theme(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn restore_color_theme(&mut self, mode: ThemeRestore, cx: &mut Context<Self>) -> bool {
         self.automatic_color_restore.supersede();
         let plan = ConfiguredColorTheme::snapshot(&self.settings.lock().unwrap(), self.host_colors);
-        let result = plan.resolve(&self.color_themes, false);
+        let result = plan.resolve(&self.color_themes, mode);
         let applied = result.is_break();
         match result {
             ControlFlow::Break(theme) => self.finish_color_theme_restore(theme, cx),
@@ -488,9 +497,9 @@ impl Workbench {
     }
 
     fn start_automatic_color_restore(&mut self, cx: &mut Context<Self>) {
-        let Some(((kind, candidates), stop)) = self.automatic_color_restore.take_next() else { return };
+        let Some(((kind, named, candidates), stop)) = self.automatic_color_restore.take_next() else { return };
         // A stalled optional filesystem read must not occupy the GPUI pool used by working-copy backups.
-        let read = blocking::unblock(move || read_alternate_color_theme(candidates, &stop));
+        let read = blocking::unblock(move || read_pending_color_theme(named, candidates, &stop));
         cx.spawn(async move |workbench, cx| {
             let resolved = read.await;
             let _ = workbench.update(cx, |w, cx| w.complete_automatic_color_restore(kind, resolved, cx));
@@ -542,7 +551,7 @@ impl Workbench {
             || (enabled("window.autoDetectHighContrast") && (previous.high_contrast != current.high_contrast || (current.high_contrast && dark_changed)));
         drop(settings);
         if restore {
-            self.restore_color_theme(cx);
+            self.restore_color_theme(ThemeRestore::Preference, cx);
         }
         self.sync_app_icon();
     }

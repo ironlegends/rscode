@@ -228,7 +228,7 @@ impl Workbench {
         }
         let theme_keys = ["workbench.colorTheme", "workbench.preferredDarkColorTheme", "workbench.preferredLightColorTheme", "workbench.preferredHighContrastColorTheme", "workbench.preferredHighContrastLightColorTheme", "window.autoDetectColorScheme", "window.autoDetectHighContrast"];
         if theme_keys.iter().any(|key| affects(change, key)) {
-            self.restore_color_theme(cx);
+            self.restore_color_theme(super::themes::ThemeRestore::Preference, cx);
         }
         if affects(change, super::named_layouts::ENABLED_SETTING) {
             self.named_layouts_enablement_changed(cx);
