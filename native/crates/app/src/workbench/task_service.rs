@@ -2,16 +2,13 @@
 //! extensions' providers, run in feature terminals (shell and process) or extension pseudoterminals (custom
 //! executions), their dependencies, and problem matchers feeding the markers.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
 
 use exthost::session::ForwardedRequest;
-use futures::FutureExt;
 use futures::channel::oneshot;
-use futures::future::{Either, Shared, join_all, select};
+use futures::future::join_all;
 use gpui::{AsyncWindowContext, Context, WeakEntity, Window};
 use serde_json::{Value, json};
 
@@ -98,6 +95,9 @@ pub struct TaskService {
     idle_terminals: Vec<(String, u32)>,
     /// `_sameTaskTerminals`: the terminals of ended `dedicated` tasks by task key.
     same_terminals: HashMap<String, u32>,
+    /// debugTaskRunner.ts `inactivePromise` by task id: told `false` when the task goes inactive, `true` when its
+    /// process ends without an exit code; dropped when it ends with one.
+    inactive_waiters: HashMap<String, Vec<oneshot::Sender<bool>>>,
     /// mainThreadTask.ts `_requestedExecutions`: the executions `$executeTask` asked for whose run has not settled, by
     /// task id; true once `$terminateTask` asked to end one before it was active.
     requested: HashMap<String, bool>,
@@ -154,66 +154,11 @@ pub(super) struct ActiveTask {
     start_id: Option<String>,
     collector: Option<ProblemCollector>,
     /// Who waits for the task's end (`run` and the tasks depending on it), with its exit code.
-    waiters: Vec<(oneshot::Sender<Option<i32>>, Option<Weak<DebugTaskRun>>)>,
+    waiters: Vec<oneshot::Sender<Option<i32>>>,
     /// `_busyTasks`: a run is going, from its start (a background task from `BackgroundProcessingBegins` to `Ends`).
     busy: bool,
     /// The `Active` event fired: a background task's matcher began once.
-    started: Rc<Cell<bool>>,
-    debug_owner: Option<Rc<DebugTaskRun>>,
-    debug_waiters: Vec<Weak<DebugTaskRun>>,
-}
-
-impl ActiveTask {
-    fn signal_debug_waiters(&mut self, inactive: Option<bool>) {
-        // A readiness reply is not acceptance: keep the borrower until the diagnostics gate settles.
-        self.debug_waiters.retain(|run| {
-            let Some(run) = run.upgrade() else { return false };
-            let waiter = run.inactive_waiter.take();
-            let Some(inactive) = inactive else { return false };
-            waiter.is_none_or(|waiter| waiter.send(inactive).is_ok()) && !inactive
-        });
-    }
-}
-
-/// The tasks actually launched by one debug prerequisite, distinct from existing tasks it only waits on.
-pub(super) struct DebugTaskRun {
-    cancel: RefCell<Option<oneshot::Sender<()>>>,
-    pub(super) cancelled: Shared<oneshot::Receiver<()>>,
-    observed: RefCell<Option<Weak<Cell<bool>>>>,
-    inactive_waiter: RefCell<Option<oneshot::Sender<bool>>>,
-}
-
-impl Default for DebugTaskRun {
-    fn default() -> Self {
-        let (cancel, cancelled) = oneshot::channel();
-        Self { cancel: RefCell::new(Some(cancel)), cancelled: cancelled.shared(), observed: RefCell::default(), inactive_waiter: RefCell::default() }
-    }
-}
-
-impl DebugTaskRun {
-    pub(super) fn started(&self) -> Option<bool> {
-        self.observed.borrow().as_ref()?.upgrade().map(|started| started.get())
-    }
-
-    pub(super) fn observed_terminal(&self) -> bool {
-        self.observed.borrow().is_some()
-    }
-
-    fn observe(self: &Rc<Self>, active: &mut ActiveTask) {
-        self.observed.replace(Some(Rc::downgrade(&active.started)));
-        active.debug_waiters.retain(|run| run.strong_count() != 0);
-        active.debug_waiters.push(Rc::downgrade(self));
-    }
-}
-
-#[derive(Clone)]
-struct DebugTaskLaunch {
-    run: Rc<DebugTaskRun>,
-    root: bool,
-}
-
-impl DebugTaskLaunch {
-    fn cancelled(&self) -> bool { self.run.cancel.borrow().is_none() }
+    started: bool,
 }
 
 /// What the debug task runner waits for (debugTaskRunner.ts `taskDonePromise`).
@@ -221,7 +166,7 @@ pub(super) enum DebugTaskWait {
     /// The task already runs and is not busy.
     Idle,
     Exit(oneshot::Receiver<Option<i32>>),
-    Inactive(oneshot::Receiver<bool>, Option<oneshot::Receiver<Option<i32>>>),
+    Inactive(oneshot::Receiver<bool>),
 }
 
 /// What `$fetchTasks` and the run commands search: every configured and provided task.
@@ -541,15 +486,11 @@ impl Workbench {
 
     /// `run`: dependencies first, then the task; the receiver gets its exit code once it ends.
     pub(super) fn run_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<i32>> {
-        self.run_task_with_cancel(task, None, window, cx)
+        self.run_task_reporting_input_failure(task, false, window, cx)
     }
 
-    fn run_task_with_cancel(&mut self, task: Task, debug: Option<DebugTaskLaunch>, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<i32>> {
+    fn run_task_reporting_input_failure(&mut self, task: Task, report_input_failure: bool, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<Option<i32>> {
         let (reply, receiver) = oneshot::channel();
-        if debug.as_ref().is_some_and(DebugTaskLaunch::cancelled) {
-            let _ = reply.send(None);
-            return receiver;
-        }
         // `CustomExecutionAccepted` (`reserveCustomExecution`): the host keeps a custom execution's callback from
         // the moment the run is accepted, before its dependencies, until `$OnDidEndTask` with the start id.
         let custom = task.execution.as_ref().is_some_and(|execution| execution["customExecution"] == "customExecution");
@@ -558,18 +499,15 @@ impl Workbench {
             self.host.send("ExtHostTask", "$onWillStartTask", vec![json!(task.custom_execution_id()), json!(start_id)]);
         }
         if task.depends_on.is_empty() {
-            self.start_task(task, start_id, reply, debug, window, cx);
+            self.start_task(task, start_id, reply, report_input_failure, window, cx);
             return receiver;
         }
         let fetched = self.fetch_tasks(None, cx);
         cx.spawn_in(window, async move |workbench, cx| {
-            let dependencies_ready = async {
-                let all = fetched.await.unwrap_or_default();
-                let dependencies: Vec<Task> = task.depends_on.iter().filter_map(|reference| find_task(&all, reference)).collect();
-                let inherited = debug.as_ref().map(|launch| DebugTaskLaunch { run: launch.run.clone(), root: false });
-                run_dependencies(&workbench, cx, dependencies, task.depends_in_sequence, inherited).await
-            };
-            if !wait_for_dependencies(debug.as_ref(), dependencies_ready).await || debug.as_ref().is_some_and(DebugTaskLaunch::cancelled) {
+            let all = fetched.await.unwrap_or_default();
+            let dependencies: Vec<Task> = task.depends_on.iter().filter_map(|reference| find_task(&all, reference)).collect();
+            let ok = run_dependencies(&workbench, cx, dependencies, task.depends_in_sequence).await;
+            if !ok {
                 // `executeTask` resolves with no exit code when a dependency failed; `CustomExecutionFinished`.
                 if let Some(start_id) = start_id {
                     let execution = json!({ "id": task.id, "task": task.to_dto() });
@@ -578,7 +516,7 @@ impl Workbench {
                 let _ = reply.send(None);
                 return;
             }
-            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.start_task(task, start_id, reply, debug, window, cx));
+            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.start_task(task, start_id, reply, report_input_failure, window, cx));
         })
         .detach();
         receiver
@@ -586,31 +524,24 @@ impl Workbench {
 
     /// `_executeCommand`: the task's `${command:...}` and `${input:...}` are asked for first (`_acquireInput`), then it
     /// runs with them replaced; a cancelled prompt ends the task without running it.
-    fn start_task(&mut self, task: Task, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, debug: Option<DebugTaskLaunch>, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_task(&mut self, task: Task, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, report_input_failure: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(variables) = super::configuration_resolver::task_interactive_variables(&task) else {
-            return self.launch_task(task, start_id, reply, debug, window, cx);
+            return self.launch_task(task, start_id, reply, window, cx);
         };
         let inputs = self.task_inputs(&task);
         cx.spawn_in(window, async move |workbench, cx| {
-            let cancellation = debug.as_ref().map(|launch| launch.run.cancelled.clone());
-            let resolved = super::configuration_resolver::resolve_with_interaction(
-                &workbench, cx, &variables, "tasks", inputs.as_deref(), &Default::default(), cancellation.as_ref()
-            ).await;
-            let aborted = debug.as_ref().is_some_and(DebugTaskLaunch::cancelled);
+            let resolved = super::configuration_resolver::resolve_with_interaction(&workbench, cx, &variables, "tasks", inputs.as_deref(), &Default::default()).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
-                Ok(Some(resolved)) if !aborted => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), start_id, reply, debug, window, cx),
+                Ok(Some(resolved)) => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), start_id, reply, window, cx),
                 outcome => {
-                    let cancelled = aborted || if let Some(launch) = debug.as_ref().filter(|_| matches!(&outcome, Ok(None))) {
-                        workbench.cancel_debug_run(&launch.run, window, cx);
-                        true
-                    } else { false };
-                    if !cancelled && let Err(message) = outcome {
+                    if let Err(message) = outcome {
                         workbench.notify_error(message);
                     }
                     if let Some(start_id) = start_id {
                         workbench.host.send("ExtHostTask", "$OnDidEndTask", vec![json!({ "id": task.id, "task": task.to_dto() }), json!(start_id)]);
                     }
-                    let _ = reply.send((!cancelled).then_some(0));
+                    // A foreground debug prerequisite that never launched cannot report success.
+                    let _ = reply.send((!report_input_failure).then_some(0));
                 }
             });
         })
@@ -618,33 +549,18 @@ impl Workbench {
     }
 
     /// terminalTaskSystem.ts `_executeInTerminal`: a terminal named after the task runs it.
-    fn launch_task(&mut self, task: Task, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, debug: Option<DebugTaskLaunch>, window: &mut Window, cx: &mut Context<Self>) {
+    fn launch_task(&mut self, task: Task, start_id: Option<String>, reply: oneshot::Sender<Option<i32>>, window: &mut Window, cx: &mut Context<Self>) {
         // `run`: past `runOptions.instanceLimit` (1 by default) the task does not start again; the caller waits for the
         // newest instance and `_handleInstancePolicy` applies.
         let instances: Vec<usize> = (0..self.tasks.active.len()).filter(|&index| self.tasks.active[index].task.id == task.id).collect();
         let limit = task.run_options["instanceLimit"].as_u64().unwrap_or(1) as usize;
         if task.execution.is_some() && instances.len() >= limit {
             let newest = *instances.last().expect("the limit is at least one instance");
-            let active = &mut self.tasks.active[newest];
-            if debug.is_none() {
-                // An ordinary Run can drop its result yet still deliberately adopt this terminal.
-                active.debug_owner = None;
-            }
-            active.waiters.push((reply, debug.as_ref().map(|launch| Rc::downgrade(&launch.run))));
-            if let Some(DebugTaskLaunch { run, root: true }) = &debug {
-                run.observe(active);
-                if !active.busy && let Some(waiter) = run.inactive_waiter.take() {
-                    let _ = waiter.send(false);
-                }
-            }
+            self.tasks.active[newest].waiters.push(reply);
             if let Some(start_id) = start_id {
                 self.host.send("ExtHostTask", "$OnDidEndTask", vec![json!({ "id": task.id, "task": task.to_dto() }), json!(start_id)]);
             }
-            // A debug prerequisite borrows an existing instance, even if it appeared while preparing.
-            // Restarting it (automatically or through a picker) would act outside the debug run's ownership.
-            if debug.is_none() {
-                self.handle_instance_policy(&task, instances, window, cx);
-            }
+            self.handle_instance_policy(&task, instances, window, cx);
             return;
         }
         let Some(execution) = task.execution.clone() else {
@@ -740,13 +656,7 @@ impl Workbench {
         }
         let has_collector = collector.is_some();
         let busy = !task.is_background;
-        let owner = debug.as_ref().map(|launch| Rc::downgrade(&launch.run));
-        let mut active = ActiveTask { task, key, terminal, start_id, collector, waiters: vec![(reply, owner)], busy, started: Rc::new(Cell::new(busy)), debug_owner: None, debug_waiters: Vec::new() };
-        if let Some(DebugTaskLaunch { run, root }) = debug {
-            if root { run.observe(&mut active); }
-            active.debug_owner = Some(run);
-        }
-        self.tasks.active.push(active);
+        self.tasks.active.push(ActiveTask { task, key, terminal, start_id, collector, waiters: vec![reply], busy, started: busy });
         // `addTerminal`, then `ProcessStarted`.
         if let Some(instance) = self.terminal_view.instance_mut(terminal) {
             instance.add_status(TerminalStatus { id: TASK_STATUS, severity: STATUS_INFO, icon: None, tooltip: None });
@@ -906,12 +816,14 @@ impl Workbench {
             match event {
                 CollectorEvent::BackgroundProcessingBegins => {
                     self.tasks.active[index].busy = true;
-                    self.tasks.active[index].started.set(true);
+                    self.tasks.active[index].started = true;
                     self.task_status_active(terminal, true);
                 }
                 CollectorEvent::BackgroundProcessingEnds => {
                     self.tasks.active[index].busy = false;
-                    self.tasks.active[index].signal_debug_waiters(Some(false));
+                    for waiter in self.tasks.inactive_waiters.remove(&self.tasks.active[index].task.id).into_iter().flatten() {
+                        let _ = waiter.send(false);
+                    }
                     self.task_status_inactive(terminal, &collector);
                     // `ProblemMatcherFoundErrors`: `revealProblems: onProblem` opens Problems, else `reveal: silent` shows the terminal.
                     if collector.number_of_matches > 0 && collector.max_severity == Some(SEVERITY_ERROR) {
@@ -1030,76 +942,39 @@ impl Workbench {
         }
         self.task_status_end(active.terminal, code, active.task.is_background, max_severity);
         self.host.send("ExtHostTask", "$OnDidEndTask", vec![execution, json!(active.start_id)]);
-        for (waiter, _) in active.waiters.drain(..) {
+        for waiter in active.waiters {
             let _ = waiter.send(code);
         }
         // `ProcessEnded` without an exit code comes first; a busy run then goes `Inactive`.
-        active.signal_debug_waiters((code.is_none() || active.busy).then_some(code.is_none()));
+        let inactive_waiters = self.tasks.inactive_waiters.remove(&active.task.id).unwrap_or_default();
+        if code.is_none() || active.busy {
+            for waiter in inactive_waiters {
+                let _ = waiter.send(code.is_none());
+            }
+        }
     }
 
     /// debugTaskRunner.ts `runTask` on the task service: a running instance that is not busy needs nothing, a busy
     /// one is waited for until it goes inactive, else the task runs; a background run is waited for until inactive.
-    pub(super) fn run_task_for_debug(&mut self, task: Task, run: Rc<DebugTaskRun>, window: &mut Window, cx: &mut Context<Self>) -> DebugTaskWait {
-        if let Some(active) = self.tasks.active.iter_mut().find(|active| active.task.id == task.id) {
-            if !active.busy {
-                run.observe(active);
-                return DebugTaskWait::Idle;
-            }
-            let (sender, receiver) = oneshot::channel();
-            *run.inactive_waiter.borrow_mut() = Some(sender);
-            run.observe(active);
-            return DebugTaskWait::Inactive(receiver, None);
+    pub(super) fn run_task_for_debug(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) -> DebugTaskWait {
+        let running = self.tasks.active.iter().find(|active| active.task.id == task.id).map(|active| active.busy);
+        if running == Some(false) {
+            return DebugTaskWait::Idle;
         }
-        let launch = DebugTaskLaunch { run: run.clone(), root: true };
-        if !task.is_background {
-            return DebugTaskWait::Exit(self.run_task_with_cancel(task, Some(launch), window, cx));
+        if running.is_none() && !task.is_background {
+            return DebugTaskWait::Exit(self.run_task_reporting_input_failure(task, true, window, cx));
         }
         let (sender, receiver) = oneshot::channel();
-        *run.inactive_waiter.borrow_mut() = Some(sender);
-        let ended = self.run_task_with_cancel(task, Some(launch), window, cx);
-        DebugTaskWait::Inactive(receiver, Some(ended))
+        self.tasks.inactive_waiters.entry(task.id.clone()).or_default().push(sender);
+        if running.is_none() {
+            drop(self.run_task(task, window, cx));
+        }
+        DebugTaskWait::Inactive(receiver)
     }
 
-    pub(super) fn cancel_debug_run(&mut self, run: &Rc<DebugTaskRun>, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_debug_run(run, false, window, cx);
-    }
-
-    pub(super) fn finish_debug_run(&mut self, run: &Rc<DebugTaskRun>, accepted: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !accepted {
-            if let Some(cancel) = run.cancel.take() {
-                let _ = cancel.send(());
-            }
-            drop(run.inactive_waiter.take());
-        }
-        let owner = Rc::downgrade(run);
-        let mut terminals = Vec::new();
-        for task in &mut self.tasks.active {
-            let pending = task.debug_waiters.len();
-            task.debug_waiters.retain(|waiter| !waiter.ptr_eq(&owner));
-            let left = pending != task.debug_waiters.len();
-            if accepted {
-                if left { task.debug_owner = None; }
-                continue;
-            }
-            let waiting = task.waiters.len();
-            task.waiters.retain(|(_, waiter)| waiter.as_ref().is_none_or(|waiter| !waiter.ptr_eq(&owner)));
-            let left = left || waiting != task.waiters.len();
-            // Keep the creator's provenance until a related cancellation removes the last waiter.
-            // An ordinary Run already relinquishes this ownership when it joins.
-            if !task.debug_owner.as_ref().is_some_and(|started| started.cancel.borrow().is_none() && (left || Rc::ptr_eq(started, run))) {
-                continue;
-            }
-            let shared = task.waiters.iter().any(|(reply, _)| !reply.is_canceled())
-                || task.debug_waiters.iter().filter_map(Weak::upgrade).any(|waiter| {
-                    waiter.cancel.borrow().is_some()
-                });
-            if !shared {
-                terminals.push(task.terminal);
-            }
-        }
-        for terminal in terminals {
-            self.kill_terminal(terminal, window, cx);
-        }
+    /// Whether a launched task fired `Active` (debugTaskRunner.ts `taskStarted`), `None` before it launched.
+    pub(super) fn debug_task_started(&self, id: &str) -> Option<bool> {
+        self.tasks.active.iter().find(|active| active.task.id == id).map(|active| active.started)
     }
 
     fn apply_marker_changes(&mut self, changes: Vec<MarkerChange>, cx: &mut Context<Self>) {
@@ -1150,16 +1025,10 @@ impl Workbench {
     }
 }
 
-async fn wait_for_dependencies(debug: Option<&DebugTaskLaunch>, dependencies: impl std::future::Future<Output = bool>) -> bool {
-    let Some(debug) = debug else { return dependencies.await };
-    // Dropping the dependency wait leaves borrowed terminals alone and releases the pending parent start.
-    matches!(select(debug.run.cancelled.clone(), std::pin::pin!(dependencies)).await, Either::Right((true, _)))
-}
-
-async fn run_dependencies(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, dependencies: Vec<Task>, in_sequence: bool, debug: Option<DebugTaskLaunch>) -> bool {
+async fn run_dependencies(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, dependencies: Vec<Task>, in_sequence: bool) -> bool {
     if in_sequence {
         for task in dependencies {
-            let Ok(ended) = workbench.update_in(cx, |workbench, window, cx| workbench.run_task_with_cancel(task, debug.clone(), window, cx)) else { return false };
+            let Ok(ended) = workbench.update_in(cx, |workbench, window, cx| workbench.run_task(task, window, cx)) else { return false };
             if ended.await.ok().flatten() != Some(0) {
                 return false;
             }
@@ -1168,7 +1037,7 @@ async fn run_dependencies(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindo
     }
     let mut started = Vec::new();
     for task in dependencies {
-        let Ok(ended) = workbench.update_in(cx, |workbench, window, cx| workbench.run_task_with_cancel(task, debug.clone(), window, cx)) else { return false };
+        let Ok(ended) = workbench.update_in(cx, |workbench, window, cx| workbench.run_task(task, window, cx)) else { return false };
         started.push(ended);
     }
     join_all(started).await.into_iter().all(|code| code.ok().flatten() == Some(0))
@@ -1219,27 +1088,6 @@ fn shell_command_line(execution: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host_sync::{HostMessage, HostSync};
-    use std::sync::mpsc::{Receiver, channel};
-
-    fn with_task_host(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, &mut gpui::VisualTestContext, Receiver<HostMessage>) {
-        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
-        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
-        let (sender, host) = channel();
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), HostSync::new(sender), cx));
-        (workbench, cx, host)
-    }
-
-    fn provider_request(cx: &mut gpui::VisualTestContext, host: &Receiver<HostMessage>, task: &str) -> (HostMessage, Value) {
-        cx.run_until_parked();
-        let mut messages: Vec<_> = host.try_iter().collect();
-        let start = messages.iter().find(|message| message.method == "$onWillStartTask" && message.args[0] == task).unwrap().args[1].clone();
-        for activation in messages.iter_mut().filter(|message| message.method == "$activateByEvent") {
-            activation.reply.take().unwrap().send(Ok(Value::Null)).unwrap();
-        }
-        cx.run_until_parked();
-        (messages.into_iter().chain(host.try_iter()).find(|message| message.method == "$provideTasks").unwrap(), start)
-    }
 
     #[test]
     fn wait_on_exit_follows_get_wait_on_exit_value() {
@@ -1318,253 +1166,15 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[gpui::test]
-    fn cancelled_debug_prerequisite_never_starts_after_await(cx: &mut gpui::TestAppContext) {
-        let (workbench, cx, host) = with_task_host(cx);
-        let cancelled = Rc::new(DebugTaskRun::default());
-        let mut exit = workbench.update_in(cx, |workbench, window, cx| {
-            workbench.tasks.providers.push((1, "gulp".into()));
-            let task = Task { id: "bravo".into(), execution: Some(json!({ "customExecution": "customExecution" })), depends_on: vec![json!("prepare")], ..Task::default() };
-            let DebugTaskWait::Exit(exit) = workbench.run_task_for_debug(task, cancelled.clone(), window, cx) else { panic!("foreground prerequisite") };
-            exit
-        });
-        let (pending, start) = provider_request(cx, &host, "bravo");
-        assert_eq!(exit.try_recv(), Ok(None));
-        workbench.update_in(cx, |workbench, window, cx| workbench.cancel_debug_run(&cancelled, window, cx));
-        pending.reply.unwrap().send(Ok(json!({ "tasks": [] }))).unwrap();
-        cx.run_until_parked();
-        assert_eq!(exit.try_recv(), Ok(Some(None)));
-        let messages: Vec<_> = host.try_iter().collect();
-        assert!(!messages.iter().any(|message| message.method == "$onDidStartTask"));
-        assert!(messages.iter().any(|message| message.method == "$OnDidEndTask" && message.args[1] == start));
-        assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
-
-        let cancelled = Rc::new(DebugTaskRun::default());
-        let (answer, pending) = oneshot::channel();
-        let pending = std::cell::RefCell::new(Some(pending));
-        let extra_called = Rc::new(Cell::new(false));
-        let mut exit = workbench.update_in(cx, |workbench, window, cx| {
-            workbench.commands.register("test.taskInput", move |_, _, _, _| Outcome::Pending(pending.borrow_mut().take().unwrap()));
-            let marker = extra_called.clone();
-            workbench.commands.register("test.taskInputLater", move |_, _, _, _| {
-                marker.set(true);
-                Outcome::Ready(Ok(json!("unexpected")))
-            });
-            let task = Task { id: "bravo-input".into(), definition: json!({ "value": "${command:test.taskInput}${command:test.taskInputLater}" }), execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
-            let DebugTaskWait::Exit(exit) = workbench.run_task_for_debug(task, cancelled.clone(), window, cx) else { panic!("foreground prerequisite") };
-            exit
-        });
-        cx.run_until_parked();
-        assert_eq!(exit.try_recv(), Ok(None));
-        workbench.update_in(cx, |workbench, window, cx| workbench.cancel_debug_run(&cancelled, window, cx));
-        cx.run_until_parked();
-        assert_eq!(exit.try_recv(), Ok(Some(None)), "owned cleanup does not await a command after cancellation");
-        assert!(answer.send(Ok(json!("fixture"))).is_err(), "the old command's reply receiver has been dropped");
-        cx.run_until_parked();
-        assert!(!extra_called.get(), "a cancelled resolver never starts the next command");
-        let messages: Vec<_> = host.try_iter().collect();
-        assert!(!messages.iter().any(|message| message.method == "$onDidStartTask"));
-        assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
-    }
-
-    #[gpui::test]
-    fn the_last_debug_cancellation_stops_a_shared_prerequisite_in_either_order(cx: &mut gpui::TestAppContext) {
-        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("last-debug-prerequisite", &[], cx);
-        workbench.update_in(cx, |workbench, window, cx| {
-            for owner_first in [true, false] {
-                let task = Task { id: "prepare".into(), execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
-                let (owner, borrower) = (Rc::new(DebugTaskRun::default()), Rc::new(DebugTaskRun::default()));
-                let started = workbench.run_task_for_debug(task.clone(), owner.clone(), window, cx);
-                let joined = workbench.run_task_for_debug(task, borrower.clone(), window, cx);
-                assert!(matches!(&started, DebugTaskWait::Exit(_)));
-                assert!(matches!(&joined, DebugTaskWait::Inactive(_, None)));
-                let terminal = workbench.tasks.active[0].terminal;
-                let (first, last) = if owner_first { (&owner, &borrower) } else { (&borrower, &owner) };
-                workbench.cancel_debug_run(first, window, cx);
-                assert!(workbench.runs_task(terminal), "the remaining debug start still needs the terminal");
-                workbench.cancel_debug_run(last, window, cx);
-                assert!(!workbench.runs_task(terminal), "no debug start still needs this unadopted terminal");
-            }
-            let (owner, borrower, dependency) = (Rc::new(DebugTaskRun::default()), Rc::new(DebugTaskRun::default()), Rc::new(DebugTaskRun::default()));
-            let watch = Task { id: "watch".into(), is_background: true, execution: Some(json!({ "customExecution": "customExecution" })),
-                problem_matchers: vec![json!({ "owner": "fixture", "pattern": { "regexp": "^(.*):(\\d+):(.*)$", "file": 1, "line": 2, "message": 3 },
-                    "background": { "beginsPattern": "^BEGIN$", "endsPattern": "^READY$" } })], ..Task::default() };
-            let _started = workbench.run_task_for_debug(watch.clone(), owner.clone(), window, cx);
-            let terminal = workbench.tasks.active[0].terminal;
-            workbench.task_output(terminal, "BEGIN\n", cx);
-            let DebugTaskWait::Inactive(mut ready, None) = workbench.run_task_for_debug(watch.clone(), borrower.clone(), window, cx) else { panic!("a busy watch") };
-            let _ended = workbench.run_task_with_cancel(watch, Some(DebugTaskLaunch { run: dependency.clone(), root: false }), window, cx);
-            workbench.cancel_debug_run(&owner, window, cx);
-            workbench.task_output(terminal, "READY\n", cx);
-            assert_eq!(ready.try_recv(), Ok(Some(false)), "the borrowing debug session can proceed");
-            workbench.cancel_debug_run(&dependency, window, cx);
-            assert!(workbench.runs_task(terminal), "a pending diagnostics decision still needs the watch");
-            workbench.finish_debug_run(&borrower, true, window, cx);
-            workbench.cancel_debug_run(&borrower, window, cx);
-            assert!(workbench.runs_task(terminal), "the accepted session adopts the watch");
-            workbench.kill_terminal(terminal, window, cx);
-        });
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[gpui::test]
-    fn rejected_debug_borrower_does_not_adopt_a_watch(cx: &mut gpui::TestAppContext) {
-        let (workbench, cx, host) = with_task_host(cx);
-        let user = std::env::temp_dir().join(format!("rscode-{}-{}/User", crate::test_name(), std::process::id()));
-        let dto = json!({ "_id": "qa-watch", "name": "watch", "definition": { "type": "qa", "task": "watch" },
-            "source": { "label": "qa", "scope": 1 }, "execution": { "customExecution": "customExecution" }, "isBackground": true });
-        let owner = Rc::new(DebugTaskRun::default());
-        let (finish, mut result) = oneshot::channel();
-        let (terminal, _wait) = workbench.update_in(cx, |workbench, window, cx| {
-            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user.clone(), None);
-            workbench.update_setting("debug.onTaskErrors", json!("abort"));
-            assert_eq!(workbench.setting("debug.onTaskErrors"), "abort");
-            workbench.change_workbench_markers("qa", exthost::scan::file_uri(&user.join("watch.txt")), &[json!({
-                "severity": 8, "message": "fixture", "startLineNumber": 1, "endLineNumber": 1, "startColumn": 1, "endColumn": 2
-            })], cx);
-            workbench.tasks.providers.push((1, "qa".into()));
-            let watch = workbench.task_from_dto(&dto).unwrap();
-            let wait = workbench.run_task_for_debug(watch, owner.clone(), window, cx);
-            let terminal = workbench.tasks.active[0].terminal;
-            cx.spawn_in(window, async move |workbench, cx| {
-                let _ = finish.send(super::super::debug_task_runner::run_task_and_check_errors(&workbench, cx, &json!("qa: watch"), None).await);
-            }).detach();
-            (terminal, wait)
-        });
-        let (provider, _) = provider_request(cx, &host, "qa-watch");
-        provider.reply.unwrap().send(Ok(json!({ "tasks": [dto] }))).unwrap();
-        cx.run_until_parked();
-        assert_eq!(result.try_recv(), Ok(Some(Ok(false))), "live diagnostics reject the borrowing start");
-        workbench.update_in(cx, |workbench, window, cx| {
-            assert!(workbench.runs_task(terminal), "the creator is still interested");
-            workbench.cancel_debug_run(&owner, window, cx);
-            assert!(!workbench.runs_task(terminal), "no successful session adopted the watch");
-        });
-        std::fs::remove_dir_all(user.parent().unwrap()).unwrap();
-    }
-
-    #[gpui::test]
-    fn cancelling_debug_preserves_an_owned_dependency_that_ordinary_work_joined(cx: &mut gpui::TestAppContext) {
-        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("shared-debug-dependency", &[], cx);
-        workbench.update_in(cx, |workbench, window, cx| {
-            for keep_reply in [true, false] {
-                let task = Task { id: "prepare".into(), execution: Some(json!({ "customExecution": "customExecution" })),
-                    run_options: json!({ "instancePolicy": "silent" }), ..Task::default() };
-                let run = Rc::new(DebugTaskRun::default());
-                let mut owning = workbench.run_task_with_cancel(task.clone(), Some(DebugTaskLaunch { run: run.clone(), root: false }), window, cx);
-                let mut borrower = keep_reply.then_some(workbench.run_task(task, window, cx));
-                let terminal = workbench.tasks.active[0].terminal;
-                assert_eq!(workbench.tasks.active[0].waiters.len(), 2);
-                workbench.cancel_debug_run(&run, window, cx);
-                assert_eq!(owning.try_recv(), Err(oneshot::Canceled));
-                assert!(workbench.runs_task(terminal), "an ordinary run is independent even when its caller drops the result");
-                if let Some(borrower) = borrower.as_mut() {
-                    assert_eq!(borrower.try_recv(), Ok(None));
-                }
-                workbench.task_process_exited(terminal, Some(0), window, cx);
-                if let Some(borrower) = borrower.as_mut() {
-                    assert_eq!(borrower.try_recv(), Ok(Some(Some(0))));
-                }
-            }
-        });
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[gpui::test]
-    fn a_debug_prerequisite_borrows_a_late_instance_without_offering_to_restart_it(cx: &mut gpui::TestAppContext) {
-        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("late-debug-instance", &[], cx);
-        for policy in ["terminateNewest", "terminateOldest", "prompt"] {
-            let run = Rc::new(DebugTaskRun::default());
-            let (answer, pending) = oneshot::channel();
-            let pending = RefCell::new(Some(pending));
-            let command = format!("test.taskInput.{policy}");
-            let independent = Task { id: policy.into(), execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
-            let mut done = workbench.update_in(cx, |workbench, window, cx| {
-                workbench.commands.register(&command, move |_, _, _, _| Outcome::Pending(pending.borrow_mut().take().unwrap()));
-                let task = Task { definition: json!({ "value": format!("${{command:{command}}}") }), run_options: json!({ "instancePolicy": policy }), ..independent.clone() };
-                let DebugTaskWait::Exit(done) = workbench.run_task_for_debug(task, run.clone(), window, cx) else { panic!("pending foreground task") };
-                done
-            });
-            cx.run_until_parked();
-            let original = workbench.update_in(cx, |workbench, window, cx| {
-                assert!(workbench.tasks.active.is_empty());
-                drop(workbench.run_task(independent, window, cx));
-                workbench.tasks.active[0].start_id.clone()
-            });
-            answer.send(Ok(json!("fixture"))).unwrap();
-            cx.run_until_parked();
-            workbench.update_in(cx, |workbench, window, cx| {
-                assert_eq!(workbench.tasks.active.len(), 1);
-                let active = &workbench.tasks.active[0];
-                assert_eq!(active.start_id, original, "the independent instance survives {policy}");
-                assert_eq!(active.waiters.len(), 2);
-                assert!(workbench.quick_inputs.find_id(|owner| matches!(owner, crate::main_thread_quick_open::Owner::Tasks(_))).is_none(), "no stale debug restart choice");
-                let terminal = active.terminal;
-                workbench.cancel_debug_run(&run, window, cx);
-                assert_eq!(workbench.tasks.active[0].start_id, original);
-                assert_eq!(workbench.tasks.active[0].waiters.len(), 1);
-                workbench.kill_terminal(terminal, window, cx);
-            });
-            assert_eq!(done.try_recv(), Err(oneshot::Canceled));
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[gpui::test]
-    fn debug_cancel_stops_owned_dependencies_but_not_independent_or_borrowed_tasks(cx: &mut gpui::TestAppContext) {
-        let (workbench, cx, host) = with_task_host(cx);
-        let parent = Task { id: "bravo".into(), execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
-        let owned = Rc::new(DebugTaskRun::default());
-        let mut exit = workbench.update_in(cx, |workbench, window, cx| {
-            workbench.tasks.providers.push((1, "gulp".into()));
-            let with_dependency = Task { depends_on: vec![json!("prepare")], ..parent.clone() };
-            let DebugTaskWait::Exit(exit) = workbench.run_task_for_debug(with_dependency, owned.clone(), window, cx) else { panic!("pending foreground") };
-            exit
-        });
-        let (provider, _) = provider_request(cx, &host, "bravo");
-        let dependency = json!({ "_id": "owned-prep", "name": "prepare", "definition": { "type": "gulp" },
-            "source": { "label": "fixture" }, "execution": { "customExecution": "customExecution" } });
-        provider.reply.unwrap().send(Ok(json!({ "tasks": [dependency] }))).unwrap();
-        cx.run_until_parked();
-        workbench.update_in(cx, |workbench, window, cx| {
-            assert!(workbench.running_tasks().iter().any(|task| task.id == "owned-prep"));
-            drop(workbench.run_task(parent.clone(), window, cx));
-            assert_eq!(owned.started(), None, "an independent terminal must not become the pending debug run");
-            let borrowed = Rc::new(DebugTaskRun::default());
-            assert!(matches!(workbench.run_task_for_debug(parent, borrowed.clone(), window, cx), DebugTaskWait::Inactive(_, _)));
-            assert_eq!(borrowed.started(), Some(true));
-            workbench.cancel_debug_run(&borrowed, window, cx);
-            assert_eq!(workbench.running_tasks().len(), 2, "cancelling a waiter cannot stop the terminal it borrowed");
-            workbench.cancel_debug_run(&owned, window, cx);
-            assert_eq!(workbench.running_tasks().into_iter().map(|task| task.id).collect::<Vec<_>>(), ["bravo"]);
-        });
-        cx.run_until_parked();
-        assert_eq!(exit.try_recv(), Ok(Some(None)), "the owner's pending parent must not start");
-        let waiting = Rc::new(DebugTaskRun::default());
-        let mut exit = workbench.update_in(cx, |workbench, window, cx| {
-            drop(workbench.run_task(Task::from_dto(&dependency, None, None).unwrap(), window, cx));
-            let task = Task { id: "waiting".into(), depends_on: vec![json!("prepare")], execution: Some(json!({ "customExecution": "customExecution" })), ..Task::default() };
-            let DebugTaskWait::Exit(exit) = workbench.run_task_for_debug(task, waiting.clone(), window, cx) else { panic!("pending borrowed prerequisite") };
-            exit
-        });
-        let (provider, start) = provider_request(cx, &host, "waiting");
-        provider.reply.unwrap().send(Ok(json!({ "tasks": [dependency] }))).unwrap();
-        cx.run_until_parked();
-        assert_eq!(exit.try_recv(), Ok(None));
-        assert!(workbench.read_with(cx, |workbench, _| workbench.tasks.active.iter().any(|active| active.task.id == "owned-prep" && active.waiters.len() == 2)), "the debug run is waiting on the independent terminal");
-        workbench.update_in(cx, |workbench, window, cx| workbench.cancel_debug_run(&waiting, window, cx));
-        cx.run_until_parked();
-        assert_eq!(exit.try_recv(), Ok(Some(None)), "cancellation does not wait for the independent dependency");
-        assert!(host.try_iter().any(|message| message.method == "$OnDidEndTask" && message.args[1] == start), "the pending custom callback is released");
-        assert!(workbench.read_with(cx, |workbench, _| workbench.tasks.active.iter().any(|active| active.task.id == "owned-prep" && active.waiters.len() == 1)), "only the debug waiter was removed");
-    }
-
     /// terminalTaskSystem.test.ts `stops a task whose terminate was requested before its terminal was attached` with
     /// mainThreadTask.ts `_requestedExecutions`: a `$terminateTask` that arrives while the task is looked up stops it
     /// once it starts.
     #[gpui::test]
     fn a_task_terminated_before_it_started_stops_when_it_starts(cx: &mut gpui::TestAppContext) {
-        let (workbench, cx, host) = with_task_host(cx);
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (sender, host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
         let request = |method: &str, args: Vec<Value>| exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadTask", method: method.into(), args };
         let terminated = workbench.update_in(cx, |workbench, window, cx| {
             workbench.tasks.matchers = crate::tasks::problem_matcher::Registry::new(&[]);
@@ -1647,7 +1257,7 @@ mod tests {
         let workspace = Workspace::open(file);
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
-        let running = |id: &str, folder: &str| ActiveTask { task: Task { id: id.into(), label: id.into(), workspace_folder: Some(dir.join(folder)), ..Task::default() }, key: id.into(), terminal: 99, start_id: None, collector: None, waiters: Vec::new(), busy: true, started: Rc::new(Cell::new(true)), debug_owner: None, debug_waiters: Vec::new() };
+        let running = |id: &str, folder: &str| ActiveTask { task: Task { id: id.into(), label: id.into(), workspace_folder: Some(dir.join(folder)), ..Task::default() }, key: id.into(), terminal: 99, start_id: None, collector: None, waiters: Vec::new(), busy: true, started: true };
         workbench.update(cx, |workbench, _| {
             workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.active.extend([running("build", "a"), running("watch", "b")]);
@@ -1704,7 +1314,7 @@ mod tests {
         let workspace = Workspace::open(file);
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
-        let running = |id: &str, folder: &str| ActiveTask { task: Task { id: id.into(), label: id.into(), workspace_folder: Some(dir.join(folder)), ..Task::default() }, key: id.into(), terminal: 99, start_id: None, collector: None, waiters: Vec::new(), busy: true, started: Rc::new(Cell::new(true)), debug_owner: None, debug_waiters: Vec::new() };
+        let running = |id: &str, folder: &str| ActiveTask { task: Task { id: id.into(), label: id.into(), workspace_folder: Some(dir.join(folder)), ..Task::default() }, key: id.into(), terminal: 99, start_id: None, collector: None, waiters: Vec::new(), busy: true, started: true };
         workbench.update(cx, |workbench, _| {
             workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.active.extend([running("build", "Folder"), running("watch", "folder")]);
@@ -1743,7 +1353,7 @@ mod tests {
         let workspace = Workspace::open(file);
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()))));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), Some(workspace), crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
-        let running = ActiveTask { task: Task { id: "watch".into(), label: "watch".into(), workspace_folder: Some(dir.join("b")), ..Task::default() }, key: "watch".into(), terminal: 99, start_id: None, collector: None, waiters: Vec::new(), busy: true, started: Rc::new(Cell::new(true)), debug_owner: None, debug_waiters: Vec::new() };
+        let running = ActiveTask { task: Task { id: "watch".into(), label: "watch".into(), workspace_folder: Some(dir.join("b")), ..Task::default() }, key: "watch".into(), terminal: 99, start_id: None, collector: None, waiters: Vec::new(), busy: true, started: true };
         workbench.update(cx, |workbench, _| {
             workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.active.push(running);
@@ -1763,7 +1373,10 @@ mod tests {
     /// `taskCommandsRegistered`, enabling the default `workbench.action.tasks.build` keybinding (`shift+cmd+b`).
     #[gpui::test]
     fn start_tasks_sets_task_commands_registered_and_resolves_build_keybinding(cx: &mut gpui::TestAppContext) {
-        let (workbench, cx, _host) = with_task_host(cx);
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (sender, _host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
         let resolver = crate::keybindings::Resolver::new(crate::keybindings::default_keybindings_in(crate::keybindings::Os::Macintosh, &[]), Vec::new());
         let chord = crate::keybindings::parse_keybinding("shift+cmd+b")[0];
         workbench.update_in(cx, |workbench, window, _| {
@@ -1775,7 +1388,7 @@ mod tests {
             workbench.start_tasks();
             let after = workbench.key_context(window);
             assert_eq!(after.get("taskCommandsRegistered"), Some(&Value::Bool(true)));
-            workbench.tasks.active.push(ActiveTask { task: Task { id: "build".into(), label: "build".into(), ..Task::default() }, key: "build".into(), terminal: 1, start_id: None, collector: None, waiters: Vec::new(), busy: true, started: Rc::new(Cell::new(true)), debug_owner: None, debug_waiters: Vec::new() });
+            workbench.tasks.active.push(ActiveTask { task: Task { id: "build".into(), label: "build".into(), ..Task::default() }, key: "build".into(), terminal: 1, start_id: None, collector: None, waiters: Vec::new(), busy: true, started: true });
             assert_eq!(workbench.key_context(window).get("taskRunning"), Some(&Value::Bool(true)));
             assert_eq!(
                 resolver.resolve(&after, &[], chord),

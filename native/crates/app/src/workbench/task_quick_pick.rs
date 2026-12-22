@@ -1010,6 +1010,7 @@ mod tests {
             ]);
             let tasks = merge(workbench);
             assert_eq!(tasks.len(), 4);
+            assert_ne!(tasks[1].id, provider(&bravo, "compile").id, "the raw task cannot satisfy its configured alias in the same folder");
             assert!(tasks[2].is_user());
             for (task, scope) in tasks.iter().zip(["alpha", "bravo", "profile", "workspace"]) {
                 assert_eq!(workbench.task_inputs(task).unwrap()[0]["description"], scope);

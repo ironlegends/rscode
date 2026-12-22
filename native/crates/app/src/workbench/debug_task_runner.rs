@@ -2,7 +2,6 @@
 //! failed task and the notification for a slow one.
 
 use std::path::Path;
-use std::rc::Rc;
 use std::time::Duration;
 
 use config::workspace::local_folder_key;
@@ -14,7 +13,7 @@ use serde_json::{Map, Value, json};
 use super::Workbench;
 use super::debug_service::on_workbench;
 use super::problems_view::MARKERS_VIEW_ID;
-use super::task_service::{DebugTaskRun, DebugTaskWait, find_task, find_task_in};
+use super::task_service::{DebugTaskWait, find_task, find_task_in};
 use crate::commands::Outcome;
 use crate::markers::{ERROR, ReadOptions};
 use crate::notifications::{Action, Notification, Progress, Run, Severity};
@@ -61,14 +60,7 @@ pub(super) async fn run_task_and_check_errors(this: &WeakEntity<Workbench>, cx: 
     if no_task(task_id) {
         return Ok(true);
     }
-    let run = Rc::new(DebugTaskRun::default());
-    let result = check_task_errors(this, cx, task_id, folder, &run).await;
-    settle_run(this, cx, &run, result == Ok(true));
-    result
-}
-
-async fn check_task_errors(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, run: &Rc<DebugTaskRun>) -> Result<bool, String> {
-    let summary = match wait_for_task(this, cx, task_id, folder, run).await {
+    let summary = match run_task(this, cx, task_id, folder).await {
         Ok(summary) => summary,
         Err(message) => return task_error_choice(this, cx, message, task_id, folder).await,
     };
@@ -148,18 +140,6 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     if no_task(task_id) {
         return Ok(None);
     }
-    let run = Rc::new(DebugTaskRun::default());
-    let result = wait_for_task(this, cx, task_id, folder, &run).await;
-    let accepted = result.as_ref().is_ok_and(|summary| summary.as_ref().is_none_or(|summary| summary.exit_code.is_some() && !summary.cancelled));
-    settle_run(this, cx, &run, accepted);
-    result
-}
-
-fn settle_run(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, run: &Rc<DebugTaskRun>, accepted: bool) {
-    let _ = on_workbench(this, cx, |workbench, window, cx| workbench.finish_debug_run(run, accepted, window, cx));
-}
-
-async fn wait_for_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, task_id: &Value, folder: Option<&Path>, run: &Rc<DebugTaskRun>) -> Result<Option<TaskSummary>, String> {
     let fetched = on_workbench(this, cx, |workbench, _, cx| workbench.fetch_tasks(None, cx))?;
     let tasks = fetched.await.unwrap_or_default();
     let Some(task) = find_debug_task(&tasks, task_id, folder) else {
@@ -181,45 +161,19 @@ async fn wait_for_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext
         let (cancel, cancelled) = oneshot::channel();
         workbench.debug.task_cancels.retain(|cancel| !cancel.is_canceled());
         workbench.debug.task_cancels.push(cancel);
-        (workbench.run_task_for_debug(task.clone(), run.clone(), window, cx), cancelled)
+        (workbench.run_task_for_debug(task.clone(), window, cx), cancelled)
     })?;
-    let observed = run.clone();
-    let mut input_cancelled = run.cancelled.clone().fuse();
-    let requires_terminal = task.execution.is_some();
     let mut done = async move {
-        Ok(match wait {
+        match wait {
             DebugTaskWait::Idle => None,
             DebugTaskWait::Exit(ended) => Some(TaskSummary { exit_code: ended.await.ok().flatten(), cancelled: false }),
-            DebugTaskWait::Inactive(inactive, ended) => {
-                let finished_without_terminal = async move {
-                    if let Some(ended) = ended {
-                        let exit = ended.await;
-                        if !observed.observed_terminal() {
-                            // A dependency-only compound legitimately finishes without a terminal.
-                            return !requires_terminal && exit == Ok(Some(0));
-                        }
-                    }
-                    // Once a terminal was observed, keep the watch task's existing readiness rules.
-                    std::future::pending::<bool>().await
-                };
-                let inactive = async move {
-                    match inactive.await {
-                        Ok(false) => None,
-                        Ok(true) => Some(TaskSummary { exit_code: None, cancelled: false }),
-                        // A background task that ended with an exit code and never went inactive: upstream waits on.
-                        Err(_) => std::future::pending().await,
-                    }
-                };
-                match futures::future::select(std::pin::pin!(inactive), std::pin::pin!(finished_without_terminal)).await {
-                    futures::future::Either::Left((summary, _)) => summary,
-                    futures::future::Either::Right((true, _)) => Some(TaskSummary { exit_code: Some(0), cancelled: false }),
-                    futures::future::Either::Right((false, _)) => return Err(crate::nls::localize_args(
-                        "vs/workbench/contrib/debug/browser/debugTaskRunner#preLaunchTaskTerminated",
-                        "The preLaunchTask '{0}' terminated.", &[&task_label(task_id)]
-                    )),
-                }
-            }
-        })
+            DebugTaskWait::Inactive(inactive) => match inactive.await {
+                Ok(false) => None,
+                Ok(true) => Some(TaskSummary { exit_code: None, cancelled: false }),
+                // A background task that ended with an exit code and never went inactive: upstream waits on.
+                Err(_) => std::future::pending().await,
+            },
+        }
     }
     .boxed_local()
     .fuse();
@@ -232,7 +186,7 @@ async fn wait_for_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext
     let mut slow_notification = None;
     let terminate = |this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, configure: bool| {
         on_workbench(this, cx, |workbench, window, cx| {
-            workbench.cancel_debug_run(run, window, cx);
+            workbench.terminate_task(&task, window, cx);
             if configure {
                 workbench.open_task_entry(&task, window, cx);
             }
@@ -240,19 +194,18 @@ async fn wait_for_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext
     };
     let result = loop {
         select_biased! {
-            _ = input_cancelled => break Ok(Some(CANCELLED)),
-            summary = done => break summary,
+            summary = done => break Ok(summary),
             _ = cancelled => {
                 terminate(this, cx, false)?;
                 break Ok(Some(CANCELLED));
             }
-            _ = not_tracked => match run.started() {
+            _ = not_tracked => match on_workbench(this, cx, |workbench, _, _| workbench.debug_task_started(&task.id))? {
                 Some(true) => {}
                 Some(false) => break Err(crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#taskNotTracked", "The task '{0}' has not exited and doesn't have a 'problemMatcher' defined. Make sure to define a problem matcher for watch tasks.", &[&task_label(task_id)])),
                 None => not_tracked = timer(cx, wait_time),
             },
             _ = slow => {
-                let (launched, hide) = on_workbench(this, cx, |workbench, _, _| (run.started().is_some(), workbench.setting("debug.hideSlowPreLaunchWarning") == true))?;
+                let (launched, hide) = on_workbench(this, cx, |workbench, _, _| (workbench.debug_task_started(&task.id).is_some(), workbench.setting("debug.hideSlowPreLaunchWarning") == true))?;
                 if !launched {
                     slow = timer(cx, 10);
                 } else if !hide {
@@ -467,52 +420,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_foreground_prerequisite_with_unresolved_input_cannot_start_debugging(cx: &mut TestAppContext) {
+        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("debug-foreground-input", &[], cx);
+        let (alpha, bravo) = (dir.join("alpha"), dir.join("bravo"));
+        let workspace_file = dir.join("both.code-workspace");
+        std::fs::write(&workspace_file, r#"{ "folders": [{ "path": "alpha" }, { "path": "bravo" }] }"#).unwrap();
+        let workspace = config::workspace::Workspace::from_file(workspace_file);
+        for (folder, task) in [
+            (&alpha, json!({ "label": "compile", "dependsOn": [] })),
+            (&bravo, json!({ "label": "compile", "type": "shell", "command": "${input:missing}" })),
+        ] {
+            std::fs::create_dir_all(folder.join(".vscode")).unwrap();
+            std::fs::write(folder.join(".vscode/tasks.json"), json!({ "version": "2.0.0", "tasks": [task] }).to_string()).unwrap();
+        }
+        let (reply, mut result) = oneshot::channel();
+        workbench.update_in(cx, |workbench, window, cx| {
+            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()));
+            workbench.folder = Some(crate::explorer::FileTree::new(workspace, workbench.settings.clone()));
+            workbench.update_setting("debug.onTaskErrors", json!("abort"));
+            cx.spawn_in(window, async move |workbench, cx| {
+                let wrong = run_task_and_check_errors(&workbench, cx, &json!("compile"), Some(&bravo)).await;
+                let control = run_task_and_check_errors(&workbench, cx, &json!("compile"), Some(&alpha)).await;
+                let _ = reply.send((wrong, control));
+            }).detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(result.try_recv(), Ok(Some((Ok(false), Ok(true)))), "Bravo's failing input must not be accepted as success");
+        assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().any(|item| {
+            let text = item.message.text();
+            text.contains("missing") && text.contains("inputs")
+        })));
+        assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
     fn the_session_starts_after_its_pre_launch_task_ends(cx: &mut TestAppContext) {
         let (workbench, cx, _host) = start_with_pre_launch_task(cx);
         assert!(!notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()), "the start waits for the task");
         end_task(&workbench, cx, 0);
         assert!(notifications(&workbench, cx).contains(&PAST_THE_TASKS.to_owned()));
-    }
-
-    #[gpui::test]
-    fn a_background_pre_launch_task_reports_dependency_failure_before_start(cx: &mut TestAppContext) {
-        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("debug-background-dependency", &[], cx);
-        std::fs::create_dir(dir.join(".vscode")).unwrap();
-        std::fs::write(dir.join(".vscode/tasks.json"), r#"{ "version": "2.0.0",
-          "inputs": [{ "id": "confirm", "type": "promptString", "description": "Choose a value" }],
-          "tasks": [
-            { "label": "prepare", "type": "shell", "command": "${workspaceFolder:missing}" },
-            { "label": "watch", "type": "shell", "command": "unused", "isBackground": true, "dependsOn": "prepare" },
-            { "label": "ready", "dependsOn": [] },
-            { "label": "compound", "isBackground": true, "dependsOn": "ready" },
-            { "label": "ask", "type": "shell", "command": "${input:confirm}", "isBackground": true }
-        ] }"#).unwrap();
-        let workspace = config::workspace::Workspace::folder(dir.clone());
-        let (result, mut received) = oneshot::channel();
-        workbench.update_in(cx, |workbench, window, cx| {
-            *workbench.settings.lock().unwrap() = config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), Some(workspace.clone()));
-            workbench.folder = Some(crate::explorer::FileTree::new(workspace, workbench.settings.clone()));
-            let folder = dir.clone();
-            cx.spawn_in(window, async move |workbench, cx| {
-                let failed = run_task(&workbench, cx, &json!("watch"), Some(&folder)).await;
-                let compound = run_task(&workbench, cx, &json!("compound"), Some(&folder)).await;
-                let cancelled = run_task(&workbench, cx, &json!("ask"), Some(&folder)).await;
-                let _ = result.send((failed, compound, cancelled));
-            }).detach();
-        });
-        cx.run_until_parked();
-        assert_eq!(received.try_recv(), Ok(None));
-        assert!(workbench.read_with(cx, |workbench, _| {
-            workbench.quick_inputs.find_id(|owner| matches!(owner, crate::main_thread_quick_open::Owner::Debug(_))).is_some()
-        }), "the actual task input is shown");
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        let (failed, compound, cancelled) = received.try_recv().unwrap().expect("no background wait for a terminal that never starts");
-        assert_eq!(failed, Err("The preLaunchTask 'watch' terminated.".into()));
-        assert_eq!(compound, Ok(Some(TaskSummary { exit_code: Some(0), cancelled: false })));
-        assert_eq!(cancelled, Ok(Some(CANCELLED)), "Escape cancels; it is not a launch failure");
-        assert!(workbench.read_with(cx, |workbench, _| workbench.running_tasks().is_empty()));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]
