@@ -20,6 +20,7 @@ use crate::workbench::editor_options::{INSERT_SPACES, TAB_SIZE};
 
 /// `AbstractTaskService.RecentlyUsedTasks_KeyV2`, workspace storage.
 const RECENT_TASKS_KEY: &str = "workbench.tasks.recentlyUsedTasks2";
+const RECENT_ID_PREFIX: &str = "task-id:";
 /// taskQuickPick.ts `runTaskStorageKey`, workspace storage: the pinned items of the run picker.
 const PINNED_KEY: &str = "runTaskStorageKey";
 /// The item buttons by handle, beside quick_pick_pin's.
@@ -414,17 +415,24 @@ impl Workbench {
 
     /// A picked task: a tasks.json configuration of a contributed type first gets the provided task it configures.
     fn run_picked_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_recent_task(&task);
         if !task.configures {
+            self.add_recent_task(&task);
             self.run_attaching_problem_matcher(task, window, cx);
             return;
         }
         let fetched = self.fetch_tasks(task.definition["type"].as_str().map(str::to_owned), cx);
         cx.spawn_in(window, async move |workbench, cx| {
             let tasks = fetched.await.unwrap_or_default();
-            let resolved = tasks.into_iter().find(|candidate| candidate.matches_picked_configuration(&task));
+            let resolved = resolve_picked_task(tasks, &task);
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
-                Some(resolved) => workbench.run_attaching_problem_matcher(resolved, window, cx),
+                Some(resolved) => {
+                    if task.source.is_null() && recent_key(&task) != recent_key(&resolved) {
+                        workbench.remove_recent_task(&task);
+                    }
+                    workbench.add_recent_task(&resolved);
+                    workbench.run_attaching_problem_matcher(resolved, window, cx);
+                }
+                None if task.source.is_null() => workbench.notify_error(crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#DebugTaskNotFoundWithTaskId", "Could not find the task '{0}'.", &[&task.label])),
                 None => workbench.notify_error(crate::nls::localize_args("vs/workbench/contrib/tasks/browser/taskQuickPick#noProviderForTask", "There is no task provider registered for tasks of type \"{0}\".", &[task.definition["type"].as_str().unwrap_or_default()])),
             });
         })
@@ -668,12 +676,13 @@ impl Workbench {
         let mut recent = Vec::new();
         for entry in self.stored_recent_tasks() {
             let key = entry["key"].as_str().unwrap_or_default();
-            if let Some(task) = configured.iter().find(|task| recent_key(task) == key) {
-                recent.push(task.clone());
+            if entry["definition"]["type"] == CUSTOMIZED_TASK_TYPE {
+                if let Some(task) = configured.iter().find(|task| recent_key(task) == key) {
+                    recent.push(task.clone());
+                }
                 continue;
             }
-            let custom = entry["definition"]["type"] == CUSTOMIZED_TASK_TYPE;
-            if custom || entry["label"].is_null() {
+            if entry["label"].is_null() {
                 continue;
             }
             let label = entry["label"].as_str().unwrap_or_default().to_owned();
@@ -725,9 +734,32 @@ pub(super) fn push_entry(entries: &mut Vec<Entry>, picks: &mut Vec<TaskPick>, it
     picks.push(pick);
 }
 
+fn resolve_picked_task(tasks: Vec<Task>, selected: &Task) -> Option<Task> {
+    if !selected.source.is_null() {
+        return tasks.into_iter().find(|candidate| candidate.matches_picked_configuration(selected));
+    }
+    if let Some(id) = selected.id.strip_prefix(RECENT_ID_PREFIX) {
+        return tasks.into_iter().find(|candidate| candidate.id == id);
+    }
+    // Older provider entries stored the default cwd, not the provider scope. Never guess between siblings.
+    let mut candidates = tasks.into_iter().filter(|candidate| legacy_recent_key(candidate) == selected.id);
+    let selected = candidates.next()?;
+    candidates.next().is_none().then_some(selected)
+}
+
+fn recent_key(task: &Task) -> String {
+    if task.configures && task.source.is_null() {
+        return task.id.clone();
+    }
+    if task.execution.is_some() && task.definition["type"] != CUSTOMIZED_TASK_TYPE {
+        return format!("{RECENT_ID_PREFIX}{}", task.id);
+    }
+    legacy_recent_key(task)
+}
+
 /// `Task.getKey`: the folder (`USER_TASKS_GROUP_KEY` for a user task) and label of a tasks.json task, the
 /// definition key of a contributed one.
-fn recent_key(task: &Task) -> String {
+fn legacy_recent_key(task: &Task) -> String {
     let folder = match task.is_user() {
         true => USER_TASKS_GROUP_KEY.to_owned(),
         false => task.workspace_folder.as_deref().map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -762,6 +794,30 @@ mod tests {
         assert_eq!(recent_key(&custom), "/w|echo");
         assert_eq!(recent_key(&npm), "/w|npm,build,");
         assert_eq!(capitalize("grunt"), "Grunt");
+    }
+
+    #[gpui::test]
+    fn restored_recent_providers_resolve_exactly_and_legacy_ambiguity_is_not_guessed(cx: &mut gpui::TestAppContext) {
+        let (dir, workbench, cx) = crate::workbench::editor_groups::tests::workbench_with("recent-provider-scope", &[], cx);
+        workbench.update(cx, |workbench, _| {
+            let parse = |folder| Task::from_dto(&json!({ "name": "build", "definition": { "type": "fixture" },
+                "source": { "label": "Fixture", "extensionId": "fixture.tasks", "scope": { "scheme": "file", "path": folder } },
+                "execution": { "customExecution": "customExecution" },
+            }), None, Some(Path::new("alpha"))).unwrap();
+            let (alpha, bravo) = (parse("alpha"), parse("bravo"));
+            workbench.add_recent_task(&alpha);
+            workbench.add_recent_task(&bravo);
+            let recent = workbench.recent_tasks(&[]);
+            assert_eq!(recent.len(), 2);
+            assert_eq!(resolve_picked_task(vec![alpha.clone(), bravo.clone()], &recent[0]), Some(bravo.clone()));
+
+            let legacy = json!({ "key": legacy_recent_key(&alpha), "label": alpha.label, "definition": alpha.definition, "folder": alpha.workspace_folder });
+            workbench.store_recent_tasks(vec![legacy]);
+            let legacy = workbench.recent_tasks(&[]).pop().unwrap();
+            assert_eq!(resolve_picked_task(vec![alpha, bravo.clone()], &legacy), None);
+            assert_eq!(resolve_picked_task(vec![bravo.clone()], &legacy), Some(bravo));
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
