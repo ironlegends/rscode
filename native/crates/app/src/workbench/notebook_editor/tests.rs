@@ -113,6 +113,26 @@ fn without_undo_redo_per_cell_undo_takes_cell_edits_and_cell_text_edits_in_order
     assert_eq!(sources(&workbench, cx), ["1x"]);
     run(&workbench, "redo", cx);
     assert_eq!(sources(&workbench, cx), ["1x", ""]);
+
+    // An intermediate removal in one undo group must not change a valid final focus.
+    workbench.update_in(cx, |w, window, cx| {
+        let editor = w.active_notebook_editor().unwrap();
+        let model = w.host.notebooks.model(&editor.notebook).unwrap();
+        let (tab, handle, resource) = (editor.tab_model_id, model.cells[1].handle, model.uri.clone());
+        let group = files::operations::new_undo_group();
+        let cell = json!({ "cellKind": 2, "language": "python", "source": "replacement", "outputs": [], "metadata": {} });
+        for edit in [json!({ "editType": 1, "index": 0, "count": 1, "cells": [] }), json!({ "editType": 1, "index": 0, "count": 0, "cells": [cell] })] {
+            w.apply_workspace_cell_edits(&[json!({ "resource": resource, "cellEdit": edit })], group, cx).unwrap();
+        }
+        w.focus_notebook_cell(tab, handle, true, window, cx);
+    });
+    assert_eq!(sources(&workbench, cx), ["replacement", ""]);
+    run(&workbench, "undo", cx);
+    assert_eq!(sources(&workbench, cx), ["1x", ""]);
+    workbench.read_with(cx, |w, _| {
+        let editor = w.active_notebook_editor().unwrap();
+        assert_eq!((editor.focus, editor.selections.as_slice()), (1, &[(1, 2)][..]));
+    });
 }
 
 /// The default `notebook.undoRedoPerCell`: a cell editor undoes its own cell's text, the cell list the notebook's
