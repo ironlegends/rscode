@@ -1716,6 +1716,15 @@ impl Workbench {
             Direction::Redo => self.apply_notebook_edits(notebook, redo, cx).map(drop),
             Direction::Undo => undo.iter().try_for_each(|edit| self.apply_notebook_edits(notebook, std::slice::from_ref(edit), cx).map(drop)),
         };
+        if applied.is_ok() && let Some(len) = self.host.notebooks.model(notebook).map(|model| model.cells.len())
+            && let Some(editor) = self.active_notebook_editor_mut().filter(|editor| editor.notebook == notebook)
+            && (editor.focus > len.saturating_sub(1) || editor.selections.iter().any(|&(_, end)| end > len))
+        {
+            editor.focus = editor.focus.min(len.saturating_sub(1));
+            editor.selections.retain_mut(|(start, end)| { *end = (*end).min(len); *start < *end });
+            if len > 0 && editor.selections.is_empty() { editor.selections.push((editor.focus, editor.focus + 1)); }
+            self.editors_changed(cx);
+        }
         applied.map_err(|error| error["message"].as_str().unwrap_or("Error").to_owned())
     }
 
@@ -1760,18 +1769,7 @@ impl Workbench {
             Direction::Redo => service.borrow_mut().redo(&key),
         };
         self.run_undo_steps(service, next, window, cx);
-        let Some(&(first, _, _)) = cells.first() else {
-            if let Some(len) = self.host.notebooks.model(&notebook).map(|model| model.cells.len())
-                && let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab)
-                && (editor.focus >= len || editor.selections.iter().any(|&(_, end)| end > len))
-            {
-                editor.focus = editor.focus.min(len.saturating_sub(1));
-                editor.selections.retain_mut(|(start, end)| { *end = (*end).min(len); *start < *end });
-                if len > 0 && editor.selections.is_empty() { editor.selections.push((editor.focus, editor.focus + 1)); }
-                self.editors_changed(cx);
-            }
-            return Some(crate::commands::Outcome::done());
-        };
+        let Some(&(first, _, _)) = cells.first() else { return Some(crate::commands::Outcome::done()) };
         let view = self.notebook_views.views.entry(tab).or_default();
         view.editing.extend(cells.iter().filter(|(_, _, markup)| *markup).map(|(_, handle, _)| *handle));
         if let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab) {

@@ -99,8 +99,14 @@ fn without_undo_redo_per_cell_undo_takes_cell_edits_and_cell_text_edits_in_order
     assert_eq!(sources(&workbench, cx), ["1x"]);
     run(&workbench, "notebook.cell.insertCodeCellBelow", cx);
     assert_eq!(sources(&workbench, cx), ["1x", ""]);
-    run(&workbench, "undo", cx);
+    workbench.update_in(cx, |w, window, _| assert!(w.editor_focus.is_focused(window) && w.active_notebook_editor().unwrap().focus == 1));
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-z"));
+    cx.run_until_parked();
     assert_eq!(sources(&workbench, cx), ["1x"]);
+    workbench.read_with(cx, |w, _| {
+        let editor = w.active_notebook_editor().unwrap();
+        assert_eq!((editor.focus, editor.selections.as_slice()), (0, &[(0, 1)][..]));
+    });
     run(&workbench, "undo", cx);
     assert_eq!(sources(&workbench, cx), ["x"]);
     run(&workbench, "redo", cx);
