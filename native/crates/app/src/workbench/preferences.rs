@@ -110,7 +110,8 @@ impl Workbench {
                 return Outcome::done();
             };
             let path = PathBuf::from(config::service::layout::layout_settings_path(&id));
-            let options = OpenSettingsOptions::sanitize(&args);
+            let mut options = OpenSettingsOptions::sanitize(&args);
+            workbench.reveal_queried_setting(&mut options);
             let mut show = json!({ "pinned": true });
             if args.first().is_some_and(|options| options["openInCurrentGroup"] == true) {
                 show["position"] = if workbench.editors.id == crate::editor::MODAL_GROUP {
@@ -137,13 +138,14 @@ impl Workbench {
             if !workbench.editors.pane_editor().is_some_and(|editor| editor.document().is(super::modal_editor_group::PREFERENCES_EDITOR_SCHEME, Path::new(super::modal_editor_group::SETTINGS_EDITOR_PATH))) {
                 return Outcome::done();
             }
-            // settingsEditor2.ts `switchToSettingsFile`: keep the settings target and the editor group.
+            // settingsEditor2.ts `switchToSettingsFile`: keep the settings target, the query and the editor group.
+            let query = crate::settings_editor::parse_query(&workbench.settings_editor.search.value).query;
             let target = workbench.settings_editor.target;
             if target == Target::Layout {
-                return workbench.execute_command(OPEN_LAYOUT_SETTINGS, vec![json!({ "openInCurrentGroup": true })], window, cx);
+                return workbench.execute_command(OPEN_LAYOUT_SETTINGS, vec![json!({ "openInCurrentGroup": true, "query": query })], window, cx);
             }
             let folder = workbench.settings_editor.folder.clone();
-            workbench.open_settings_json(target, folder.as_deref(), OpenSettingsOptions { in_current_group: true, ..Default::default() }, window, cx)
+            workbench.open_settings_json(target, folder.as_deref(), OpenSettingsOptions { query: Some(query), in_current_group: true, ..Default::default() }, window, cx)
         });
         // `openApplicationSettings`: the default profile's settings.json, the user settings in the default profile.
         self.commands.register("workbench.action.openApplicationSettingsJson", |workbench, args, window, cx| {
@@ -296,8 +298,8 @@ impl Workbench {
         self.notify(notification);
     }
 
-    /// `open` with `jsonEditor: true`, then `openSettingsJson`: a query naming a setting reveals it.
-    fn open_settings_json(&mut self, target: Target, folder: Option<&Path>, mut options: OpenSettingsOptions, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+    /// `open` with `jsonEditor: true`: a query naming a setting reveals it.
+    fn reveal_queried_setting(&self, options: &mut OpenSettingsOptions) {
         if let Some(query) = options.query.take().filter(|_| options.reveal_setting.is_none()) {
             let query = query.trim();
             let key = match query.strip_prefix("@id:") {
@@ -306,6 +308,11 @@ impl Workbench {
             };
             options.reveal_setting = key.map(|key| (key, false));
         }
+    }
+
+    /// `openSettingsJson`.
+    fn open_settings_json(&mut self, target: Target, folder: Option<&Path>, mut options: OpenSettingsOptions, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.reveal_queried_setting(&mut options);
         let created = self.settings.lock().unwrap().create_settings_if_not_exists(target, folder);
         let path = match created {
             Some(Ok(path)) => path,

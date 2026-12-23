@@ -623,6 +623,30 @@ fn layout_settings_json_saves_and_reverts_the_original_resource(cx: &mut TestApp
     });
 }
 
+/// settingsEditor2.ts `switchToSettingsFile` passes the query without its filters: the setting it names is revealed.
+#[gpui::test]
+fn switch_to_json_reveals_the_searched_setting(cx: &mut TestAppContext) {
+    let (workbench, cx) = settings_editor_window(cx);
+    let store = Arc::new(LayoutStore::default());
+    store.0.lock().unwrap().insert("debug".into(), "{\n  \"editor.fontSize\": 83\n}".into());
+    workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().set_layout_settings_store(store));
+    set_active_layout(&workbench, Some("Debug"), cx);
+    let revealed = [Target::UserLocal, Target::Layout].map(|target| workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_user_setting("editor.fontSize", json!(16));
+        drop(workbench.execute_command("workbench.action.openSettings2", Vec::new(), window, cx));
+        workbench.set_settings_target(target, None, cx);
+        workbench.set_settings_search("@modified editor.fontSize".into(), window, cx);
+        drop(workbench.execute_command(super::super::preferences::SWITCH_TO_SETTINGS_JSON, Vec::new(), window, cx));
+        let editor = workbench.editors.active().unwrap();
+        let document = editor.document();
+        (document.scheme.clone(), document.lines[editor.selection().head.line].trim_start().to_owned())
+    }));
+    assert_eq!(revealed, [
+        (files::user_data::SCHEME.to_owned(), "\"editor.fontSize\": 16".to_owned()),
+        (config::service::layout::LAYOUT_SETTINGS_SCHEME.to_owned(), "\"editor.fontSize\": 83".to_owned()),
+    ]);
+}
+
 #[gpui::test]
 fn layout_settings_ui_saves_valid_pending_json_before_editing_and_preserves_invalid_text(cx: &mut TestAppContext) {
     use config::service::layout::LAYOUT_SETTINGS_SCHEME as SCHEME;
