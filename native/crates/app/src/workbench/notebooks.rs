@@ -21,7 +21,7 @@ use crate::backups;
 use crate::commands::Outcome;
 use crate::editor::{OpenEditor, TextDocument};
 use crate::host_sync::FileJob;
-use crate::notebook::kernels::{ExecutionState, Kernel, association_args};
+use crate::notebook::kernels::{ExecutionState, association_args};
 use crate::notebook::{self, Applied, CELL_SCHEME, NOTEBOOK_EDITOR_SCHEME, NewCellText, NotebookEditor, NotebookModel, Serializer};
 
 type NotebookResult = Result<Value, Value>;
@@ -138,24 +138,10 @@ impl Workbench {
         });
         self.commands.register("_notebook.selectKernel", |workbench, args, window, cx| {
             let context = args.first().unwrap_or(&Value::Null);
-            if context["id"].is_string() && context["extension"].is_string() {
-                return Outcome::Ready(Ok(json!(workbench.select_kernel(context, cx))));
+            match context["id"].is_string() && context["extension"].is_string() {
+                true => Outcome::Ready(Ok(json!(workbench.select_kernel(context, cx)))),
+                false => workbench.show_kernel_picker(false, window, cx),
             }
-            let Some(tab) = workbench.active_notebook_editor().map(|e| e.tab_model_id) else { return Outcome::Ready(Ok(json!(false))) };
-            let picked = workbench.show_kernel_picker(tab, false, window, cx);
-            let Outcome::Pending(picked) = picked else { return picked };
-            let (sender, receiver) = oneshot::channel();
-            cx.spawn(async move |workbench, cx| {
-                let result = picked.await.unwrap_or(Ok(Value::Bool(false)));
-                let _ = sender.send(result.map(|choice| match choice.as_str() {
-                    Some(id) => json!(workbench.update(cx, |w, cx| {
-                        let key = w.host.notebooks.editor(tab).map(|e| e.notebook.clone());
-                        key.is_some_and(|key| w.select_picked_kernel(&key, id, cx).is_some())
-                    }).unwrap_or(false)),
-                    None => choice,
-                }));
-            }).detach();
-            Outcome::Pending(receiver)
         });
         self.register_kernel_picker_commands();
         self.commands.register("notebook.execute", |workbench, args, window, cx| {
@@ -384,29 +370,25 @@ impl Workbench {
     pub(super) fn apply_notebook_edits(&mut self, key: &str, edits: &[Value], cx: &mut Context<Self>) -> Result<Applied, Value> {
         let model = self.host.notebooks.model_mut(key).ok_or_else(|| serialized_error(&format!("Notebook '{key}' is not open")))?;
         let was_dirty = model.dirty;
-        let old_len = model.cells.len();
+        // `onWillAddRemoveCells`: executions of cells about to go are cancelled.
+        let removed_handles: Vec<u64> = edits
+            .iter()
+            .filter(|edit| edit["editType"] == 1)
+            .flat_map(|edit| {
+                let start = edit["index"].as_u64().unwrap_or_default() as usize;
+                let count = edit["count"].as_u64().unwrap_or_default() as usize;
+                model.cells.iter().skip(start).take(count).map(|cell| cell.handle).collect::<Vec<_>>()
+            })
+            .collect();
         let mut applied = model.apply_edits(edits).map_err(|error| serialized_error(&error))?;
         let (uri, dirty, view_type) = (model.uri.clone(), model.dirty, model.view_type.clone());
         // mainThreadNotebookDocuments.ts only passes metadata for ChangeDocumentMetadata.
         let metadata = applied.document_metadata_changed.then(|| model.metadata.clone());
-        let len = model.cells.len();
-        if len < old_len {
-            for editor in self.host.notebooks.editors.iter_mut().filter(|editor| editor.notebook == key) {
-                editor.selections.retain_mut(|(start, end)| {
-                    *end = (*end).min(len);
-                    *start < *end
-                });
-                editor.focus = editor.focus.min(len.saturating_sub(1));
-                if len > 0 && editor.selections.is_empty() {
-                    editor.selections.push((editor.focus, editor.focus + 1));
-                }
-            }
-        }
         // replEditor.ts `handleAppend`: a REPL editor that gets a cell is the most recent one.
         if !applied.added.is_empty() && self.host.notebooks.interactives.iter().any(|interactive| interactive.repl && interactive.notebook == key) {
             self.host.notebooks.most_recent_repl = Some(key.to_owned());
         }
-        self.cancel_removed_executions(key, &view_type, &uri, &applied.removed);
+        self.cancel_removed_executions(key, &view_type, &uri, &removed_handles);
         for text in &applied.added {
             self.create_cell_model(text);
         }
@@ -894,9 +876,6 @@ impl Workbench {
         for key in released {
             let index = self.host.notebooks.models.iter().position(|model| model.uri_string() == key).expect("listed above");
             let model = self.host.notebooks.models.remove(index);
-            self.notebook_views.running_sources.remove(&key);
-            self.host.notebooks.kernels.running.retain(|(uri, _)| uri != &key);
-            self.host.notebooks.kernels.executions.retain(|_, execution| execution.notebook != key);
             self.editors.undo_redo.borrow_mut().remove_elements(&key);
             let cells: Vec<(String, std::path::PathBuf)> = model.cells.iter().filter_map(|cell| uri_parts(&cell.uri).ok()).map(|(scheme, path)| (scheme.to_owned(), path)).collect();
             self.editors.models.retain(|editor| !cells.iter().any(|(scheme, path)| editor.document().is(scheme, path)));
@@ -951,12 +930,6 @@ impl Workbench {
         self.host.notebooks.editor(tab_model_id)
     }
 
-    pub(crate) fn focused_notebook_cell(&self) -> Option<(u32, u64)> {
-        let editor = self.active_notebook_editor()?;
-        let cell = self.host.notebooks.model(&editor.notebook)?.cells.get(editor.focus)?;
-        Some((editor.tab_model_id, cell.handle))
-    }
-
     /// `getEditorFromArgsOrActivePane`: the notebook of a URI argument, else the active editor's.
     fn notebook_from_args(&self, uri: Option<&Value>) -> Option<String> {
         match uri.filter(|uri| uri.is_object()) {
@@ -993,12 +966,14 @@ impl Workbench {
         let (Some(id), Some(extension)) = (context["id"].as_str(), context["extension"].as_str()) else { return false };
         let wanted = format!("{extension}/{id}");
         let model = self.host.notebooks.model(&key).expect("an editor shows an open notebook");
-        let (all, selected) = self.host.notebooks.kernels.matching(&model.view_type, &key);
+        let (view_type, uri) = (model.view_type.clone(), model.uri.clone());
+        let (all, selected) = self.host.notebooks.kernels.matching(&view_type, &key);
         if selected.is_some_and(|kernel| kernel.id.eq_ignore_ascii_case(&wanted)) && context["skipIfAlreadySelected"] == true {
             return true;
         }
         let Some(kernel_id) = all.iter().find(|kernel| kernel.id.eq_ignore_ascii_case(&wanted)).map(|kernel| kernel.id.clone()) else { return false };
-        self.select_picked_kernel(&key, &kernel_id, cx).is_some()
+        self.select_picked_kernel(&view_type, &uri, &kernel_id, cx);
+        true
     }
 
     /// notebookExecutionServiceImpl.ts `executeNotebookCells`: each cell without an execution gets one, the
@@ -1010,34 +985,21 @@ impl Workbench {
         let mut started = Vec::new();
         for handle in handles {
             if self.host.notebooks.kernels.start_cell(key, handle) {
-                started.push((handle, self.initialize_cell_execution(key, handle, cx)));
+                started.push(handle);
+                self.initialize_cell_execution(key, handle, cx);
             }
         }
-        if started.is_empty() { return Outcome::done(); }
-        if let Some(kernel) = self.host.notebooks.kernels.resolve(&view_type, key).cloned() {
-            return self.run_cells_on_kernel(key, started, Some(kernel), cx);
+        if self.host.notebooks.kernels.resolve(&view_type, key).is_some() {
+            return self.run_cells_on_kernel(key, started, cx);
         }
-        let Some(tab) = self.active_notebook_editor().filter(|e| e.notebook == key).map(|e| e.tab_model_id) else {
-            return self.run_cells_on_kernel(key, started, None, cx);
-        };
-        let picked = self.show_kernel_picker(tab, false, window, cx);
+        let picked = self.show_kernel_picker(false, window, cx);
         let key = key.to_owned();
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
-            let picked = match picked {
-                Outcome::Ready(result) => result.ok(),
-                Outcome::Pending(result) => result.await.ok().and_then(Result::ok),
-            };
-            let Ok(outcome) = workbench.update(cx, |workbench, cx| {
-                started.retain(|(handle, id)| workbench.owns_pending_cell(&key, *handle, id));
-                if started.is_empty() { return Outcome::done(); }
-                let kernel = match picked {
-                    Some(Value::String(id)) => workbench.select_picked_kernel(&key, &id, cx),
-                    Some(Value::Bool(true)) => workbench.host.notebooks.kernels.resolve(&view_type, &key).cloned(),
-                    _ => None,
-                };
-                workbench.run_cells_on_kernel(&key, started, kernel, cx)
-            }) else { return };
+            if let Outcome::Pending(picked) = picked {
+                let _ = picked.await;
+            }
+            let Ok(outcome) = workbench.update(cx, |workbench, cx| workbench.run_cells_on_kernel(&key, started, cx)) else { return };
             let _ = sender.send(match outcome {
                 Outcome::Ready(result) => result,
                 Outcome::Pending(pending) => pending.await.unwrap_or(Ok(Value::Null)),
@@ -1048,18 +1010,18 @@ impl Workbench {
     }
 
     /// The rest of `executeNotebookCells` once the kernel is resolved; without one the executions complete.
-    fn run_cells_on_kernel(&mut self, key: &str, started: Vec<(u64, String)>, kernel: Option<Kernel>, cx: &mut Context<Self>) -> Outcome {
+    fn run_cells_on_kernel(&mut self, key: &str, started: Vec<u64>, cx: &mut Context<Self>) -> Outcome {
         let Some(model) = self.host.notebooks.model(key) else { return Outcome::done() };
         let (view_type, uri) = (model.view_type.clone(), model.uri.clone());
-        let Some(kernel) = kernel else {
-            for (handle, _) in started {
+        let Some(kernel) = self.host.notebooks.kernels.resolve(&view_type, key).cloned() else {
+            for handle in started {
                 self.complete_cell_execution(key, handle, &json!({}), cx);
             }
             return Outcome::done();
         };
         self.add_most_recent_kernel(&view_type, &kernel.id);
         let mut valid = Vec::new();
-        for (handle, id) in started {
+        for handle in started {
             let model = self.host.notebooks.model(key).expect("an open notebook");
             let language = model.index_of_handle(handle).map(|index| model.cells[index].language.clone()).unwrap_or_default();
             let supported = match kernel.supported_languages.is_empty() {
@@ -1067,7 +1029,7 @@ impl Workbench {
                 false => kernel.supported_languages.contains(&language),
             };
             match supported {
-                true => valid.push((handle, id)),
+                true => valid.push(handle),
                 false => self.complete_cell_execution(key, handle, &json!({}), cx),
             }
         }
@@ -1078,15 +1040,15 @@ impl Workbench {
         for association in &associations {
             self.host.send("ExtHostNotebookKernels", "$acceptNotebookAssociation", association_args(association));
         }
-        let executed = self.host.call("ExtHostNotebookKernels", "$executeCells", vec![json!(kernel.handle), uri, json!(valid.iter().map(|(h, _)| h).collect::<Vec<_>>())]);
+        let executed = self.host.call("ExtHostNotebookKernels", "$executeCells", vec![json!(kernel.handle), uri, json!(valid)]);
         let key = key.to_owned();
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let result = executed.await.unwrap_or(Ok(Value::Null));
             // Executions the kernel never confirmed are completed.
             let _ = workbench.update(cx, |workbench, cx| {
-                for (handle, id) in valid {
-                    if workbench.owns_pending_cell(&key, handle, &id) {
+                for handle in valid {
+                    if workbench.host.notebooks.kernels.state(&key, handle) == Some(ExecutionState::Unconfirmed) {
                         workbench.complete_cell_execution(&key, handle, &json!({}), cx);
                     }
                 }
@@ -1097,18 +1059,11 @@ impl Workbench {
         Outcome::Pending(receiver)
     }
 
-    // Handles are local to a model and are reused after reopening the same URI.
-    fn owns_pending_cell(&self, key: &str, handle: u64, id: &str) -> bool {
-        self.host.notebooks.kernels.state(key, handle) == Some(ExecutionState::Unconfirmed) &&
-            self.host.notebooks.model(key).and_then(|model| model.index_of_handle(handle).map(|i| &model.cells[i])).is_some_and(|cell| cell.internal_metadata["executionId"] == id)
-    }
-
     /// `CellExecution.initialize`.
-    fn initialize_cell_execution(&mut self, key: &str, handle: u64, cx: &mut Context<Self>) -> String {
+    fn initialize_cell_execution(&mut self, key: &str, handle: u64, cx: &mut Context<Self>) {
         let execution_id = exthost::main_thread_storage::generate_uuid();
         let internal = json!({ "executionId": execution_id, "runStartTime": null, "runEndTime": null, "lastRunSuccess": null, "executionOrder": null, "renderDuration": null });
         let _ = self.apply_notebook_edits(key, &[json!({ "editType": 9, "handle": handle, "internalMetadata": internal })], cx);
-        execution_id
     }
 
     /// `CellExecution.complete`, then the execution is gone.
@@ -1123,19 +1078,12 @@ impl Workbench {
     }
 
     /// `onWillAddRemoveCells`: running cells about to be removed are cancelled through their notebook's kernel.
-    fn cancel_removed_executions(&mut self, key: &str, view_type: &str, uri: &Value, removed: &[notebook::Cell]) {
-        if removed.is_empty() { return; }
-        let kernels = &mut self.host.notebooks.kernels;
-        let mut running = Vec::new();
-        for cell in removed {
-            if let Some(state) = kernels.state(key, cell.handle) {
-                running.push(cell.handle);
-                if state == ExecutionState::Unconfirmed { kernels.finish_cell(key, cell.handle); }
-            }
-        }
-        if let Some(handle) = kernels.resolve(view_type, key).filter(|_| !running.is_empty()).map(|k| k.handle) {
-            drop(self.host.call("ExtHostNotebookKernels", "$cancelCells", vec![json!(handle), uri.clone(), json!(running)]));
-        }
+    fn cancel_removed_executions(&mut self, key: &str, view_type: &str, uri: &Value, removed: &[u64]) {
+        let kernels = &self.host.notebooks.kernels;
+        let running: Vec<u64> = removed.iter().copied().filter(|handle| kernels.state(key, *handle).is_some()).collect();
+        let Some(kernel) = kernels.resolve(view_type, key).filter(|_| !running.is_empty()) else { return };
+        let kernel = kernel.handle;
+        drop(self.host.call("ExtHostNotebookKernels", "$cancelCells", vec![json!(kernel), uri.clone(), json!(running)]));
     }
 
     fn handle_kernel_request(&mut self, method: &str, args: &[Value], cx: &mut Context<Self>) -> Outcome {

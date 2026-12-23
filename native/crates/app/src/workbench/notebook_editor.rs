@@ -116,7 +116,7 @@ pub struct NotebookViews {
     cell_line_numbers: HashMap<String, bool>,
     /// notebookKernelServiceImpl.ts `getRunningSourceActions`: the label of the kernel source action running, by
     /// notebook.
-    pub(super) running_sources: HashMap<String, Rc<super::kernel_picker::RunningSource>>,
+    pub(super) running_sources: HashMap<String, String>,
     heading_levels: std::cell::RefCell<HashMap<u32, (u32, Option<u8>)>>,
     base_context: std::cell::RefCell<Option<crate::contextkey::KeyContext>>,
 }
@@ -293,7 +293,7 @@ impl Drop for BackLayer {
 #[derive(Clone, Copy)]
 pub(super) enum CellReveal {
     InView,
-    FirstLineInView,
+    FirstLine,
     Center,
     CenterIfOutside,
     Top,
@@ -677,18 +677,9 @@ impl Workbench {
     pub(super) fn focus_notebook_cell(&mut self, tab: u32, handle: u64, editor: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(notebook_editor) = self.host.notebooks.editors.iter_mut().find(|notebook_editor| notebook_editor.tab_model_id == tab) else { return };
         notebook_editor.input_focused = false;
-        let Some(model) = self.host.notebooks.models.iter().find(|model| model.uri_string() == notebook_editor.notebook) else { return };
-        let Some(index) = model.index_of_handle(handle) else { return };
+        let Some(index) = self.host.notebooks.models.iter().find(|model| model.uri_string() == notebook_editor.notebook).and_then(|model| model.index_of_handle(handle)) else { return };
         notebook_editor.focus = index;
         notebook_editor.selections = vec![(index, index + 1)];
-        if self.notebook_views.views.get(&tab).is_some_and(|view| !view.collapsed.is_empty()) {
-            // foldingModel.ts opens only the ancestors hiding the selection, not the selected header itself.
-            let ranges = self.notebook_folding_ranges(model);
-            let view = self.notebook_views.views.entry(tab).or_default();
-            for &(start, _) in ranges.iter().filter(|&&(start, end)| start < index && index <= end) {
-                view.collapsed.remove(&model.cells[start].handle);
-            }
-        }
         self.editors_changed(cx);
         match editor {
             true => window.focus(&self.editor_focus, cx),
@@ -990,10 +981,10 @@ impl Workbench {
         let repl = self.host.notebooks.interactives.iter().any(|interactive| interactive.repl && interactive.notebook == model.uri_string());
         let cells = &model.cells[..model.cells.len() - usize::from(repl)];
         // foldingModel.ts: the header cells with a section; those collapsed hide the rest of their section.
-        let ranges = if repl { &[][..] } else { model.folding_ranges.get_or_init(|| self.notebook_folding_ranges_with(model, &editors)).as_slice() };
+        let ranges = if repl { Vec::new() } else { self.notebook_folding_ranges_with(model, &editors) };
         let collapsed = |handle: u64| view.is_some_and(|view| view.collapsed.contains(&handle));
         let mut hidden = HashSet::new();
-        for (start, end) in ranges {
+        for (start, end) in &ranges {
             if collapsed(model.cells[*start].handle) && !hidden.contains(start) {
                 hidden.extend(start + 1..=*end);
             }
@@ -1100,18 +1091,18 @@ impl Workbench {
         let Some(model) = self.host.notebooks.editor(tab).and_then(|editor| self.host.notebooks.model(&editor.notebook)) else { return };
         let rows = self.notebook_rows(tab, model);
         let (Some(first), Some(last)) = (rows.get(start), rows.get(end.max(start + 1) - 1)) else { return };
-        let reveal_height = match reveal {
-            // notebookCellList.ts reveals through the first line's baseline, not the cell's full height.
-            CellReveal::FirstLineInView => (layout::CELL_TOP_MARGIN + layout::EDITOR_TOP_PADDING + self.notebook_line_height()).min(last.layout.height),
-            _ => last.layout.height,
+        let top = first.layout.top;
+        let bottom = match reveal {
+            CellReveal::FirstLine => top + layout::CELL_TOP_MARGIN + layout::EDITOR_TOP_PADDING + self.notebook_line_height(),
+            _ => last.layout.top + last.layout.height,
         };
-        let (top, bottom) = (first.layout.top, last.layout.top + reveal_height);
         let view = self.notebook_views.views.entry(tab).or_default();
         let height = f32::from(view.bounds.get().size.height);
         let center = |top: f32, bottom: f32| (top + bottom) / 2. - height / 2.;
         let scroll_top = match reveal {
-            CellReveal::InView | CellReveal::FirstLineInView if top < view.scroll_top || bottom - top > height => top,
-            CellReveal::InView | CellReveal::FirstLineInView => view.scroll_top.max(bottom - height),
+            CellReveal::InView | CellReveal::FirstLine if top < view.scroll_top || bottom - top > height => top,
+            CellReveal::InView | CellReveal::FirstLine if bottom > view.scroll_top + height => bottom - height,
+            CellReveal::InView | CellReveal::FirstLine => view.scroll_top,
             CellReveal::Center => center(top, first.layout.top + first.layout.height),
             CellReveal::CenterIfOutside if top < view.scroll_top || top > view.scroll_top + height => center(top, first.layout.top + first.layout.height),
             CellReveal::CenterIfOutside => view.scroll_top,
@@ -1307,7 +1298,7 @@ impl Workbench {
         // kernel, else the only one.
         let kernel = self.host.notebooks.kernels.resolve(&model.view_type, &model.uri_string()).map(|kernel| kernel.label.clone());
         let (kernel_icon, kernel_label) = match self.notebook_views.running_sources.get(&model.uri_string()) {
-            Some(action) => ("sync~spin", action.title.clone()),
+            Some(action) => ("sync~spin", action.clone()),
             None => ("server-environment", kernel.unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/contrib/notebook/browser/viewParts/notebookKernelQuickPickStrategy#select"), "Select Kernel").into_owned())),
         };
         let toolbar = div().h(px(TOOLBAR_HEIGHT)).flex_none().px(px(8.)).flex().items_center().gap(px(4.)).text_size(px(13.)).text_color(foreground);

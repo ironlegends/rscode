@@ -90,7 +90,7 @@ impl Workbench {
     pub(super) fn set_notebook_fold(&mut self, tab: u32, index: usize, collapse: bool, up: bool, levels: usize) {
         let Some(editor) = self.host.notebooks.editor(tab) else { return };
         let Some(model) = self.host.notebooks.model(&editor.notebook) else { return };
-        let headers: Vec<_> = outline::fold_ranges(self.notebook_folding_ranges(model), index, up, levels).iter().map(|(start, _)| model.cells[*start].handle).collect();
+        let headers: Vec<_> = outline::fold_ranges(&self.notebook_folding_ranges(model), index, up, levels).iter().map(|(start, _)| model.cells[*start].handle).collect();
         let view = self.notebook_views.views.entry(tab).or_default();
         for header in headers {
             match collapse {

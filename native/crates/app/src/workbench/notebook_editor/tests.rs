@@ -17,14 +17,6 @@ fn notebook_workbench(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut
     (workbench, cx)
 }
 
-fn show_test_notebook(w: &mut Workbench, uri: serde_json::Value, cells: &serde_json::Value, window: &mut gpui::Window, cx: &mut gpui::Context<Workbench>) {
-    let key = crate::notebook::uri_string(&uri);
-    w.host.notebooks.held.push(key.clone());
-    w.add_notebook(uri, "jupyter-notebook", &json!({ "cells": cells, "metadata": {} }), false, cx);
-    w.show_notebook(&key, &json!({}), window, cx).unwrap();
-    w.host.notebooks.held.clear();
-}
-
 /// An untitled notebook of `cells` shown in its editor, as `vscode.openNotebookDocument` and `showNotebookDocument`.
 fn workbench_with_cells(cells: serde_json::Value, cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext, std::sync::mpsc::Receiver<crate::host_sync::HostMessage>) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
@@ -40,9 +32,15 @@ fn workbench_with_cells(cells: serde_json::Value, cx: &mut TestAppContext) -> (g
     let (sender, receiver) = std::sync::mpsc::channel();
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), Arc::new(Mutex::new(settings)), HostSync::new(sender), cx));
     let uri = json!({ "scheme": "untitled", "authority": "", "path": "Untitled-1.ipynb", "query": "", "fragment": "" });
+    let data = json!({ "cells": cells, "metadata": {} });
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), dir.join("User/keybindings.json"));
-        show_test_notebook(workbench, uri, &cells, window, cx);
+        let key = crate::notebook::uri_string(&uri);
+        // As `open_notebook` holds a model until its editor shows it.
+        workbench.host.notebooks.held.push(key.clone());
+        workbench.add_notebook(uri.clone(), "jupyter-notebook", &data, false, cx);
+        workbench.show_notebook(&key, &json!({}), window, cx).unwrap();
+        workbench.host.notebooks.held.clear();
     });
     cx.run_until_parked();
     (workbench, cx, receiver)
@@ -87,99 +85,6 @@ fn sources(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> V
     })
 }
 
-#[gpui::test]
-fn notebook_execution_shortcuts_advance_or_insert_and_only_execute_code(cx: &mut TestAppContext) {
-    let tall = "x\n".repeat(150);
-    let (workbench, cx, host) = workbench_with_cells(json!([
-        { "cellKind": 1, "language": "markdown", "source": "# note", "outputs": [] },
-        { "cellKind": 2, "language": "python", "source": tall, "outputs": [] },
-        { "cellKind": 1, "language": "markdown", "source": "tail", "outputs": [] },
-    ]), cx);
-    let (markup, code) = workbench.update_in(cx, |w, window, cx| {
-        let kernel = json!({"id": "qa/run", "notebookType": "jupyter-notebook", "label": "QA",
-            "supportedLanguages": ["python"], "extensionLocation": {"scheme": "file", "path": "/ext"}});
-        drop(w.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(3), kernel], window, cx));
-        w.update_setting("notebook.scrolling.revealNextCellOnExecute", json!("firstLine"));
-        let cells = &w.host.notebooks.models[0].cells;
-        (cells[0].handle, cells[1].handle)
-    });
-    let alt = "notebook.cell.executeAndInsertBelow";
-    let registration = |method: &str, cx: &mut VisualTestContext| workbench.update_in(cx, |w, window, cx| {
-        let req = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadCommands", method: method.into(), args: vec![json!(alt)] };
-        drop(w.handle_host_request(req, window, cx));
-    });
-    workbench.update_in(cx, |w, window, cx| {
-        w.host.installed_extensions_registered = true;
-        w.set_user_keybindings(vec![crate::keybindings::Item::new(crate::keybindings::parse_keybinding("f4"), "notebook.cell.executeAndSelectBelow", Some(json!({})), None, false)]);
-        w.focus_notebook_cell(w.active_notebook_editor().unwrap().tab_model_id, markup, false, window, cx);
-    });
-    for (id, key, target, focus) in [("notebook.cell.executeAndSelectBelow", "f4", code, 1), (alt, "alt-enter", markup, 0)] {
-        let event = format!("onCommand:{id}");
-        workbench.update(cx, |w, _| w.host.activation_events.insert(event.clone()));
-        cx.simulate_keystrokes(key);
-        let activation = host.try_iter().find(|msg| msg.method == "$activateByEvent" && msg.args[0] == event).expect("key requested activation");
-        workbench.update_in(cx, |w, window, cx| w.focus_notebook_cell(w.active_notebook_editor().unwrap().tab_model_id, target, false, window, cx));
-        if id == alt { registration("$registerCommand", cx); }
-        activation.reply.unwrap().send(Ok(json!(null))).unwrap();
-        cx.run_until_parked();
-        let forwarded: Vec<_> = host.try_iter().filter(|msg| msg.method == "$executeContributedCommand").map(|msg| msg.args).collect();
-        assert_eq!(forwarded, (id == alt).then(|| vec![json!(id)]).into_iter().collect::<Vec<_>>());
-        assert_eq!(workbench.read_with(cx, |w, _| w.active_notebook_editor().unwrap().focus), focus);
-    }
-    registration("$unregisterCommand", cx);
-    assert_eq!(sources(&workbench, cx).len(), 3);
-    run(&workbench, "notebook.fold", cx);
-    assert!(workbench.read_with(cx, |w, _| w.notebook_views.views[&w.active_notebook_editor().unwrap().tab_model_id].collapsed.contains(&markup)));
-    run(&workbench, "notebook.cell.edit", cx);
-    cx.simulate_keystrokes("shift-enter");
-    cx.run_until_parked();
-    workbench.update_in(cx, |w, window, _| {
-        let editor = w.active_notebook_editor().unwrap();
-        assert_eq!(editor.focus, 1, "Shift+Enter selects the already present next cell");
-        assert!(!w.notebook_views.views[&editor.tab_model_id].collapsed.contains(&markup), "the selected cell is visible");
-        assert!(!w.notebook_views.views[&editor.tab_model_id].editing.contains(&markup));
-        assert!(w.notebook_views.list_focus.is_focused(window));
-        assert_eq!(w.notebook_views.views[&editor.tab_model_id].scroll_top, 0., "firstLine keeps the already visible line in place");
-    });
-    assert_eq!(sources(&workbench, cx), ["# note", tall.as_str(), "tail"]);
-    assert!(!host.try_iter().any(|msg| msg.method == "$executeCells"), "Markdown was never sent to the kernel");
-
-    workbench.update_in(cx, |w, window, cx| {
-        w.update_setting("notebook.scrolling.revealNextCellOnExecute", json!("fullCell"));
-        let tab = w.active_notebook_editor().unwrap().tab_model_id;
-        w.focus_notebook_cell(tab, markup, false, window, cx);
-        // NotebookCellAction ignores public multi-cell arguments; an unknown URI must not divert execution.
-        drop(w.execute_command("notebook.cell.executeAndSelectBelow", vec![json!({"start": 1, "end": 2}), json!({"scheme": "untitled", "path": "other.ipynb"})], window, cx));
-    });
-    cx.run_until_parked();
-    assert!(workbench.read_with(cx, |w, _| w.notebook_views.views[&w.active_notebook_editor().unwrap().tab_model_id].scroll_top > 0.),
-        "fullCell scrolls to the tall cell");
-    cx.simulate_keystrokes("alt-enter");
-    cx.run_until_parked();
-    assert_eq!(sources(&workbench, cx), ["# note", tall.as_str(), "", "tail"]);
-    workbench.update_in(cx, |w, window, _| {
-        assert_eq!(w.active_notebook_editor().unwrap().focus, 2);
-        assert!(w.notebook_views.list_focus.is_focused(window), "Alt+Enter preserves container focus");
-    });
-    let execution = host.try_iter().find(|msg| msg.method == "$executeCells").expect("the original code cell executes");
-    assert_eq!(execution.args[2], json!([code]));
-
-    run(&workbench, "notebook.focusBottom", cx);
-    cx.simulate_keystrokes("alt-enter");
-    cx.run_until_parked();
-    assert_eq!(sources(&workbench, cx).len(), 5);
-    run(&workbench, "undo", cx);
-    assert_eq!(sources(&workbench, cx), ["# note", tall.as_str(), "", "tail"]);
-    workbench.update_in(cx, |w, window, cx| {
-        let editor = w.active_notebook_editor().unwrap();
-        assert_eq!((editor.focus, editor.selections.as_slice()), (3, &[(3, 4)][..]), "Undo restores a valid final cell");
-        w.focus_notebook_cell(editor.tab_model_id, code, false, window, cx);
-        w.host.notebooks.kernels.update(3, &json!({"supportedLanguages": ["julia"]}));
-        drop(w.execute_command("notebook.cell.executeAndInsertBelow", Vec::new(), window, cx));
-        assert_eq!(w.host.notebooks.models[0].cells[2].language, "julia", "a kernel that no longer supports the source language supplies the new cell language");
-    });
-}
-
 /// notebook.contribution.ts: with `notebook.undoRedoPerCell` off a cell's text edits go on the notebook's stack, so
 /// undo in a cell editor takes cell edits and text edits in the order they happened.
 #[gpui::test]
@@ -194,17 +99,8 @@ fn without_undo_redo_per_cell_undo_takes_cell_edits_and_cell_text_edits_in_order
     assert_eq!(sources(&workbench, cx), ["1x"]);
     run(&workbench, "notebook.cell.insertCodeCellBelow", cx);
     assert_eq!(sources(&workbench, cx), ["1x", ""]);
-    workbench.update(cx, |w, _| {
-        let editor = w.host.notebooks.editors.first_mut().unwrap();
-        editor.focus = 0;
-        editor.selections = vec![(0, 2), (1, 2)];
-    });
     run(&workbench, "undo", cx);
     assert_eq!(sources(&workbench, cx), ["1x"]);
-    workbench.read_with(cx, |w, _| {
-        let editor = w.active_notebook_editor().unwrap();
-        assert_eq!((editor.focus, editor.selections.as_slice()), (0, &[(0, 1)][..]));
-    });
     run(&workbench, "undo", cx);
     assert_eq!(sources(&workbench, cx), ["x"]);
     run(&workbench, "redo", cx);
@@ -928,83 +824,40 @@ fn renderer_messages_wait_for_the_renderer_activation(cx: &mut TestAppContext) {
 /// notebook (`MarshalledId.NotebookActionContext`) and the kernel status shows it until it ends.
 #[gpui::test]
 fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
-    let cell = json!({ "cellKind": 2, "language": "python", "source": "a", "outputs": [], "metadata": {} });
-    let cells = json!([cell, cell]);
-    let (workbench, cx, host) = workbench_with_cells(cells.clone(), cx);
-    let kernel = |id: &str| json!({ "id": id, "notebookType": "jupyter-notebook", "supportedLanguages": ["python"] });
+    let (workbench, cx, _) = workbench_with_cells(json!([{ "cellKind": 2, "language": "python", "source": "a", "outputs": [], "metadata": {} }]), cx);
     let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let (sender, receiver) = futures::channel::oneshot::channel();
-    let (stale, old) = futures::channel::oneshot::channel();
-    let receivers = std::cell::RefCell::new([old, receiver].into_iter());
+    let receiver = std::cell::RefCell::new(Some(receiver));
     workbench.update(cx, |workbench, _| {
-        let notebooks = &mut workbench.host.notebooks;
-        notebooks.kernels.add(1, &kernel("pub/old"));
-        notebooks.kernels.select(Some("pub/old"), "jupyter-notebook", &notebooks.models[0].uri);
-        notebooks.kernels.remove(1); // Its historical binding outlives the registration.
         let description = json!({
             "enabledApiProposals": ["notebookKernelSource"],
-            "contributes": { "commands": [{ "command": "pub.connect", "title": "Connect to a Server" }, { "command": "pub.second", "title": "Second source" }], "menus": { "notebook/kernelSource": [{ "command": "pub.connect", "when": "notebookType == 'jupyter-notebook'" }, { "command": "pub.second" }] } }
+            "contributes": { "commands": [{ "command": "pub.connect", "title": "Connect to a Server" }], "menus": { "notebook/kernelSource": [{ "command": "pub.connect", "when": "notebookType == 'jupyter-notebook'" }] } }
         });
         workbench.menus.extend(crate::menus::extension_menus(&[exthost::scan::ScannedExtension { id: "pub.source".into(), location: "/ext".into(), description: description.into() }]));
         let ran = ran.clone();
         workbench.commands.register("pub.connect", move |_, args, _, _| {
             ran.borrow_mut().push(args);
-            crate::commands::Outcome::Pending(receivers.borrow_mut().next().unwrap())
+            crate::commands::Outcome::Pending(receiver.borrow_mut().take().unwrap())
         });
     });
     let context = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window));
-    assert_eq!(context["notebookKernelSourceCount"], json!(2));
-    run(&workbench, "notebook.cell.executeAndSelectBelow", cx);
+    assert_eq!(context["notebookKernelSourceCount"], json!(1));
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_notebook.selectKernel", Vec::new(), window, cx)));
+    cx.run_until_parked();
     let rows = workbench.read_with(cx, |workbench, _| {
         let input = workbench.quick_inputs.current().unwrap();
         input.order.iter().map(|row| input.rows[*row].item.label.clone()).collect::<Vec<_>>()
     });
-    assert_eq!(rows, ["Connect to a Server", "Second source"]);
+    assert_eq!(rows, ["Connect to a Server"]);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     let uri = workbench.read_with(cx, |workbench, _| workbench.host.notebooks.models[0].uri.clone());
-    workbench.update_in(cx, |w, window, cx| {
-        let key = crate::notebook::uri_string(&uri);
-        w.apply_notebook_edits(&key, &[json!({ "editType": 1, "index": 0, "count": 1, "cells": [] })], cx).unwrap();
-        assert!(w.host.notebooks.kernels.state(&key, 0).is_none(), "a removed cell cannot remain pending");
-        w.host.notebooks.models[0].dirty = false;
-        w.editors.close(0);
-        w.editors_changed(cx);
-        assert!(w.host.notebooks.model(&key).is_none());
-        show_test_notebook(w, uri.clone(), &cells, window, cx);
-    });
-    run(&workbench, "notebook.cell.executeAndSelectBelow", cx);
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    stale.send(Ok(json!(null))).unwrap();
-    cx.run_until_parked();
-    run(&workbench, "notebook.cell.execute", cx); // another cell waits on the new instance's action
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    assert_eq!(*ran.borrow(), vec![vec![json!({ "uri": uri, "$mid": 14 })]; 2]);
-    let running = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notebook_views.running_sources.values().map(|source| source.title.clone()).collect::<Vec<_>>());
+    assert_eq!(*ran.borrow(), [vec![json!({ "uri": uri, "$mid": 14 })]]);
+    let running = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notebook_views.running_sources.values().cloned().collect::<Vec<_>>());
     assert_eq!(running(cx), ["Connect to a Server"]);
-    // Insert a third cell only now, keeping the original reopened editor's focus at zero.
-    workbench.update_in(cx, |w, window, cx| {
-        let key = crate::notebook::uri_string(&uri);
-        w.apply_notebook_edits(&key, &[json!({ "editType": 1, "index": 2, "count": 0, "cells": [cell] })], cx).unwrap();
-        drop(w.execute_notebook_cells(&key, vec![2], window, cx));
-        assert!(w.host.notebooks.kernels.state(&key, 2).is_some());
-        w.host.notebooks.kernels.add(2, &kernel("pub/new"));
-        let input = w.quick_inputs.current_mut().expect("third cell prompts for a source");
-        let handle = input.rows.iter().find(|row| row.item.label == "Second source").unwrap().item.handle;
-        input.set_active_items(&[handle]);
-        w.flush_quick_input_events(window, cx);
-    });
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    assert!(workbench.read_with(cx, |w, _| w.host.notebooks.kernels.state(&crate::notebook::uri_string(&uri), 2).is_none()));
     sender.send(Ok(json!(null))).unwrap();
     cx.run_until_parked();
     assert_eq!(running(cx), Vec::<String>::new());
-    let mut calls: Vec<_> = host.try_iter().filter(|m| m.method == "$executeCells").map(|m| { assert_eq!(&m.args[..2], &[json!(2), uri.clone()]); m.args[2][0].as_u64().unwrap() }).collect();
-    calls.sort_unstable();
-    assert_eq!(calls, [0, 1]);
 }
 
 /// notebookKernelQuickPickStrategy.ts `KernelPickerMRUStrategy`: with no kernel the sources picker recommends
@@ -1016,7 +869,7 @@ fn the_kernel_picker_recommends_groups_and_remembers_kernels(cx: &mut TestAppCon
         { "cellKind": 2, "language": "python", "source": "a", "outputs": [], "metadata": {} },
         { "cellKind": 2, "language": "python", "source": "b", "outputs": [], "metadata": {} },
     ]);
-    let (workbench, cx, host) = workbench_with_cells(cells.clone(), cx);
+    let (workbench, cx, _) = workbench_with_cells(cells, cx);
     let rows = |cx: &mut VisualTestContext| {
         workbench.read_with(cx, |workbench, _| {
             let input = workbench.quick_inputs.current().unwrap();
@@ -1035,82 +888,36 @@ fn the_kernel_picker_recommends_groups_and_remembers_kernels(cx: &mut TestAppCon
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
     };
-    run(&workbench, "_notebook.selectKernel", cx);
+    let select_kernel = |cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_notebook.selectKernel", Vec::new(), window, cx)));
+        cx.run_until_parked();
+    };
+
+    select_kernel(cx);
     let recommended = ["$(lightbulb) Install/Enable suggested extensions Python + Jupyter", "Browse marketplace for kernel extensions "];
     assert_eq!(rows(cx), ("Select Kernel".to_owned(), recommended.map(str::to_owned).to_vec()));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    let add = |handle: u64, id: &str, label: &str, cx: &mut VisualTestContext| {
-        workbench.update_in(cx, |workbench, window, cx| {
-            let kernel = json!({ "id": format!("pub.ext/{id}"), "extensionId": { "value": "pub.ext" }, "notebookType": "jupyter-notebook", "label": label, "supportedLanguages": ["python"], "extensionLocation": { "scheme": "file", "path": "/ext" }, "preloads": [] });
+    workbench.update_in(cx, |workbench, window, cx| {
+        for (handle, id, label) in [(1, "a", "A"), (2, "b", "B")] {
+            let kernel = json!({ "id": format!("pub.ext/{id}"), "extensionId": { "value": "pub.ext" }, "notebookType": "jupyter-notebook", "label": label, "extensionLocation": { "scheme": "file", "path": "/ext" }, "preloads": [] });
             workbench.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(handle), kernel], window, cx);
-        });
-    };
-    add(1, "a", "A", cx);
-    for case in ["removed kernel", "reopened notebook", "live"] {
-        add(2, if case == "reopened notebook" { "old" } else { "b" }, "B", cx);
-        run(&workbench, if case == "live" { "notebook.cell.executeAndSelectBelow" } else { "notebook.cell.execute" }, cx);
-        assert_eq!(rows(cx), ("Select Kernel".to_owned(), vec!["pub.ext ".to_owned()]));
-        pick("pub.ext", cx);
-        assert_eq!(rows(cx), ("Select Kernel from pub.ext".to_owned(), vec!["A ".to_owned(), "B ".to_owned()]));
-        assert!(!host.try_iter().any(|msg| msg.method == "$executeCells"));
-        let mut replacement = None;
-        if case == "removed kernel" {
-            workbench.update_in(cx, |w, window, cx| drop(w.handle_notebook_request("MainThreadNotebookKernels", "$removeKernel", &[json!(2)], window, cx)));
-        } else if case == "reopened notebook" {
-            workbench.update_in(cx, |w, window, cx| {
-                let model = &mut w.host.notebooks.models[0];
-                let (uri, key) = (model.uri.clone(), model.uri_string());
-                model.dirty = false;
-                w.editors.close(0);
-                w.editors_changed(cx);
-                assert!(w.host.notebooks.model(&key).is_none());
-                show_test_notebook(w, uri, &cells, window, cx);
-                let uri = w.host.notebooks.model(&key).unwrap().uri.clone();
-                w.host.notebooks.kernels.select(Some("pub.ext/a"), "jupyter-notebook", &uri);
-                drop(w.execute_notebook_cells(&key, vec![0], window, cx));
-            });
-            replacement = Some(host.try_iter().find(|m| m.method == "$executeCells" && m.args[0] == 1).expect("new model owns its own run"));
         }
-        pick("B", cx);
-        let calls: Vec<_> = host.try_iter().filter(|msg| msg.method == "$executeCells").map(|msg| (msg.args[0].clone(), msg.args[2].clone())).collect();
-        assert_eq!(calls, (case == "live").then(|| (json!(2), json!([0]))).into_iter().collect::<Vec<_>>());
-        if let Some(call) = replacement {
-            assert!(workbench.read_with(cx, |w, _| w.host.notebooks.kernels.state(&w.host.notebooks.models[0].uri_string(), 0).is_some()));
-            call.reply.unwrap().send(Ok(json!(null))).unwrap();
-            cx.run_until_parked();
-            workbench.update_in(cx, |w, window, cx| {
-                let model = &w.host.notebooks.models[0];
-                let (key, uri) = (model.uri_string(), model.uri.clone());
-                assert_eq!(w.host.notebooks.kernels.matching("jupyter-notebook", &key).1.unwrap().id, "pub.ext/a");
-                w.host.notebooks.kernels.select(None, "jupyter-notebook", &uri);
-                drop(w.execute_command("notebook.clearNotebookKernelsMRUCache", vec![], window, cx));
-                drop(w.handle_notebook_request("MainThreadNotebookKernels", "$removeKernel", &[json!(2)], window, cx));
-            });
-        }
-    }
+    });
+    select_kernel(cx);
+    assert_eq!(rows(cx), ("Select Kernel".to_owned(), vec!["pub.ext ".to_owned()]));
+    pick("pub.ext", cx);
+    assert_eq!(rows(cx), ("Select Kernel from pub.ext".to_owned(), vec!["A ".to_owned(), "B ".to_owned()]));
+    pick("B", cx);
     let bound = workbench.read_with(cx, |workbench, _| {
         let model = &workbench.host.notebooks.models[0];
         workbench.host.notebooks.kernels.matching(&model.view_type, &model.uri_string()).1.map(|kernel| kernel.id.clone())
     });
     assert_eq!(bound.as_deref(), Some("pub.ext/b"));
 
-    run(&workbench, "_notebook.selectKernel", cx);
+    select_kernel(cx);
     assert_eq!(rows(cx), (String::new(), vec!["B Currently Selected".to_owned(), "----Select Another Kernel... ".to_owned()]));
-    // A choice queued for the first notebook cannot reopen a subpicker for the second.
-    workbench.update_in(cx, |w, window, cx| {
-        let input = w.quick_inputs.find_mut(|owner| matches!(owner, crate::main_thread_quick_open::Owner::Choose(_))).unwrap();
-        let another = input.rows.iter().find(|r| r.item.label == "Select Another Kernel...").unwrap().item.handle;
-        input.set_active_items(&[another]);
-        input.accept_from_ui();
-        w.flush_quick_input_events(window, cx);
-        let mut uri = w.host.notebooks.models[0].uri.clone();
-        uri["path"] = json!("Untitled-2.ipynb");
-        show_test_notebook(w, uri, &cells, window, cx);
-    });
-    cx.run_until_parked();
-    assert!(workbench.read_with(cx, |w, _| w.quick_inputs.current().is_none()));
 }
 
 /// editActions.ts `ChangeCellLanguageAction`: the status bar's language item opens the picker (Auto Detect, then
@@ -1291,6 +1098,52 @@ fn run_on_cell(workbench: &gpui::Entity<Workbench>, id: &str, index: usize, cx: 
     let args = vec![json!({ "start": index, "end": index + 1, "ui": true })];
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(id, args, window, cx)));
     cx.run_until_parked();
+}
+
+/// executeActions.ts: both keys run the original selection, not the destination; focus belongs to one editor.
+#[gpui::test]
+fn execute_shortcuts_advance_or_insert_without_running_the_destination(cx: &mut TestAppContext) {
+    let cells = json!([
+        { "cellKind": 2, "language": "python", "source": "first", "outputs": [], "metadata": {} },
+        { "cellKind": 1, "language": "markdown", "source": "# Section", "outputs": [], "metadata": {} },
+        { "cellKind": 2, "language": "python", "source": "last", "outputs": [], "metadata": {} },
+    ]);
+    let (workbench, cx, messages) = workbench_with_cells(cells, cx);
+    let (other, first, heading, last) = workbench.update_in(cx, |w, window, cx| {
+        let kernel = json!({ "id": "pub.test/py", "extensionId": { "value": "pub.test" }, "notebookType": "jupyter-notebook",
+            "label": "Python", "extensionLocation": { "scheme": "file", "path": "/ext" }, "supportedLanguages": ["python"] });
+        w.handle_notebook_request("MainThreadNotebookKernels", "$addKernel", &[json!(1), kernel], window, cx);
+        let cells = &w.host.notebooks.models[0].cells;
+        (w.active_notebook_editor().unwrap().tab_model_id, cells[0].handle, cells[1].handle, cells[2].handle)
+    });
+    run(&workbench, "workbench.action.splitEditor", cx);
+    focus_cell_list(&workbench, cx);
+    let tab = workbench.update(cx, |w, _| {
+        w.edit_markup_cell(heading);
+        w.active_notebook_editor().unwrap().tab_model_id
+    });
+    assert_ne!(other, tab);
+    cx.simulate_keystrokes("shift-enter");
+    cx.run_until_parked();
+    workbench.update(cx, |w, _| {
+        assert_eq!(w.host.notebooks.editor(tab).unwrap().focus, 1);
+        assert!(!w.notebook_views.views[&tab].editing.contains(&heading));
+    });
+    run(&workbench, "notebook.fold", cx);
+    cx.simulate_keystrokes("shift-enter");
+    cx.run_until_parked();
+    workbench.update(cx, |w, _| {
+        assert_eq!(w.host.notebooks.editor(tab).unwrap().focus, 2);
+        assert!(!w.notebook_views.views[&tab].collapsed.contains(&heading));
+    });
+    cx.simulate_keystrokes("alt-enter");
+    cx.run_until_parked();
+    assert_eq!(sources(&workbench, cx), ["first", "# Section", "last", ""]);
+    workbench.update(cx, |w, _| {
+        assert_eq!((w.host.notebooks.editor(other).unwrap().focus, w.host.notebooks.editor(tab).unwrap().focus), (0, 3));
+    });
+    let executed: Vec<_> = messages.try_iter().filter(|m| m.method == "$executeCells").map(|m| m.args[2].clone()).collect();
+    assert_eq!(executed, [json!([first]), json!([last])]);
 }
 
 /// codeCellRunToolbar.ts: `notebook.consolidatedRunButton` moves Execute Above Cells and Execute Cell and Below from

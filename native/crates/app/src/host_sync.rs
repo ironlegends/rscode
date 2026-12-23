@@ -343,9 +343,6 @@ impl HostSync {
     /// The text of `editor`, shown or a model without an editor, changed: the change, then the dirty state and tabs when it flipped, the tabs also for an untitled model.
     pub fn send_model_change(&mut self, group: &EditorGroup, editor: &OpenEditor, change: &ContentChanged) {
         if editor.document().too_large_for_syncing {
-            if editor.document().scheme == CELL_SCHEME {
-                self.send_cell_content_change(&editor.document().uri(), false);
-            }
             if editor.is_dirty() != change.was_dirty || editor.document().scheme == "untitled" {
                 self.send_tabs(group);
             }
@@ -378,7 +375,7 @@ impl HostSync {
         let dirty = editor.is_dirty();
         self.send("ExtHostDocuments", "$acceptModelChanged", vec![uri.clone(), event, json!(dirty)]);
         if document.scheme == CELL_SCHEME {
-            self.send_cell_content_change(&uri, true);
+            self.send_cell_content_change(&uri);
         }
         if dirty != change.was_dirty {
             self.send("ExtHostDocuments", "$acceptDirtyStateChanged", vec![uri, json!(dirty)]);
@@ -390,16 +387,10 @@ impl HostSync {
     }
 
     /// notebookTextModel.ts `_bindCellContentHandler`: a cell's text changed, so its notebook did.
-    fn send_cell_content_change(&mut self, cell_uri: &Value, sync: bool) {
+    fn send_cell_content_change(&mut self, cell_uri: &Value) {
         let Some((notebook, _)) = crate::notebook::parse_cell_uri(cell_uri) else { return };
         let Some(model) = self.notebooks.model_mut(&crate::notebook::uri_string(&notebook)) else { return };
         let Some(index) = model.index_of_cell(cell_uri) else { return };
-        if model.cells[index].kind == crate::notebook::MARKUP {
-            model.folding_ranges.take();
-        }
-        if !sync {
-            return;
-        }
         let was_dirty = model.dirty;
         let event = model.cell_content_changed(index);
         let uri = model.uri.clone();

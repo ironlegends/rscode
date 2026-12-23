@@ -73,7 +73,7 @@ const MISSING: &[&str] = &[
     "workbench.action.browser.resetZoom", "workbench.action.browser.showFind", "workbench.action.browser.showHistory",
     "workbench.action.browser.stopElementSelection", "workbench.action.browser.toggleDevTools",
     "workbench.action.browser.toggleFavorite", "workbench.action.browser.zoomIn", "workbench.action.browser.zoomOut",
-    // Notebook editor gaps: cell output focus, page moves and multi-cursor inside cells,
+    // Notebook editor gaps: cell output focus, page moves and multi-cursor inside cells, execute and insert,
     // format, diff actions (notebook contributions not ported).
     "noteMultiCursor.deleteLeft", "noteMultiCursor.deleteRight", "noteMultiCursor.exit",
     "notebook.addFindMatchToSelection", "notebook.cell.collapseCellInput", "notebook.cell.collapseCellOutput",
