@@ -191,6 +191,7 @@ impl Workbench {
                 }
                 let context = workbench.key_context(window);
                 workbench.show_context_menu_actions(actions.clone(), &context, bounds.get(), args.clone(), window, cx);
+                if let Some(menu) = &mut workbench.context_menu { menu.notebook_cell = Some((tab, handle)); }
             }));
         div().flex().items_center().rounded(px(5.)).hover(|item| item.bg(self.color("toolbar.hoverBackground"))).child(primary).child(chevron)
     }
@@ -245,6 +246,7 @@ impl Workbench {
                 let Some(row) = workbench.notebook_rows(tab, model).into_iter().find(|row| row.handle == handle) else { return };
                 let context = workbench.cell_toolbar_context(model, &row, window);
                 let actions = menu_group_actions(&workbench.menus, cell_toolbar_menus(&context).0, &context, |group| !is_inline(group));
+                if actions.is_empty() { return }
                 let args = vec![json!({ "start": row.index, "end": row.index + 1, "ui": true }), model.uri.clone()];
                 // The pointer leaves the preview for the menu, which lies over the webview upstream (`mouseLeaveMarkupCell`);
                 // here the hidden webview never reports it.
@@ -253,6 +255,7 @@ impl Workbench {
                     view.hovered = None;
                 }
                 workbench.show_context_menu_actions(actions, &context, bounds.get(), args, window, cx);
+                if let Some(menu) = &mut workbench.context_menu { menu.notebook_cell = Some((tab, handle)); }
             }))
     }
 

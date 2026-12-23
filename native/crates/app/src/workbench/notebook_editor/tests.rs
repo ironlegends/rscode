@@ -1142,8 +1142,54 @@ fn execute_shortcuts_advance_or_insert_without_running_the_destination(cx: &mut 
     workbench.update(cx, |w, _| {
         assert_eq!((w.host.notebooks.editor(other).unwrap().focus, w.host.notebooks.editor(tab).unwrap().focus), (0, 3));
     });
-    let executed: Vec<_> = messages.try_iter().filter(|m| m.method == "$executeCells").map(|m| m.args[2].clone()).collect();
+    let mut activation = None;
+    let executed: Vec<_> = messages.try_iter().filter_map(|mut m| {
+        if m.method == "$activateByEvent" && m.args[0] == "onCommand:notebook.cell.executeAndInsertBelow" { activation = m.reply.take(); }
+        (m.method == "$executeCells").then(|| m.args[2].clone())
+    }).collect();
     assert_eq!(executed, [json!([first]), json!([last])]);
+
+    run(&workbench, "undo", cx);
+    assert_eq!(sources(&workbench, cx), ["first", "# Section", "last"]);
+    workbench.update_in(cx, |w, window, cx| {
+        let editor = w.host.notebooks.editor(tab).unwrap();
+        assert_eq!((editor.focus, editor.selections.as_slice()), (2, &[(2, 3)][..]));
+        let entry = crate::menus::Entry::Command { id: Workbench::INSERT_BELOW.into(), precondition: None, toggled: None, alt: None };
+        w.menus.push(crate::menus::MenuItem { menu: crate::menus::MenuId::NotebookCellTitle, entry, title: "Run and Insert".into(), group: "test".into(), order: 0., when: None });
+        w.focus_notebook_cell(tab, heading, false, window, cx);
+    });
+    cx.run_until_parked();
+    let more = Box::leak(format!("notebook-cell-toolbar-more-{heading}").into_boxed_str());
+    let center = cx.debug_bounds(more).unwrap().center();
+    cx.simulate_click(center, gpui::Modifiers::default());
+    apply_cell_edits(&workbench, json!([{ "editType": 6, "index": 1, "length": 1, "newIdx": 0 }]), cx);
+    let (action, args) = workbench.update_in(cx, |w, window, cx| {
+        let menu = w.context_menu.as_ref().expect("cell menu still open");
+        let index = menu.levels[0].actions.iter().position(|action| matches!(action, crate::menus::MenuAction::Command { id, .. } if id == Workbench::INSERT_BELOW)).unwrap();
+        let saved = (menu.levels[0].actions[index].clone(), menu.args.clone());
+        w.run_context_menu_item(0, index, false, window, cx);
+        saved
+    });
+    assert_eq!(sources(&workbench, cx), ["# Section", "", "first", "last"]);
+    // An extension replacing the native command during activation still receives the menu's original arguments.
+    workbench.update_in(cx, |w, window, cx| {
+        w.host.installed_extensions_registered = true;
+        w.host.activation_events.insert("onCommand:notebook.cell.executeAndInsertBelow".into());
+        let context = w.key_context(window);
+        w.show_context_menu_actions(vec![action], &context, gpui::Bounds::default(), args.clone(), window, cx);
+        w.context_menu.as_mut().unwrap().notebook_cell = Some((tab, heading));
+        w.run_context_menu_item(0, 0, false, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(sources(&workbench, cx), ["# Section", "", "first", "last"]);
+    workbench.update_in(cx, |w, window, cx| {
+        let register = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadCommands", method: "$registerCommand".into(), args: vec![json!(Workbench::INSERT_BELOW)] };
+        drop(w.handle_host_request(register, window, cx));
+    });
+    activation.unwrap().send(Ok(json!(null))).unwrap();
+    cx.run_until_parked();
+    let call = messages.try_iter().find(|m| m.method == "$executeContributedCommand").unwrap();
+    assert_eq!(&call.args[1..], args.as_slice());
 }
 
 /// codeCellRunToolbar.ts: `notebook.consolidatedRunButton` moves Execute Above Cells and Execute Cell and Below from
