@@ -92,6 +92,10 @@ fn splitting_extension_details_leaves_the_new_group_empty(cx: &mut TestAppContex
     assert_eq!(original.len(), 1);
     run(&workbench, "workbench.action.splitEditorRight", cx);
     assert_eq!(groups(&workbench, cx), (vec![original.clone(), vec![]], 1));
+    workbench.update(cx, |workbench, _| {
+        workbench.refresh_extension_editors();
+        assert_eq!(workbench.extension_editors.len(), 1, "a refresh keeps the details of a tab in another group");
+    });
     run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
     run(&workbench, "workbench.action.splitEditorToRightGroup", cx);
     assert_eq!(groups(&workbench, cx), (vec![original.clone(), original], 1));
