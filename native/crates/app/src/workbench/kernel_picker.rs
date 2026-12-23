@@ -227,9 +227,9 @@ impl Workbench {
     fn run_kernel_source_action(&mut self, key: &str, uri: &Value, id: &str, title: &str, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let (sender, receiver) = futures::channel::oneshot::channel();
         if let Some(source) = self.notebook_views.running_sources.get(key) {
+            if source.id != id { return Outcome::Ready(Ok(json!(false))); }
             let notebooks = &self.host.notebooks;
             if notebooks.model(key).is_some_and(|model| notebooks.kernels.resolve(&model.view_type, key).is_some()) { return Outcome::Ready(Ok(json!(true))); }
-            if source.id != id { return Outcome::Ready(Ok(json!(false))); }
             source.waiting.borrow_mut().push(sender);
             return Outcome::Pending(receiver);
         }

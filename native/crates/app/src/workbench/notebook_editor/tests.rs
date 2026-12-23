@@ -943,7 +943,7 @@ fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
         notebooks.kernels.remove(1); // Its historical binding outlives the registration.
         let description = json!({
             "enabledApiProposals": ["notebookKernelSource"],
-            "contributes": { "commands": [{ "command": "pub.connect", "title": "Connect to a Server" }], "menus": { "notebook/kernelSource": [{ "command": "pub.connect", "when": "notebookType == 'jupyter-notebook'" }] } }
+            "contributes": { "commands": [{ "command": "pub.connect", "title": "Connect to a Server" }, { "command": "pub.second", "title": "Second source" }], "menus": { "notebook/kernelSource": [{ "command": "pub.connect", "when": "notebookType == 'jupyter-notebook'" }, { "command": "pub.second" }] } }
         });
         workbench.menus.extend(crate::menus::extension_menus(&[exthost::scan::ScannedExtension { id: "pub.source".into(), location: "/ext".into(), description: description.into() }]));
         let ran = ran.clone();
@@ -953,13 +953,13 @@ fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
         });
     });
     let context = workbench.update_in(cx, |workbench, window, _| workbench.key_context(window));
-    assert_eq!(context["notebookKernelSourceCount"], json!(1));
+    assert_eq!(context["notebookKernelSourceCount"], json!(2));
     run(&workbench, "notebook.cell.executeAndSelectBelow", cx);
     let rows = workbench.read_with(cx, |workbench, _| {
         let input = workbench.quick_inputs.current().unwrap();
         input.order.iter().map(|row| input.rows[*row].item.label.clone()).collect::<Vec<_>>()
     });
-    assert_eq!(rows, ["Connect to a Server"]);
+    assert_eq!(rows, ["Connect to a Server", "Second source"]);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     let uri = workbench.read_with(cx, |workbench, _| workbench.host.notebooks.models[0].uri.clone());
@@ -984,7 +984,21 @@ fn kernel_source_actions_run_from_the_kernel_picker(cx: &mut TestAppContext) {
     assert_eq!(*ran.borrow(), vec![vec![json!({ "uri": uri, "$mid": 14 })]; 2]);
     let running = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.notebook_views.running_sources.values().map(|source| source.title.clone()).collect::<Vec<_>>());
     assert_eq!(running(cx), ["Connect to a Server"]);
-    workbench.update(cx, |w, _| w.host.notebooks.kernels.add(2, &kernel("pub/new")));
+    // Insert a third cell only now, keeping the original reopened editor's focus at zero.
+    workbench.update_in(cx, |w, window, cx| {
+        let key = crate::notebook::uri_string(&uri);
+        w.apply_notebook_edits(&key, &[json!({ "editType": 1, "index": 2, "count": 0, "cells": [cell] })], cx).unwrap();
+        drop(w.execute_notebook_cells(&key, vec![2], window, cx));
+        assert!(w.host.notebooks.kernels.state(&key, 2).is_some());
+        w.host.notebooks.kernels.add(2, &kernel("pub/new"));
+        let input = w.quick_inputs.current_mut().expect("third cell prompts for a source");
+        let handle = input.rows.iter().find(|row| row.item.label == "Second source").unwrap().item.handle;
+        input.set_active_items(&[handle]);
+        w.flush_quick_input_events(window, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |w, _| w.host.notebooks.kernels.state(&crate::notebook::uri_string(&uri), 2).is_none()));
     sender.send(Ok(json!(null))).unwrap();
     cx.run_until_parked();
     assert_eq!(running(cx), Vec::<String>::new());
