@@ -1,7 +1,7 @@
 //! The Source Control Graph view (scmHistoryViewPane.ts): the "Graph" pane under "Changes" with the history items of
 //! the active repository's history provider, their swimlane graph (scmHistory.ts), reference badges and changes.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::Workbench;
 use super::hover::{HoverContent, HoverOptions};
-use super::scm_tree::{TreeRow, tree_rows, visible_rows};
+use super::scm_tree::{TreeRow, history_tree_rows, visible_rows};
 use super::scm_view::{ROW_HEIGHT, TWISTIE};
 use super::view_panes::{SCM_HISTORY_VIEW, ViewPane};
 use crate::file_icons::FolderIcon;
@@ -61,32 +61,40 @@ pub struct ScmGraph {
     pub(super) ref_commands: Vec<(String, crate::commands::Registration)>,
 }
 
-/// An expanded history item's changes, with its tree cached until the compaction setting changes.
-#[derive(Default)]
+/// An expanded history item's changes and layouts, prepared once on the background executor.
 pub(super) struct HistoryChanges {
     items: Vec<Value>,
-    tree: RefCell<Option<(PathBuf, bool, Vec<TreeRow>)>>,
+    tree: Vec<TreeRow>,
+    compact: Option<Vec<TreeRow>>,
     collapsed: HashSet<PathBuf>,
 }
 
 impl HistoryChanges {
+    fn prepare(answer: Value, root: &Path) -> Self {
+        let mut items = match answer { Value::Array(items) => items, _ => Vec::new() };
+        sort_history_item_changes(&mut items);
+        let paths: Vec<_> = items.iter().map(|change| super::host_requests::uri_parts(&change["uri"]).map(|(_, path)| path).unwrap_or_default()).collect();
+        let (tree, compact) = history_tree_rows(root, &paths);
+        Self { items, tree, compact, collapsed: HashSet::new() }
+    }
+
     fn len(&self) -> usize {
         self.items.len()
     }
 
-    fn visit_rows(&self, root: &Path, tree: bool, compact: bool, mut visit: impl FnMut(&TreeRow)) {
+    fn is_collapsed(&self, path: &Path) -> bool {
+        !self.collapsed.is_empty() && path.ancestors().any(|ancestor| self.collapsed.contains(ancestor))
+    }
+
+    fn visit_rows(&self, tree: bool, compact: bool, mut visit: impl FnMut(&TreeRow)) {
         if !tree {
             for index in 0..self.len() {
                 visit(&TreeRow::Resource { index, depth: 0 });
             }
             return;
         }
-        let mut cached = self.tree.borrow_mut();
-        if cached.as_ref().is_none_or(|(path, was_compact, _)| path.as_path() != root || *was_compact != compact) {
-            let paths: Vec<_> = self.items.iter().map(|change| super::host_requests::uri_parts(&change["uri"]).map(|(_, path)| path).unwrap_or_default()).collect();
-            *cached = Some((root.to_path_buf(), compact, tree_rows(root, &paths, compact, &|_| false)));
-        }
-        for row in visible_rows(&cached.as_ref().unwrap().2, &|path| self.collapsed.contains(path)) {
+        let rows = if compact { self.compact.as_ref().unwrap_or(&self.tree) } else { &self.tree };
+        for row in visible_rows(rows, &|path| self.is_collapsed(path)) {
             visit(row);
         }
     }
@@ -334,15 +342,16 @@ impl Workbench {
         graph.changes.insert(id.clone(), None);
         let generation = graph.generation;
         let call = self.host.call_cancellable("ExtHostSCM", "$provideHistoryItemChanges", vec![json!(handle), json!(item_id), json!(parent_id)]);
+        let root = self.scm.model.provider(handle).and_then(|provider| super::host_requests::uri_parts(&provider.root_uri).ok()).map(|(_, path)| path).unwrap_or_default();
         cx.spawn(async move |workbench, cx| {
-            let mut changes = call.await.ok().and_then(Result::ok).and_then(|changes| changes.as_array().cloned()).unwrap_or_default();
-            sort_history_item_changes(&mut changes);
+            let answer = call.await.ok().and_then(Result::ok).unwrap_or_default();
+            let changes = cx.background_executor().spawn(async move { HistoryChanges::prepare(answer, &root) }).await;
             let _ = workbench.update(cx, |workbench, cx| {
                 let graph = &mut workbench.scm_graph;
                 if graph.generation == generation
-                    && let Some(entry) = graph.changes.get_mut(&id)
+                    && let Some(entry) = graph.changes.get_mut(&id) && entry.is_none()
                 {
-                    *entry = Some(HistoryChanges { items: changes, ..HistoryChanges::default() });
+                    *entry = Some(changes);
                     cx.notify();
                 }
             });
@@ -363,14 +372,15 @@ impl Workbench {
         }
     }
 
-    /// The Graph pane: the history items with their expanded changes and "Load More", virtualizing offscreen rows so
-    /// scrolling through auto-loaded pages stays O(viewport).
+    /// The Graph pane: the history items with their expanded changes and "Load More", only building elements
+    /// for the viewport rather than every loaded row.
     pub(super) fn scm_graph_pane(&self, provider: &Provider, window: &Window, cx: &mut Context<Self>) -> ViewPane {
         let graph = &self.scm_graph;
         let handle = provider.handle;
         let tree = self.scm_graph_view_mode() == "tree";
         let compact = tree && self.setting("scm.compactFolders") != json!(false);
         let indent = if tree { self.tree_indent() } else { 0. };
+        let a11y = window.is_a11y_active();
         let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
         let scroll_top = -f32::from(graph.scroll.offset().y);
         let view = scroll_top - 110.0..scroll_top + f32::from(window.viewport_size().height);
@@ -391,19 +401,19 @@ impl Workbench {
                 if out_of_view > 0. {
                     rows.push(space(std::mem::take(&mut out_of_view)));
                 }
-                rows.push(self.scm_history_item_row(handle, index, view_model, changes.is_some(), cx).into_any_element());
+                rows.push(self.scm_history_item_row(handle, index, view_model, changes.is_some(), a11y, cx).into_any_element());
             } else {
                 out_of_view += ROW_HEIGHT;
             }
             top += ROW_HEIGHT;
             if let Some(changes) = changes.and_then(Option::as_ref) {
-                changes.visit_rows(&root, tree, compact, |row| {
+                changes.visit_rows(tree, compact, |row| {
                     if top + ROW_HEIGHT > view.start && top < view.end {
                         if out_of_view > 0. {
                             rows.push(space(std::mem::take(&mut out_of_view)));
                         }
                         let element = match row {
-                            TreeRow::Folder { path, label, depth } => self.scm_history_folder_row(view_model, path, label, *depth as f32 * indent, !changes.collapsed.contains(path), cx),
+                            TreeRow::Folder { path, label, depth } => self.scm_history_folder_row(view_model, path, label, *depth as f32 * indent, !changes.is_collapsed(path), cx),
                             TreeRow::Resource { index, depth } => self.scm_history_change_row(&root, view_model, *index, &changes.items[*index], tree.then_some(*depth as f32 * indent), cx),
                         };
                         rows.push(element.into_any_element());
@@ -447,7 +457,7 @@ impl Workbench {
     }
 
     /// `HistoryItemRenderer.renderElement`: the graph, the subject with the author as description, the badges.
-    fn scm_history_item_row(&self, handle: u64, index: usize, view_model: &HistoryItemViewModel, expanded: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn scm_history_item_row(&self, handle: u64, index: usize, view_model: &HistoryItemViewModel, expanded: bool, a11y: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let history_item = &view_model.history_item;
         let mut paths = graph_paths(view_model);
         // scm.css: the last path of an expanded item is 3px wide.
@@ -475,13 +485,14 @@ impl Workbench {
             .children(history_item.author.clone().map(|author| div().ml(px(6.)).text_size(px(12.)).opacity(0.7).child(author)));
         let badges = badges(&history_item.references, all_badges).into_iter().filter_map(|(reference, count, show_name)| self.scm_history_badge(reference, count, show_name));
         let selected = self.scm_graph.selected.as_ref() == Some(&history_item.id);
-        let message = crate::command_palette::strip_icons(if history_item.message.is_empty() { &history_item.subject } else { &history_item.message });
-        let accessible_message = message.trim();
-        let accessible_label = history_item.author.as_ref().filter(|author| !author.is_empty()).map_or_else(|| accessible_message.to_owned(), |author| format!("{accessible_message}, {author}"));
         div()
             .id(("scm-history-item", index))
             .role(gpui::Role::TreeItem)
-            .aria_label(accessible_label)
+            .when(a11y, |row| {
+                let message = crate::command_palette::strip_icons(if history_item.message.is_empty() { &history_item.subject } else { &history_item.message });
+                let message = message.trim();
+                row.aria_label(history_item.author.as_ref().filter(|author| !author.is_empty()).map_or_else(|| message.to_owned(), |author| format!("{message}, {author}")))
+            })
             .aria_expanded(expanded)
             .aria_selected(selected)
             .h(px(ROW_HEIGHT))
@@ -575,7 +586,9 @@ impl Workbench {
 
     fn toggle_scm_history_folder(&mut self, id: &str, path: &Path, cx: &mut Context<Self>) {
         if let Some(changes) = self.scm_graph.changes.get_mut(id).and_then(Option::as_mut) {
-            if !changes.collapsed.remove(path) {
+            if changes.is_collapsed(path) {
+                changes.collapsed.retain(|ancestor| !path.starts_with(ancestor));
+            } else {
                 changes.collapsed.insert(path.to_path_buf());
             }
             if let Some(view) = self.movable_view(SCM_HISTORY_VIEW) {

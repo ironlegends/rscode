@@ -154,8 +154,8 @@ fn the_ref_picker_groups_refs_by_category() {
 struct HistoryRow(gpui::Entity<Workbench>, HistoryItemViewModel);
 
 impl gpui::Render for HistoryRow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0.update(cx, |workbench, cx| workbench.scm_history_item_row(1, 0, &self.1, false, cx))
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0.update(cx, |workbench, cx| workbench.scm_history_item_row(1, 0, &self.1, false, window.is_a11y_active(), cx))
     }
 }
 
@@ -191,6 +191,7 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     std::fs::create_dir(&dir).unwrap();
     let user = dir.join("User");
     std::fs::create_dir(&user).unwrap();
+    std::fs::write(user.join("settings.json"), r#"{"scm.compactFolders":false}"#).unwrap();
     let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), user, None)));
     let (sender, receiver) = std::sync::mpsc::channel();
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
@@ -212,7 +213,7 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     receiver.try_iter().find(|message| message.method == "$provideHistoryItems").unwrap().reply.unwrap().send(Ok(json!([{ "id": "ahead", "parentIds": ["c0"], "subject": "Ahead" }, { "id": "c0", "parentIds": [], "subject": "Commit", "message": "$(git-commit) Commit\nBody", "author": "Alice" }]))).unwrap();
     draw(cx);
     workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 1, cx));
-    let changes = ["docs/readme.md", "src/a.rs", "src/b.rs"].map(|path| json!({ "uri": { "scheme": "file", "path": format!("/repo/{path}") } }));
+    let changes = ["docs/readme.md", "src/deep/a.rs", "src/deep/b.rs"].map(|path| json!({ "uri": { "scheme": "file", "path": format!("/repo/{path}") } }));
     receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap().send(Ok(json!(changes))).unwrap();
     draw(cx);
     let state = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.scm_graph_view_mode(), workbench.scm_graph.changes.get("c0").and_then(Option::as_ref).map(|changes| changes.len())));
@@ -245,17 +246,19 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     });
     cx.simulate_accessibility_activation();
     draw(cx);
+    let compact = Path::new("src").join("deep");
+    let src = cx.debug_bounds(&format!("scm-history-folder-c0-{}", compact.display())).expect("compacted collapsed folder");
     let folder_is_expanded = |cx: &mut gpui::VisualTestContext, expanded: bool| {
         let tree: Value = serde_json::from_str(&cx.update(|window, _| window.debug_a11y_tree_json()).unwrap()).unwrap();
         let nodes = tree["nodes"].as_object().unwrap();
         assert!(nodes.values().any(|node| node["aria"]["role"] == "Tree" && node["aria"]["label"] == "Source Control History"));
         assert!(nodes.values().any(|node| node["aria"]["role"] == "TreeItem" && node["aria"]["label"] == "Commit\nBody, Alice"));
-        assert!(nodes.values().any(|node| node["aria"]["role"] == "TreeItem" && node["aria"]["label"] == "src" && node["aria"]["expanded"] == expanded));
+        assert!(nodes.values().any(|node| node["aria"]["role"] == "TreeItem" && node["aria"]["label"] == "src/deep" && node["aria"]["expanded"] == expanded));
     };
     folder_is_expanded(cx, false);
     click(src.center(), cx);
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_none());
-    click(cx.debug_bounds("scm-history-folder-twistie-c0-src").unwrap().center(), cx);
+    click(cx.debug_bounds(&format!("scm-history-folder-twistie-c0-{}", compact.display())).unwrap().center(), cx);
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
     folder_is_expanded(cx, true);
     cx.simulate_event(gpui::MouseDownEvent { position: src.center(), modifiers: gpui::Modifiers::none(), button: MouseButton::Left, click_count: 2, first_mouse: false });
