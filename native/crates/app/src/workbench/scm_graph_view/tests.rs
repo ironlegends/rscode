@@ -283,6 +283,18 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     let expected = ((N + 1) as f32 * ROW_HEIGHT).min(((N + 5) as f32 * ROW_HEIGHT - viewport).max(0.));
     assert!((scroll_top() - expected).abs() <= 2., "list-mode logical reveal: {}", scroll_top());
     assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.selected.as_deref() == Some("c0")));
+
+    // A collapsed pane has no current layout; it must retain the pending reveal without requesting frames.
+    use crate::workbench::view_panes::PaneContainer;
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.set_pane_expanded(PaneContainer::Scm, 1, false, cx);
+        drop(workbench.execute_command("workbench.scm.action.graph.revealCurrentHistoryItem", Vec::new(), window, cx));
+    });
+    draw(cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.reveal_selected.get()));
+    workbench.update(cx, |workbench, cx| workbench.expand_pane(PaneContainer::Scm, SCM_HISTORY_VIEW, cx));
+    draw(cx);
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.scm_graph.reveal_selected.get()));
 }
 
 #[test]

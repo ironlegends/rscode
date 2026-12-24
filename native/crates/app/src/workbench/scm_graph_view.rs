@@ -420,7 +420,7 @@ impl Workbench {
             rows.push(self.scm_graph_load_more_row(handle, last, cx).into_any_element());
             top += ROW_HEIGHT;
         }
-        if reveal {
+        if reveal && self.is_view_visible(SCM_HISTORY_VIEW) {
             let viewport = f32::from(graph.scroll.bounds().size.height);
             if viewport <= 0. {
                 window.request_animation_frame();
