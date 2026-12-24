@@ -203,9 +203,9 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
         drop(workbench.execute_command("workbench.scm.action.graph.setListViewMode", Vec::new(), window, cx));
     });
     draw(cx);
-    receiver.try_iter().find(|message| message.method == "$provideHistoryItems").unwrap().reply.unwrap().send(Ok(json!([{ "id": "c0", "parentIds": [], "subject": "Commit" }]))).unwrap();
+    receiver.try_iter().find(|message| message.method == "$provideHistoryItems").unwrap().reply.unwrap().send(Ok(json!([{ "id": "ahead", "parentIds": ["c0"], "subject": "Ahead" }, { "id": "c0", "parentIds": [], "subject": "Commit" }]))).unwrap();
     draw(cx);
-    workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 0, cx));
+    workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 1, cx));
     let changes = ["docs/readme.md", "src/a.rs", "src/b.rs"].map(|path| json!({ "uri": { "scheme": "file", "path": format!("/repo/{path}") } }));
     receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap().send(Ok(json!(changes))).unwrap();
     draw(cx);
@@ -224,14 +224,65 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     let src = cx.debug_bounds("scm-history-folder-c0-src").expect("tree mode draws the src folder");
     assert!(cx.debug_bounds("scm-history-folder-c0-docs").is_some());
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
-    cx.simulate_click(src.center(), gpui::Modifiers::none());
-    draw(cx);
+    let click = |position, cx: &mut gpui::VisualTestContext| {
+        cx.simulate_click(position, gpui::Modifiers::none());
+        draw(cx);
+    };
+    click(src.center(), cx);
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_none());
     assert!(cx.debug_bounds("scm-history-change-c0-0").is_some());
+    workbench.update(cx, |workbench, cx| {
+        let mut settings = workbench.settings.lock().unwrap();
+        settings.update_value_derived("workbench.tree.expandMode", Some(&json!("doubleClick"))).unwrap();
+        settings.update_value_derived("scm.compactFolders", Some(&json!(true))).unwrap();
+        cx.notify();
+    });
+    cx.simulate_accessibility_activation();
+    draw(cx);
+    let folder_is_expanded = |cx: &mut gpui::VisualTestContext, expanded: bool| {
+        let tree: Value = serde_json::from_str(&cx.update(|window, _| window.debug_a11y_tree_json()).unwrap()).unwrap();
+        assert!(tree["nodes"].as_object().unwrap().values().any(|node| node["aria"]["role"] == "TreeItem" && node["aria"]["label"] == "src" && node["aria"]["expanded"] == expanded));
+    };
+    folder_is_expanded(cx, false);
+    click(src.center(), cx);
+    assert!(cx.debug_bounds("scm-history-change-c0-1").is_none());
+    click(cx.debug_bounds("scm-history-folder-twistie-c0-src").unwrap().center(), cx);
+    assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
+    folder_is_expanded(cx, true);
+    cx.simulate_event(gpui::MouseDownEvent { position: src.center(), modifiers: gpui::Modifiers::none(), button: MouseButton::Left, click_count: 2, first_mouse: false });
+    cx.simulate_event(gpui::MouseUpEvent { position: src.center(), modifiers: gpui::Modifiers::none(), button: MouseButton::Left, click_count: 2 });
+    draw(cx);
+    assert!(cx.debug_bounds("scm-history-change-c0-1").is_none());
     mode("workbench.scm.action.graph.setListViewMode", cx);
     assert!(cx.debug_bounds("scm-history-folder-c0-src").is_none());
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
     assert!(!receiver.try_iter().any(|message| message.method == "$provideHistoryItemChanges"));
+
+    // Every path adds one compact folder row in tree mode, but none in list mode.
+    const N: usize = 60;
+    workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 0, cx));
+    let changes: Vec<_> = (0..N).map(|i| json!({ "uri": { "scheme": "file", "path": format!("/repo/branch{i}/sub/file.rs") } })).collect();
+    receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap().send(Ok(json!(changes))).unwrap();
+    draw(cx);
+    let scroll = workbench.read_with(cx, |workbench, _| workbench.scm_graph.scroll.clone());
+    let viewport = f32::from(scroll.bounds().size.height);
+    let old_max = f32::from(scroll.max_offset().y);
+    let scroll_top = || -f32::from(scroll.offset().y);
+    let reveal = |cx: &mut gpui::VisualTestContext, mode: &str| {
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.execute_command(mode, Vec::new(), window, cx));
+            drop(workbench.execute_command("workbench.scm.action.graph.revealCurrentHistoryItem", Vec::new(), window, cx));
+        });
+        draw(cx);
+        draw(cx);
+    };
+    reveal(cx, "workbench.scm.action.graph.setTreeViewMode");
+    let expected = (2 * N + 2) as f32 * ROW_HEIGHT - viewport;
+    assert!(expected > old_max && (scroll_top() - expected).abs() <= 2., "tree-mode logical reveal: {}", scroll_top());
+    reveal(cx, "workbench.scm.action.graph.setListViewMode");
+    let expected = ((N + 1) as f32 * ROW_HEIGHT).min(((N + 5) as f32 * ROW_HEIGHT - viewport).max(0.));
+    assert!((scroll_top() - expected).abs() <= 2., "list-mode logical reveal: {}", scroll_top());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.selected.as_deref() == Some("c0")));
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! The Source Control Graph view (scmHistoryViewPane.ts): the "Graph" pane under "Changes" with the history items of
 //! the active repository's history provider, their swimlane graph (scmHistory.ts), reference badges and changes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,7 @@ pub struct ScmGraph {
     pub(super) changes: HashMap<String, Option<HistoryChanges>>,
     /// The selected history item's id.
     pub(super) selected: Option<String>,
+    pub(super) reveal_selected: Cell<bool>,
     pub(super) scroll: gpui::ScrollHandle,
     /// `_repositoryOutdated`: refs changed in the background while the list was scrolled down.
     pub(super) outdated: bool,
@@ -87,15 +88,6 @@ impl HistoryChanges {
         for row in visible_rows(&cached.as_ref().unwrap().2, &|path| self.collapsed.contains(path)) {
             visit(row);
         }
-    }
-
-    pub(super) fn row_count(&self, root: &Path, tree: bool, compact: bool) -> usize {
-        if !tree {
-            return self.len();
-        }
-        let mut count = 0;
-        self.visit_rows(root, tree, compact, |_| count += 1);
-        count
     }
 }
 
@@ -386,8 +378,13 @@ impl Workbench {
         let mut top = 0.;
         let mut out_of_view = 0.;
         let mut has_items = false;
+        let reveal = graph.reveal_selected.get();
+        let mut selected_top = None;
         for (index, view_model) in graph.view_models.iter().enumerate() {
             has_items = true;
+            if reveal && graph.selected.as_ref() == Some(&view_model.history_item.id) {
+                selected_top = Some(top);
+            }
             let changes = graph.changes.get(&view_model.history_item.id);
             if top + ROW_HEIGHT > view.start && top < view.end {
                 if out_of_view > 0. {
@@ -421,11 +418,26 @@ impl Workbench {
         }
         if let Some(last) = graph.view_models.last().filter(|_| !graph.exhausted && has_more(&graph.view_models)) {
             rows.push(self.scm_graph_load_more_row(handle, last, cx).into_any_element());
+            top += ROW_HEIGHT;
+        }
+        if reveal {
+            let viewport = f32::from(graph.scroll.bounds().size.height);
+            if viewport <= 0. {
+                window.request_animation_frame();
+            } else {
+                graph.reveal_selected.set(false);
+                if let Some(selected_top) = selected_top
+                    && let Some(scroll_top) = super::scm_view::reveal_offset(selected_top, ROW_HEIGHT, top, viewport, scroll_top)
+                {
+                    graph.scroll.set_offset(point(graph.scroll.offset().x, px(-scroll_top)));
+                    window.request_animation_frame();
+                }
+            }
         }
         if !has_items && !graph.loading {
             rows.extend(self.view_welcome(SCM_HISTORY_VIEW, window, cx).map(IntoElement::into_any_element));
         }
-        let body = self.scrollable("scm-graph-list", Some(&graph.scroll), div().id("scm-graph-list").debug_selector(|| "scm-graph-list".into()).children(rows), cx).flex_1().into_any_element();
+        let body = self.scrollable("scm-graph-list", Some(&graph.scroll), div().id("scm-graph-list").role(gpui::Role::Tree).aria_label("Graph").debug_selector(|| "scm-graph-list".into()).children(rows), cx).flex_1().into_any_element();
         // scmHistoryViewPane.ts `ViewPaneShowActions.WhenExpanded`: the actions show while the pane is expanded.
         ViewPane { id: SCM_HISTORY_VIEW, title: "Graph".into(), description: None, actions: Some(self.scm_graph_title_actions(provider, window, cx).into_any_element()), draws_more: true, show_actions: true, body }
     }
@@ -461,6 +473,10 @@ impl Workbench {
         let selected = self.scm_graph.selected.as_ref() == Some(&history_item.id);
         div()
             .id(("scm-history-item", index))
+            .role(gpui::Role::TreeItem)
+            .aria_label(history_item.subject.clone())
+            .aria_expanded(expanded)
+            .aria_selected(selected)
             .h(px(ROW_HEIGHT))
             .pr(px(12.))
             .flex()
@@ -515,6 +531,7 @@ impl Workbench {
         let opened = change.clone();
         let (menu_item, menu_change) = (history_item.clone(), change.clone());
         self.scm_history_child_row(view_model, format!("scm-history-change-{}-{change_index}", history_item.id).into())
+            .aria_label(name.clone())
             .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| workbench.open_scm_history_change(&history_item, &opened, window, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_scm_history_change_menu(&menu_item, &menu_change, event.position, window, cx)))
             .child(icon.ml(px(TWISTIE + tree_indent.unwrap_or(0.))).mr(px(6.)))
@@ -528,18 +545,39 @@ impl Workbench {
         let icon = self.file_icons.as_ref().and_then(|icons| icons.folder_icon(FolderIcon { path: Path::new(label), is_root: false, expanded }, self.theme.kind, 13., ROW_HEIGHT, foreground));
         let id = view_model.history_item.id.clone();
         let key = path.to_path_buf();
+        let (twistie_item, twistie_key) = (id.clone(), key.clone());
+        let twistie_id = gpui::SharedString::from(format!("scm-history-folder-twistie-{id}-{}", path.display()));
         self.scm_history_child_row(view_model, format!("scm-history-folder-{id}-{}", path.display()).into())
-            .on_click(cx.listener(move |workbench, _: &ClickEvent, _, cx| {
-                if let Some(changes) = workbench.scm_graph.changes.get_mut(&id).and_then(Option::as_mut) {
-                    if !changes.collapsed.remove(&key) {
-                        changes.collapsed.insert(key.clone());
-                    }
-                    cx.notify();
+            .aria_label(label.to_string())
+            .aria_expanded(expanded)
+            .on_click(cx.listener(move |workbench, event: &ClickEvent, _, cx| {
+                if event.is_keyboard() || !workbench.list_click_mode().expand_on_double_click || event.click_count() == 2 {
+                    workbench.toggle_scm_history_folder(&id, &key, cx);
                 }
             }))
-            .child(self.icon(if expanded { "chevron-down" } else { "chevron-right" }, TWISTIE, 16., foreground).ml(px(indent)))
+            .child(self.icon(if expanded { "chevron-down" } else { "chevron-right" }, TWISTIE, 16., foreground).ml(px(indent))
+                .id(twistie_id.clone()).debug_selector(move || twistie_id.to_string())
+                .role(gpui::Role::Button).aria_label(if expanded { "Collapse Folder" } else { "Expand Folder" })
+                .on_click(cx.listener(move |workbench, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    workbench.toggle_scm_history_folder(&twistie_item, &twistie_key, cx);
+                })))
             .children(icon.map(|icon| icon.ml(px(3.)).mr(px(3.))))
             .child(div().flex_1().min_w_0().ml(px(3.)).truncate().child(label.to_string()))
+    }
+
+    fn toggle_scm_history_folder(&mut self, id: &str, path: &Path, cx: &mut Context<Self>) {
+        if let Some(changes) = self.scm_graph.changes.get_mut(id).and_then(Option::as_mut) {
+            if !changes.collapsed.remove(path) {
+                changes.collapsed.insert(path.to_path_buf());
+            }
+            if let Some(view) = self.movable_view(SCM_HISTORY_VIEW) {
+                let part = self.container_location(self.view_container(&view));
+                self.notify_parts(&[super::part_view::CachedPart::Grid(part)], cx);
+            } else {
+                cx.notify();
+            }
+        }
     }
 
     fn scm_history_child_row(&self, view_model: &HistoryItemViewModel, id: gpui::SharedString) -> gpui::Stateful<Div> {
@@ -548,6 +586,7 @@ impl Workbench {
         let placeholder = graph_canvas(self.resolve_paths(&placeholder_paths(columns, Some(history_item_index(view_model)))), None, graph_width);
         div()
             .id(id.clone())
+            .role(gpui::Role::TreeItem)
             .debug_selector(move || id.to_string())
             .h(px(ROW_HEIGHT))
             .pr(px(12.))
