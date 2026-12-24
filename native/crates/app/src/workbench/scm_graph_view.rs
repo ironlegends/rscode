@@ -49,8 +49,9 @@ pub struct ScmGraph {
     history_items: Vec<HistoryItem>,
     pub(super) merge_base: Option<String>,
     pub(super) view_models: Vec<HistoryItemViewModel>,
-    /// The expanded history items with their `SCMHistoryItemChangeDto`s, `None` while they load.
-    pub(super) changes: HashMap<String, Option<HistoryChanges>>,
+    /// Expanded items with their request identity and changes, `None` while they load.
+    pub(super) changes: HashMap<String, (u64, Option<HistoryChanges>)>,
+    change_request: u64,
     /// The selected history item's id.
     pub(super) selected: Option<String>,
     pub(super) reveal_selected: Rc<Cell<bool>>,
@@ -339,7 +340,9 @@ impl Workbench {
             return;
         }
         let Some((item_id, parent_id)) = changes_request(view_model, &graph.refs, graph.merge_base.as_deref()) else { return };
-        graph.changes.insert(id.clone(), None);
+        graph.change_request += 1;
+        let request = graph.change_request;
+        graph.changes.insert(id.clone(), (request, None));
         let generation = graph.generation;
         let call = self.host.call_cancellable("ExtHostSCM", "$provideHistoryItemChanges", vec![json!(handle), json!(item_id), json!(parent_id)]);
         let root = self.scm.model.provider(handle).and_then(|provider| super::host_requests::uri_parts(&provider.root_uri).ok()).map(|(_, path)| path).unwrap_or_default();
@@ -349,7 +352,7 @@ impl Workbench {
             let _ = workbench.update(cx, |workbench, cx| {
                 let graph = &mut workbench.scm_graph;
                 if graph.generation == generation
-                    && let Some(entry) = graph.changes.get_mut(&id) && entry.is_none()
+                    && let Some((current, entry)) = graph.changes.get_mut(&id) && *current == request && entry.is_none()
                 {
                     *entry = Some(changes);
                     cx.notify();
@@ -406,7 +409,7 @@ impl Workbench {
                 out_of_view += ROW_HEIGHT;
             }
             top += ROW_HEIGHT;
-            if let Some(changes) = changes.and_then(Option::as_ref) {
+            if let Some(changes) = changes.and_then(|(_, changes)| changes.as_ref()) {
                 changes.visit_rows(tree, compact, |row| {
                     if top + ROW_HEIGHT > view.start && top < view.end {
                         if out_of_view > 0. {
@@ -585,7 +588,7 @@ impl Workbench {
     }
 
     fn toggle_scm_history_folder(&mut self, id: &str, path: &Path, cx: &mut Context<Self>) {
-        if let Some(changes) = self.scm_graph.changes.get_mut(id).and_then(Option::as_mut) {
+        if let Some(changes) = self.scm_graph.changes.get_mut(id).and_then(|(_, changes)| changes.as_mut()) {
             if changes.is_collapsed(path) {
                 changes.collapsed.retain(|ancestor| !path.starts_with(ancestor));
             } else {

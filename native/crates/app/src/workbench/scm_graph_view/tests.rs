@@ -213,10 +213,19 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     receiver.try_iter().find(|message| message.method == "$provideHistoryItems").unwrap().reply.unwrap().send(Ok(json!([{ "id": "ahead", "parentIds": ["c0"], "subject": "Ahead" }, { "id": "c0", "parentIds": [], "subject": "Commit", "message": "$(git-commit) Commit\nBody", "author": "Alice" }]))).unwrap();
     draw(cx);
     workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 1, cx));
-    let changes = ["docs/readme.md", "src/deep/a.rs", "src/deep/b.rs"].map(|path| json!({ "uri": { "scheme": "file", "path": format!("/repo/{path}") } }));
-    receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap().send(Ok(json!(changes))).unwrap();
+    let old = receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.toggle_scm_history_item(0, 1, cx);
+        workbench.toggle_scm_history_item(0, 1, cx);
+    });
+    let current = receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap();
+    old.send(Ok(json!([]))).unwrap();
     draw(cx);
-    let state = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.scm_graph_view_mode(), workbench.scm_graph.changes.get("c0").and_then(Option::as_ref).map(|changes| changes.len())));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.changes.get("c0").is_some_and(|(_, changes)| changes.is_none())));
+    let changes = ["docs/readme.md", "src/deep/a.rs", "src/deep/b.rs"].map(|path| json!({ "uri": { "scheme": "file", "path": format!("/repo/{path}") } }));
+    current.send(Ok(json!(changes))).unwrap();
+    draw(cx);
+    let state = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.scm_graph_view_mode(), workbench.scm_graph.changes.get("c0").and_then(|(_, changes)| changes.as_ref()).map(|changes| changes.len())));
     assert_eq!(state(cx), ("list", Some(3)));
     assert!(cx.debug_bounds("scm-graph-list").is_some());
     assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.scroll.bounds_for_item(3).is_some()));
