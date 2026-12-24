@@ -255,8 +255,12 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     });
     cx.simulate_accessibility_activation();
     draw(cx);
-    let compact = Path::new("src").join("deep");
-    let src = cx.debug_bounds(&format!("scm-history-folder-c0-{}", compact.display())).expect("compacted collapsed folder");
+    let (folder, twistie) = if cfg!(windows) {
+        (r"scm-history-folder-c0-src\deep", r"scm-history-folder-twistie-c0-src\deep")
+    } else {
+        ("scm-history-folder-c0-src/deep", "scm-history-folder-twistie-c0-src/deep")
+    };
+    let src = cx.debug_bounds(folder).expect("compacted collapsed folder");
     let folder_is_expanded = |cx: &mut gpui::VisualTestContext, expanded: bool| {
         let tree: Value = serde_json::from_str(&cx.update(|window, _| window.debug_a11y_tree_json()).unwrap()).unwrap();
         let nodes = tree["nodes"].as_object().unwrap();
@@ -267,7 +271,7 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     folder_is_expanded(cx, false);
     click(src.center(), cx);
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_none());
-    click(cx.debug_bounds(&format!("scm-history-folder-twistie-c0-{}", compact.display())).unwrap().center(), cx);
+    click(cx.debug_bounds(twistie).unwrap().center(), cx);
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
     folder_is_expanded(cx, true);
     cx.simulate_event(gpui::MouseDownEvent { position: src.center(), modifiers: gpui::Modifiers::none(), button: MouseButton::Left, click_count: 2, first_mouse: false });
