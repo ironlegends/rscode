@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::{AnyElement, Bounds, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, Rgba, Window, canvas, div, point, prelude::*, px, size};
 use serde_json::{Value, json};
@@ -52,7 +53,7 @@ pub struct ScmGraph {
     pub(super) changes: HashMap<String, Option<HistoryChanges>>,
     /// The selected history item's id.
     pub(super) selected: Option<String>,
-    pub(super) reveal_selected: Cell<bool>,
+    pub(super) reveal_selected: Rc<Cell<bool>>,
     pub(super) scroll: gpui::ScrollHandle,
     /// `_repositoryOutdated`: refs changed in the background while the list was scrolled down.
     pub(super) outdated: bool,
@@ -420,24 +421,27 @@ impl Workbench {
             rows.push(self.scm_graph_load_more_row(handle, last, cx).into_any_element());
             top += ROW_HEIGHT;
         }
-        if reveal && self.is_view_visible(SCM_HISTORY_VIEW) {
-            let viewport = f32::from(graph.scroll.bounds().size.height);
-            if viewport <= 0. {
-                window.request_animation_frame();
-            } else {
-                graph.reveal_selected.set(false);
-                if let Some(selected_top) = selected_top
-                    && let Some(scroll_top) = super::scm_view::reveal_offset(selected_top, ROW_HEIGHT, top, viewport, scroll_top)
-                {
-                    graph.scroll.set_offset(point(graph.scroll.offset().x, px(-scroll_top)));
-                    window.request_animation_frame();
-                }
-            }
-        }
         if !has_items && !graph.loading {
             rows.extend(self.view_welcome(SCM_HISTORY_VIEW, window, cx).map(IntoElement::into_any_element));
         }
-        let body = self.scrollable("scm-graph-list", Some(&graph.scroll), div().id("scm-graph-list").role(gpui::Role::Tree).aria_label("Graph").debug_selector(|| "scm-graph-list".into()).children(rows), cx).flex_1().into_any_element();
+        let label = crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#scm history"), "Source Control History").into_owned();
+        let mut body = self.scrollable("scm-graph-list", Some(&graph.scroll), div().id("scm-graph-list").role(gpui::Role::Tree).aria_label(label).debug_selector(|| "scm-graph-list".into()).children(rows), cx).flex_1();
+        if reveal {
+            let pending = graph.reveal_selected.clone();
+            let scroll = graph.scroll.clone();
+            // The body only prepaints when visible; its current bounds also cover a resize while collapsed.
+            body = body.child(canvas(move |bounds, window, cx| {
+                let viewport = f32::from(bounds.size.height);
+                if viewport > 0. && pending.replace(false)
+                    && let Some(selected_top) = selected_top
+                    && let Some(target) = super::scm_view::reveal_offset(selected_top, ROW_HEIGHT, top, viewport, -f32::from(scroll.offset().y))
+                {
+                    scroll.set_offset(point(scroll.offset().x, px(-target)));
+                    super::part_view::redraw_after_frame(window, cx);
+                }
+            }, |_, _, _, _| ()).absolute().inset_0());
+        }
+        let body = body.into_any_element();
         // scmHistoryViewPane.ts `ViewPaneShowActions.WhenExpanded`: the actions show while the pane is expanded.
         ViewPane { id: SCM_HISTORY_VIEW, title: "Graph".into(), description: None, actions: Some(self.scm_graph_title_actions(provider, window, cx).into_any_element()), draws_more: true, show_actions: true, body }
     }
@@ -471,10 +475,13 @@ impl Workbench {
             .children(history_item.author.clone().map(|author| div().ml(px(6.)).text_size(px(12.)).opacity(0.7).child(author)));
         let badges = badges(&history_item.references, all_badges).into_iter().filter_map(|(reference, count, show_name)| self.scm_history_badge(reference, count, show_name));
         let selected = self.scm_graph.selected.as_ref() == Some(&history_item.id);
+        let message = crate::command_palette::strip_icons(if history_item.message.is_empty() { &history_item.subject } else { &history_item.message });
+        let accessible_message = message.trim();
+        let accessible_label = history_item.author.as_ref().filter(|author| !author.is_empty()).map_or_else(|| accessible_message.to_owned(), |author| format!("{accessible_message}, {author}"));
         div()
             .id(("scm-history-item", index))
             .role(gpui::Role::TreeItem)
-            .aria_label(history_item.subject.clone())
+            .aria_label(accessible_label)
             .aria_expanded(expanded)
             .aria_selected(selected)
             .h(px(ROW_HEIGHT))
@@ -557,7 +564,7 @@ impl Workbench {
             }))
             .child(self.icon(if expanded { "chevron-down" } else { "chevron-right" }, TWISTIE, 16., foreground).ml(px(indent))
                 .id(twistie_id.clone()).debug_selector(move || twistie_id.to_string())
-                .role(gpui::Role::Button).aria_label(if expanded { "Collapse Folder" } else { "Expand Folder" })
+                .role(gpui::Role::Button).aria_label(crate::nls::localize_key(None, if expanded { "Collapse" } else { "Expand" }).into_owned())
                 .on_click(cx.listener(move |workbench, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     workbench.toggle_scm_history_folder(&twistie_item, &twistie_key, cx);
