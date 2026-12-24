@@ -636,12 +636,22 @@ impl Workbench {
 
     /// `SCMHistoryViewPane.revealCurrentHistoryItem`: selects the current ref's item and scrolls to it.
     fn reveal_current_scm_history_item(&mut self) {
+        let tree = self.scm_graph_view_mode() == "tree";
+        let compact = tree && self.setting("scm.compactFolders") != json!(false);
+        let root = self.active_scm_provider().and_then(|provider| super::host_requests::uri_parts(&provider.root_uri).ok()).map(|(_, path)| path).unwrap_or_default();
         let graph = &mut self.scm_graph;
         let Some(revision) = graph.refs[0].as_ref().and_then(|current| current.revision.clone()) else { return };
         let Some(index) = graph.view_models.iter().position(|view_model| view_model.history_item.id == revision) else { return };
-        let rows_before: usize = graph.view_models[..index].iter().map(|view_model| 1 + graph.changes.get(&view_model.history_item.id).and_then(Option::as_ref).map_or(0, Vec::len)).sum();
+        let rows_before: usize = graph.view_models[..index].iter().map(|view_model| 1 + graph.changes.get(&view_model.history_item.id).and_then(Option::as_ref).map_or(0, |changes| changes.row_count(&root, tree, compact))).sum();
         graph.selected = Some(revision);
-        graph.scroll.scroll_to_item(rows_before);
+        // Virtualized rows outside the viewport share a spacer, so a logical row is not a child index.
+        let row_height = super::scm_view::ROW_HEIGHT;
+        let offset = graph.scroll.offset();
+        let viewport = f32::from(graph.scroll.bounds().size.height);
+        let total_height = viewport + f32::from(graph.scroll.max_offset().y);
+        if let Some(top) = super::scm_view::reveal_offset(rows_before as f32 * row_height, row_height, total_height, viewport, -f32::from(offset.y)) {
+            graph.scroll.set_offset(gpui::point(offset.x, px(-top)));
+        }
     }
 
     /// `workbench.scm.action.graph.viewChanges`: the multi diff editor of an item against its parent, or of the

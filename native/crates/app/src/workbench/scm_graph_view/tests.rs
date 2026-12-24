@@ -182,6 +182,58 @@ fn sorts_history_item_changes_by_path_in_list_mode() {
     assert_eq!(sorted, ["alpha.md", "Zeta.md", "docs/readme.md", "Hausgeist/Program.cs", "Hausgeist.UnitTests/Tests.cs"]);
 }
 
+/// scmHistoryViewPane.ts `SCMHistoryTreeDataSource.getChildren`: changing the mode of an expanded item does not reload it.
+#[gpui::test]
+fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppContext) {
+    let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        cx.run_until_parked();
+    };
+    workbench.update_in(cx, |workbench, window, cx| {
+        let input = json!({ "scheme": "vscode-scm", "path": "git/scm0/input" });
+        drop(workbench.handle_scm_request("$registerSourceControl", &[json!(0), Value::Null, json!("git"), json!("Git"), json!({ "scheme": "file", "path": "/repo" }), Value::Null, input], window, cx));
+        drop(workbench.handle_scm_request("$updateSourceControl", &[json!(0), json!({ "hasHistoryProvider": true })], window, cx));
+        drop(workbench.handle_scm_request("$onDidChangeHistoryProviderCurrentHistoryItemRefs", &[json!(0), json!({ "id": "refs/heads/main", "name": "main", "revision": "c0" }), Value::Null, Value::Null], window, cx));
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+        drop(workbench.execute_command("workbench.scm.action.graph.setListViewMode", Vec::new(), window, cx));
+    });
+    draw(cx);
+    receiver.try_iter().find(|message| message.method == "$provideHistoryItems").unwrap().reply.unwrap().send(Ok(json!([{ "id": "c0", "parentIds": [], "subject": "Commit" }]))).unwrap();
+    draw(cx);
+    workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 0, cx));
+    let changes = ["docs/readme.md", "src/a.rs", "src/b.rs"].map(|path| json!({ "uri": { "scheme": "file", "path": format!("/repo/{path}") } }));
+    receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap().send(Ok(json!(changes))).unwrap();
+    draw(cx);
+    let state = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.scm_graph_view_mode(), workbench.scm_graph.changes.get("c0").and_then(Option::as_ref).map(|changes| changes.len())));
+    assert_eq!(state(cx), ("list", Some(3)));
+    assert!(cx.debug_bounds("scm-graph-list").is_some());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.scroll.bounds_for_item(3).is_some()));
+    assert!(cx.debug_bounds("scm-history-folder-c0-src").is_none());
+
+    let mode = |command: &str, cx: &mut gpui::VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+        draw(cx);
+    };
+    mode("workbench.scm.action.graph.setTreeViewMode", cx);
+    assert_eq!(state(cx), ("tree", Some(3)));
+    let src = cx.debug_bounds("scm-history-folder-c0-src").expect("tree mode draws the src folder");
+    assert!(cx.debug_bounds("scm-history-folder-c0-docs").is_some());
+    assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
+    cx.simulate_click(src.center(), gpui::Modifiers::none());
+    draw(cx);
+    assert!(cx.debug_bounds("scm-history-change-c0-1").is_none());
+    assert!(cx.debug_bounds("scm-history-change-c0-0").is_some());
+    mode("workbench.scm.action.graph.setListViewMode", cx);
+    assert!(cx.debug_bounds("scm-history-folder-c0-src").is_none());
+    assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
+    assert!(!receiver.try_iter().any(|message| message.method == "$provideHistoryItemChanges"));
+}
+
 #[test]
 fn scm_graph_localizes_filter_hover_and_change_title_without_translating_refs_or_git_markdown() {
     let _pack = crate::nls::test_pack::set(json!({
