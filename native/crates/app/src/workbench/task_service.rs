@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use exthost::session::ForwardedRequest;
+use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::join_all;
 use gpui::{AsyncWindowContext, Context, WeakEntity, Window};
@@ -189,14 +190,23 @@ pub(super) struct ActiveTask {
 /// Keep the debug wait with this launch through input resolution, then with the instance it selected.
 enum TaskWaiter {
     Exit(oneshot::Sender<Option<i32>>),
-    DebugExit(oneshot::Sender<Option<i32>>),
+    /// Debug prerequisites and their dependencies require a listener. A dependency also follows the requesting extension.
+    RequiredExit(oneshot::Sender<Option<i32>>, Option<RequestedExecution>),
     Inactive(oneshot::Sender<bool>),
 }
 
 impl TaskWaiter {
+    async fn cancelled(&mut self) {
+        match self {
+            Self::RequiredExit(sender, _) => sender.cancellation().await,
+            Self::Inactive(sender) => sender.cancellation().await,
+            Self::Exit(_) => std::future::pending().await,
+        }
+    }
+
     fn finish(self, code: Option<i32>) {
         match self {
-            Self::Exit(reply) | Self::DebugExit(reply) => {
+            Self::Exit(reply) | Self::RequiredExit(reply, _) => {
                 let _ = reply.send(code);
             }
             Self::Inactive(reply) => {
@@ -676,8 +686,17 @@ impl Workbench {
                     }
                 }
             }
-            let ok = run_dependencies(&workbench, cx, dependencies, task.depends_in_sequence).await;
-            if !ok {
+            // Dropping the dependency waits cancels pending inputs down the same chain.
+            let owner = match &reply {
+                TaskWaiter::RequiredExit(_, owner) => owner.clone(),
+                _ => requested.clone(),
+            };
+            let mut reply = reply;
+            let ok = futures::select_biased! {
+                _ = reply.cancelled().fuse() => false,
+                ok = run_dependencies(&workbench, cx, dependencies, task.depends_in_sequence, owner).fuse() => ok,
+            };
+            if !ok || requested.as_ref().is_some_and(|run| run.get().terminate) {
                 // `executeTask` resolves with no exit code when a dependency failed; `CustomExecutionFinished`.
                 let _ = workbench.update(cx, |workbench, _| workbench.abort_task_start(&task, requested, start_id, reply));
                 return;
@@ -712,7 +731,7 @@ impl Workbench {
         cx.spawn_in(window, async move |workbench, cx| {
             let resolved = super::configuration_resolver::resolve_with_interaction(&workbench, cx, &variables, "tasks", inputs.as_deref(), &Default::default()).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
-                Ok(Some(resolved)) => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), requested, start_id, reply, window, cx),
+                Ok(Some(resolved)) if !requested.as_ref().is_some_and(|run| run.get().terminate) => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), requested, start_id, reply, window, cx),
                 outcome => {
                     if let Err(message) = outcome {
                         workbench.notify_error(message);
@@ -728,7 +747,7 @@ impl Workbench {
     fn launch_task(&mut self, task: Task, requested: Option<RequestedExecution>, start_id: Option<String>, reply: TaskWaiter, window: &mut Window, cx: &mut Context<Self>) {
         // Debug Stop may have dropped this attempt while a task input was pending. Ordinary runs need no listener.
         let stopped = match &reply {
-            TaskWaiter::DebugExit(sender) => sender.is_canceled(),
+            TaskWaiter::RequiredExit(sender, owner) => sender.is_canceled() || owner.as_ref().is_some_and(|run| run.get().terminate),
             TaskWaiter::Inactive(sender) => sender.is_canceled(),
             TaskWaiter::Exit(_) => false,
         };
@@ -1206,7 +1225,7 @@ impl Workbench {
         }
         if running.is_none() && !task.is_background {
             let (sender, receiver) = oneshot::channel();
-            self.run_with_waiter(task, None, TaskWaiter::DebugExit(sender), window, cx);
+            self.run_with_waiter(task, None, TaskWaiter::RequiredExit(sender, None), window, cx);
             return DebugTaskWait::Exit(receiver);
         }
         let (sender, receiver) = oneshot::channel();
@@ -1272,20 +1291,18 @@ impl Workbench {
     }
 }
 
-async fn run_dependencies(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, dependencies: Vec<Task>, in_sequence: bool) -> bool {
-    if in_sequence {
-        for task in dependencies {
-            let Ok(ended) = workbench.update_in(cx, |workbench, window, cx| workbench.run_task(task, window, cx)) else { return false };
+async fn run_dependencies(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, dependencies: Vec<Task>, in_sequence: bool, owner: Option<RequestedExecution>) -> bool {
+    let mut started = Vec::new();
+    for task in dependencies {
+        let (sender, ended) = oneshot::channel();
+        let Ok(()) = workbench.update_in(cx, |workbench, window, cx| workbench.run_with_waiter(task, None, TaskWaiter::RequiredExit(sender, owner.clone()), window, cx)) else { return false };
+        if in_sequence {
             if ended.await.ok().flatten() != Some(0) {
                 return false;
             }
+        } else {
+            started.push(ended);
         }
-        return true;
-    }
-    let mut started = Vec::new();
-    for task in dependencies {
-        let Ok(ended) = workbench.update_in(cx, |workbench, window, cx| workbench.run_task(task, window, cx)) else { return false };
-        started.push(ended);
     }
     join_all(started).await.into_iter().all(|code| code.ok().flatten() == Some(0))
 }
