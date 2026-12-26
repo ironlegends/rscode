@@ -45,7 +45,7 @@ pub(super) async fn run_debug_tasks(this: &WeakEntity<Workbench>, cx: &mut Async
         DebugTasks::Restart => {
             run_task(this, cx, folder, &config["preRestartTask"], None).await?;
             run_task(this, cx, folder, &config["postDebugTask"], None).await?;
-            if !run_task_and_check_errors(this, cx, folder, &config["preLaunchTask"], None).await? {
+            if !run_task_and_check_errors(this, cx, folder, &config["preLaunchTask"], requested).await? {
                 return Ok(false);
             }
             run_task_and_check_errors(this, cx, folder, &config["postRestartTask"], None).await

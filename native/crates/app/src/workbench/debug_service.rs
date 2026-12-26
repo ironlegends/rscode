@@ -1335,9 +1335,9 @@ impl Workbench {
         let attached_peer = session.compound_root.is_some() && session.configuration["request"] == "attach";
         if !attached_peer || session.capabilities["supportTerminateDebuggee"] == true {
             arguments["terminateDebuggee"] = json!(debuggee == Debuggee::Terminate);
-            if debuggee == Debuggee::Suspend && (!attached_peer || session.capabilities["supportSuspendDebuggee"] == true) {
-                arguments["suspendDebuggee"] = json!(true);
-            }
+        }
+        if debuggee == Debuggee::Suspend && (!attached_peer || session.capabilities["supportSuspendDebuggee"] == true) {
+            arguments["suspendDebuggee"] = json!(true);
         }
         let reply = self.dap_request(&session_id, "disconnect", arguments);
         let (sender, receiver) = oneshot::channel();
@@ -2173,15 +2173,25 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     let should_focus = on_workbench(this, cx, |workbench, _, _| workbench.debug.focus.session.as_deref() == Some(session_id))?;
     // #55064: an automatic restart disconnects, a restart by the user terminates.
     let stop = on_workbench(this, cx, |workbench, window, cx| match restart_data {
-        Some(_) => workbench.disconnect_session(session_id.to_owned(), true, if owns_target { Debuggee::Terminate } else { Debuggee::Keep }, window, cx),
+        Some(_) => {
+            // A replacement attach may still need the process that this adapter launched.
+            let terminate = owns_target && configuration["request"] == "launch";
+            workbench.disconnect_session(session_id.to_owned(), true, if terminate { Debuggee::Terminate } else { Debuggee::Keep }, window, cx)
+        }
         None => workbench.terminate_session(session_id.to_owned(), true, window, cx),
     })?;
     let _ = stop.await;
     cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-    if stopped() || !run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration, None).await? {
+    if stopped() {
         return Ok(());
     }
-    if resolved.is_none() || stopped() {
+    let pending = (root.is_some() && tasks == DebugTasks::Restart && !configuration["postDebugTask"].is_null()).then(super::task_service::RequestedExecution::default);
+    let prepared = run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration, pending.clone()).await;
+    if stopped() && pending.is_some_and(|run| run.get().started) {
+        // The old session's cleanup ran before this prerequisite. No replacement will own it.
+        run_task(this, cx, task_folder.as_deref(), &configuration["postDebugTask"], None).await?;
+    }
+    if !prepared? || resolved.is_none() || stopped() {
         return Ok(());
     }
     if on_workbench(this, cx, |workbench, _, _| {
