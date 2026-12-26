@@ -909,8 +909,16 @@ impl Workbench {
                     None => {
                         let profile = self.default_terminal_profile();
                         let mut args = shell_args.unwrap_or(profile.args);
+                        // terminalTaskSystem.ts: cmd takes the rest of the line as its command after /c or /k.
                         // terminalTaskSystem.ts _addAllArgument: only a trailing run of flags can supply -c.
-                        if !args.iter().rev().take_while(|arg| arg.starts_with('-')).any(|arg| arg.eq_ignore_ascii_case("-c")) {
+                        if cfg!(windows) && profile.path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd")) {
+                            if !args.iter().any(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k")) {
+                                if !args.iter().any(|arg| arg.eq_ignore_ascii_case("/d")) {
+                                    args.push("/d".into());
+                                }
+                                args.push("/c".into());
+                            }
+                        } else if !args.iter().rev().take_while(|arg| arg.starts_with('-')).any(|arg| arg.eq_ignore_ascii_case("-c")) {
                             args.push("-c".into());
                         }
                         (profile.path, args)

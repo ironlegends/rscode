@@ -151,7 +151,7 @@ impl Task {
             assign_cwd_and_env(&mut target, options);
             if execution["process"].is_null() && let Some(shell) = shell_configuration(options) {
                 for (key, field) in [("executable", "executable"), ("args", "shellArgs"), ("quoting", "shellQuoting")] {
-                    if let Some(value) = shell.get(key).filter(|value| !value.is_null()) {
+                    if let Some(value) = shell.get(key).filter(|value| !value.is_null() && (key != "executable" || value.as_str() != Some(""))) {
                         target.insert(field.to_owned(), value.clone());
                     }
                 }
@@ -490,7 +490,7 @@ mod tests {
     fn a_configuration_merges_command_and_run_options_into_the_provided_task() {
         let (tasks, _) = parse(&json!({ "version": "2.0.0", "tasks": [{
             "type": "npm", "script": "build", "runOptions": { "instanceLimit": 2 },
-            "options": { "cwd": "/w/app", "env": { "MODE": "test" }, "shell": { "args": ["-lc"] } }
+            "options": { "cwd": "/w/app", "env": { "MODE": "test" }, "shell": { "executable": "", "args": ["-lc"] } }
         }] }));
         let execution = json!({ "commandLine": "npm run build", "options": {
             "cwd": "/w", "env": { "MODE": "dev", "KEEP": "1" }, "executable": "bash", "shellArgs": ["-c"]
