@@ -319,6 +319,9 @@ fn assign_cwd_and_env(target: &mut Map<String, Value>, options: &Map<String, Val
     }
     if let Some(Value::Object(env)) = options.get("env") {
         let mut variables = target.get_mut("env").and_then(Value::as_object_mut).map(std::mem::take).unwrap_or_default();
+        if cfg!(windows) {
+            variables.retain(|name, _| !env.keys().any(|key| key.eq_ignore_ascii_case(name)));
+        }
         variables.extend(env.clone());
         target.insert("env".to_owned(), Value::Object(variables));
     }
@@ -488,12 +491,13 @@ mod tests {
 
     #[test]
     fn a_configuration_merges_command_and_run_options_into_the_provided_task() {
+        let mode = if cfg!(windows) { "Mode" } else { "MODE" };
         let (tasks, _) = parse(&json!({ "version": "2.0.0", "tasks": [{
             "type": "npm", "script": "build", "runOptions": { "instanceLimit": 2 },
             "options": { "cwd": "/w/app", "env": { "MODE": "test" }, "shell": { "executable": "", "args": ["-lc"] } }
         }] }));
         let execution = json!({ "commandLine": "npm run build", "options": {
-            "cwd": "/w", "env": { "MODE": "dev", "KEEP": "1" }, "executable": "bash", "shellArgs": ["-c"]
+            "cwd": "/w", "env": { (mode): "dev", "KEEP": "1" }, "executable": "bash", "shellArgs": ["-c"]
         } });
         let provided = Task { definition: tasks[0].definition.clone(), execution: Some(execution), run_options: json!({}), ..Task::default() };
         assert!(tasks[0].configures_task(&provided));

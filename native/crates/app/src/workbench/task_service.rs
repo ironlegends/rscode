@@ -189,13 +189,14 @@ pub(super) struct ActiveTask {
 /// Keep the debug wait with this launch through input resolution, then with the instance it selected.
 enum TaskWaiter {
     Exit(oneshot::Sender<Option<i32>>),
+    DebugExit(oneshot::Sender<Option<i32>>),
     Inactive(oneshot::Sender<bool>),
 }
 
 impl TaskWaiter {
     fn finish(self, code: Option<i32>) {
         match self {
-            Self::Exit(reply) => {
+            Self::Exit(reply) | Self::DebugExit(reply) => {
                 let _ = reply.send(code);
             }
             Self::Inactive(reply) => {
@@ -725,6 +726,15 @@ impl Workbench {
 
     /// terminalTaskSystem.ts `_executeInTerminal`: a terminal named after the task runs it.
     fn launch_task(&mut self, task: Task, requested: Option<RequestedExecution>, start_id: Option<String>, reply: TaskWaiter, window: &mut Window, cx: &mut Context<Self>) {
+        // Debug Stop may have dropped this attempt while a task input was pending. Ordinary runs need no listener.
+        let stopped = match &reply {
+            TaskWaiter::DebugExit(sender) => sender.is_canceled(),
+            TaskWaiter::Inactive(sender) => sender.is_canceled(),
+            TaskWaiter::Exit(_) => false,
+        };
+        if stopped {
+            return self.abort_task_start(&task, requested, start_id, reply);
+        }
         // `run`: past `runOptions.instanceLimit` (1 by default) the task does not start again; the caller waits for the
         // newest instance and `_handleInstancePolicy` applies.
         let instances: Vec<usize> = (0..self.tasks.active.len()).filter(|&index| self.tasks.active[index].task.map_key() == task.map_key()).collect();
@@ -1181,7 +1191,7 @@ impl Workbench {
         self.host.send("ExtHostTask", "$OnDidEndTask", vec![execution, json!(active.start_id)]);
         for waiter in active.waiters {
             // `ProcessEnded` without an exit code comes first; a busy run then goes `Inactive`.
-            if code.is_none() || active.busy || matches!(waiter, TaskWaiter::Exit(_)) {
+            if code.is_none() || active.busy || !matches!(waiter, TaskWaiter::Inactive(_)) {
                 waiter.finish(code);
             }
         }
@@ -1195,7 +1205,9 @@ impl Workbench {
             return DebugTaskWait::Idle;
         }
         if running.is_none() && !task.is_background {
-            return DebugTaskWait::Exit(self.run_task(task, window, cx));
+            let (sender, receiver) = oneshot::channel();
+            self.run_with_waiter(task, None, TaskWaiter::DebugExit(sender), window, cx);
+            return DebugTaskWait::Exit(receiver);
         }
         let (sender, receiver) = oneshot::channel();
         let waiter = TaskWaiter::Inactive(sender);
