@@ -1247,8 +1247,19 @@ impl Workbench {
     /// debugService.ts `onWillRemoveFolders`: the sessions whose root is one of `folders` (`extUri.isEqual`, path case
     /// kept on Linux).
     fn sessions_in_folders(&self, folders: &[PathBuf]) -> Vec<String> {
-        let in_folders = |session: &&Session| session.folder_uri.as_ref().and_then(crate::debug::configuration_folder).is_some_and(|root| folders.iter().any(|folder| local_folder_key(folder) == local_folder_key(&root)));
-        self.debug.sessions.iter().filter(in_folders).map(|session| session.id.clone()).collect()
+        let in_folders = |session: &Session| session.folder_uri.as_ref().and_then(crate::debug::configuration_folder).is_some_and(|root| folders.iter().any(|folder| local_folder_key(folder) == local_folder_key(&root)));
+        self.debug.sessions.iter().filter(|session| {
+            // A managed child would redirect its stop to its parent. Never select or wait on a chain outside the prompt.
+            let mut current = *session;
+            while in_folders(current) {
+                if current.options["lifecycleManagedByParent"] != true || current.parent.is_none() {
+                    return true;
+                }
+                let Some(parent) = current.parent.as_deref().and_then(|id| self.debug.session(id)) else { break };
+                current = parent;
+            }
+            false
+        }).map(|session| session.id.clone()).collect()
     }
 
     pub(super) fn debug_remove_folders_veto(&self, folders: &[PathBuf]) -> Option<String> {
@@ -1264,7 +1275,9 @@ impl Workbench {
             self.debug.end_waiters.push((id.clone(), sender));
             ended.push(receiver);
             // The removal prompt and its waiters cover only the selected folders.
-            drop(self.terminate_session(id, false, window, cx));
+            if !self.debug.session(&id).is_some_and(|session| session.options["lifecycleManagedByParent"] == true && session.parent.is_some()) {
+                drop(self.terminate_session(id, false, window, cx));
+            }
         }
         ended
     }
@@ -1487,7 +1500,7 @@ impl Workbench {
             true => tell_waiters(waiters),
             false => cx
                 .spawn_in(window, async move |this, cx| {
-                    if let Err(message) = run_task(&this, cx, folder.as_deref(), &post_debug_task).await {
+                    if let Err(message) = run_task(&this, cx, folder.as_deref(), &post_debug_task, None).await {
                         let _ = on_workbench(&this, cx, |workbench, _, _| workbench.notify_error(message));
                     }
                     tell_waiters(waiters);
@@ -1700,7 +1713,7 @@ async fn start_compound(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     let Some(names) = compound["configurations"].as_array() else {
         return Err(crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugService#compoundMustHaveConfigurations"), "Compound must have \"configurations\" attribute set in order to start multiple configurations.").into_owned());
     };
-    if !run_task_and_check_errors(this, cx, folder.as_deref(), &compound["preLaunchTask"]).await? {
+    if !run_task_and_check_errors(this, cx, folder.as_deref(), &compound["preLaunchTask"], None).await? {
         return Ok(false);
     }
     if compound["stopAll"] == true {
@@ -1981,13 +1994,20 @@ async fn finish_session(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     let debug_type = config["type"].as_str().unwrap_or_default().to_owned();
     let registered = on_workbench(this, cx, |workbench, _, _| workbench.debug.adapter_types.contains(&debug_type))?;
     let Some(mut config) = substitute_variables(this, cx, &folder_uri, config, &inputs).await? else { return Ok(false) };
-    if root.as_ref().is_some_and(|root| root.get()) || !run_debug_tasks(this, cx, tasks, folder.as_deref(), &config).await? {
+    let pending = (root.is_some() && !config["postDebugTask"].is_null()).then(super::task_service::RequestedExecution::default);
+    if root.as_ref().is_some_and(|root| root.get()) || !run_debug_tasks(this, cx, tasks, folder.as_deref(), &config, pending.clone()).await? {
         return Ok(false);
     }
-    let Some(resolved) = resolve_with_substituted_variables(this, cx, &folder_uri, config).await? else { return Ok(false) };
+    let cleanup = pending.filter(|run| run.get().started).map(|_| config["postDebugTask"].clone());
+    let resolved = resolve_with_substituted_variables(this, cx, &folder_uri, config).await;
     if root.as_ref().is_some_and(|root| root.get()) {
+        // No session will be registered to run the paired cleanup. A pre-existing task belongs to its original caller.
+        if let Some(task) = cleanup {
+            run_task(this, cx, folder.as_deref(), &task, None).await?;
+        }
         return Ok(false);
     }
+    let Some(resolved) = resolved? else { return Ok(false) };
     config = resolved;
     let request = config["request"].as_str();
     let supported_request = request == Some("launch") || request == Some("attach");
@@ -2061,11 +2081,11 @@ async fn finish_session(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
 
 async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, session_id: &str, restart_data: Option<Value>) -> Result<(), String> {
     // debugSession.ts `saveBeforeRestart`: `options.saveBeforeRestart ?? !options.parentSession`.
-    let save_before_restart = on_workbench(this, cx, |workbench, _, _| {
+    let Some((handle, save_before_restart)) = on_workbench(this, cx, |workbench, _, _| {
         let session = workbench.debug.session(session_id)?;
-        Some(session.options["suppressSaveBeforeStart"].as_bool().map_or(session.parent.is_none(), |suppress| !suppress))
-    })?;
-    if save_before_restart == Some(true) {
+        Some((session.handle, session.options["suppressSaveBeforeStart"].as_bool().map_or(session.parent.is_none(), |suppress| !suppress)))
+    })? else { return Ok(()) };
+    if save_before_restart {
         save_all_before_debug_start(this, cx).await?;
     }
     on_workbench(this, cx, |workbench, _, _| {
@@ -2078,13 +2098,13 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     // An extension host session reloads its development window instead.
     let extension_host = on_workbench(this, cx, |workbench, _, _| Some((workbench.extension_host_debug_session(session_id)?.id.clone(), workbench.debug.session(session_id)?.configuration.clone())))?;
     if let Some((extension_session_id, configuration)) = extension_host {
-        if run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration).await? {
+        if run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration, None).await? {
             on_workbench(this, cx, |_, _, cx| super::host::run_in_extension_development_host(&extension_session_id, "workbench.action.reloadWindow", cx))?;
         }
         return Ok(());
     }
     let found = on_workbench(this, cx, |workbench, _, _| {
-        let session = workbench.debug.session(session_id)?;
+        let session = workbench.debug.session_by_handle(handle).filter(|session| !session.terminated)?;
         // A cancelled replacement cannot take over a process this adapter leaves behind. Decide before re-resolving the configuration.
         let owns_target = session.compound_root.is_some() && session.configuration["request"] == "launch"
             && session.options["lifecycleManagedByParent"] != true && session.capabilities["supportTerminateDebuggee"] == true;
@@ -2113,6 +2133,10 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
             },
             None => None,
         };
+        // Providers may decline the restart, or a different adapter may have taken over this session id.
+        if root.is_some() && (resolved.is_none() || on_workbench(this, cx, |workbench, _, _| workbench.debug.session_by_handle(handle).is_none_or(|session| session.terminated))?) {
+            return Ok(());
+        }
         if let Some(resolved) = &resolved {
             on_workbench(this, cx, |workbench, _, _| {
                 if let Some(session) = workbench.debug.session_mut(session_id) {
@@ -2135,7 +2159,7 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
         return Ok(());
     }
     if supports_restart {
-        if run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration).await? && !stopped() {
+        if run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration, None).await? && !stopped() {
             let reply = on_workbench(this, cx, |workbench, _, _| workbench.restart_request(session_id))?;
             answer(reply).await?;
         }
@@ -2149,10 +2173,15 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     })?;
     let _ = stop.await;
     cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-    if stopped() || !run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration).await? {
+    if stopped() || !run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration, None).await? {
         return Ok(());
     }
     if resolved.is_none() || stopped() {
+        return Ok(());
+    }
+    if on_workbench(this, cx, |workbench, _, _| {
+        workbench.debug.sessions.iter().chain(&workbench.debug.inactive_sessions).find(|session| session.id == session_id).is_none_or(|session| session.handle != handle)
+    })? {
         return Ok(());
     }
     on_workbench(this, cx, |workbench, window, cx| workbench.relaunch_session(session_id, window, cx))?;
