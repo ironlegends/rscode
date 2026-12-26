@@ -300,6 +300,13 @@ impl Workbench {
                 if options.is_null() {
                     options = json!({});
                 }
+                if let Some(options) = options.as_object_mut() {
+                    options.remove("compoundRoot");
+                    let parent = options.get("parentSessionID").and_then(Value::as_str).and_then(|id| self.debug.session(id));
+                    if let Some(root) = parent.and_then(|session| session.options.get("compoundRoot")) {
+                        options.insert("compoundRoot".into(), root.clone());
+                    }
+                }
                 return Outcome::Pending(self.start_debugging(folder, arg(1), options, DebugTasks::PreLaunch, window, cx));
             }
             "$stopDebugging" => return Outcome::Pending(self.stop_session(arg(0).as_str().map(str::to_owned), false, false, window, cx)),
@@ -1205,6 +1212,7 @@ impl Workbench {
 
     /// debugService.ts `stopSession`: terminate one session, or all.
     pub(crate) fn stop_session(&mut self, session_id: Option<String>, disconnect: bool, suspend: bool, window: &mut Window, cx: &mut Context<Self>) -> Reply {
+        let compound = session_id.as_deref().and_then(|id| self.debug.session(id)).and_then(|session| session.options["compoundRoot"].as_str()).map(str::to_owned);
         let ids: Vec<String> = match session_id {
             Some(id) => vec![id],
             None => self.debug.sessions.iter().map(|session| session.id.clone()).collect(),
@@ -1214,14 +1222,25 @@ impl Workbench {
         }
         let (sender, receiver) = oneshot::channel();
         let stops: Vec<Reply> = ids.into_iter().map(|id| if disconnect { self.disconnect_session(id, false, if suspend { Debuggee::Suspend } else { Debuggee::Keep }, window, cx) } else { self.terminate_session(id, false, window, cx) }).collect();
-        cx.background_executor()
-            .spawn(async move {
-                for stop in stops {
-                    let _ = stop.await;
-                }
-                let _ = sender.send(Ok(Value::Null));
-            })
-            .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            for stop in stops {
+                let _ = stop.await;
+            }
+            // debugSession.ts `terminate`/`disconnect`: notify the compound once after the explicit stop, never on restart or adapter exit.
+            if let Some(root) = compound {
+                let _ = on_workbench(&this, cx, |workbench, window, cx| {
+                    let siblings: Vec<_> = workbench.debug.sessions.iter_mut().filter(|session| session.options["compoundRoot"] == root).filter_map(|session| {
+                        session.options["compoundRoot"].take();
+                        let managed = session.options["lifecycleManagedByParent"] == true && session.parent.is_some();
+                        (!session.terminated && !managed).then(|| session.id.clone())
+                    }).collect();
+                    for sibling in siblings {
+                        drop(workbench.terminate_session(sibling, false, window, cx));
+                    }
+                });
+            }
+            let _ = sender.send(Ok(Value::Null));
+        }).detach();
         receiver
     }
 
@@ -1673,12 +1692,15 @@ async fn save_all_before_debug_start(this: &WeakEntity<Workbench>, cx: &mut Asyn
 }
 
 /// A compound: each named configuration of the same launch.json, a success only when all start.
-async fn start_compound(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, folder: Option<PathBuf>, launch: Launch, compound: Value, options: Value) -> Result<bool, String> {
+async fn start_compound(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, folder: Option<PathBuf>, launch: Launch, compound: Value, mut options: Value) -> Result<bool, String> {
     let Some(names) = compound["configurations"].as_array() else {
         return Err(crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugService#compoundMustHaveConfigurations"), "Compound must have \"configurations\" attribute set in order to start multiple configurations.").into_owned());
     };
     if !run_task_and_check_errors(this, cx, folder.as_deref(), &compound["preLaunchTask"]).await? {
         return Ok(false);
+    }
+    if compound["stopAll"] == true && let Some(options) = options.as_object_mut() {
+        options.insert("compoundRoot".into(), json!(crate::debug::generate_uuid()));
     }
     let mut all = true;
     for name in names {
@@ -2280,6 +2302,48 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.search.value.clone()), "@category:debuggers mono");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// debugService.ts `startDebugging` and debugSession.ts `terminate`: each stopAll launch has its own DebugCompoundRoot.
+    #[gpui::test]
+    fn stop_all_terminates_only_the_other_sessions_of_the_same_compound_launch(cx: &mut gpui::TestAppContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (sender, host) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.debug.adapter_types.push("mock".into());
+            cx.spawn_in(window, async move |this, cx| {
+                let configurations = ["API", "UI"].map(|name| json!({ "name": name, "type": "mock", "request": "launch" }));
+                let launch = Launch { configurations: configurations.into(), ..Default::default() };
+                let compound = json!({ "name": "API+UI", "configurations": ["API", "UI"], "stopAll": true });
+                for _ in 0..2 {
+                    assert!(start_compound(&this, cx, None, launch.clone(), compound.clone(), json!({})).await.unwrap());
+                }
+            }).detach();
+        });
+        let drive = |cx: &mut gpui::VisualTestContext| loop {
+            cx.run_until_parked();
+            let Ok(message) = host.try_recv() else { break };
+            if message.method == "$sendDAMessage" {
+                let request = &message.args[1];
+                if request["command"] == "disconnect" {
+                    assert_eq!(request["arguments"]["terminateDebuggee"], true);
+                }
+                let response = json!({ "type": "response", "request_seq": request["seq"], "command": request["command"], "success": true });
+                workbench.update_in(cx, |workbench, window, cx| workbench.accept_adapter_message(message.args[0].as_u64().unwrap() as u32, &response, window, cx));
+            } else if let Some(reply) = message.reply {
+                let _ = reply.send(Ok(if message.method == "$substituteVariables" { message.args[1].clone() } else { Value::Null }));
+            }
+        };
+        drive(cx);
+        let ids = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.debug.sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>());
+        let started = ids(cx);
+        assert_eq!(started.len(), 4);
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.stop_session(Some(started[0].clone()), false, false, window, cx)));
+        drive(cx);
+        assert_eq!(ids(cx), started[2..]);
     }
 
     /// debugSession.ts `handleStop`: `openOnDebugBreak` opens the view only for a `breakpoint` stop, and not with `suppressDebugView`.
