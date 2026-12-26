@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use super::Workbench;
 use super::debug_service::on_workbench;
 use super::problems_view::MARKERS_VIEW_ID;
-use super::task_service::{DebugTaskWait, find_folder_task};
+use super::task_service::{DebugTaskWait, RequestedExecution, find_folder_task};
 use crate::commands::Outcome;
 use crate::markers::{ERROR, ReadOptions};
 use crate::notifications::{Action, Notification, Progress, Run, Severity};
@@ -150,13 +150,14 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
             None => crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugTaskRunner#DebugTaskNotFound"), "Could not find the specified task.").into_owned(),
         });
     };
+    let requested = RequestedExecution::default();
     let (wait, mut cancelled) = on_workbench(this, cx, |workbench, window, cx| {
         let (cancel, cancelled) = oneshot::channel();
-        workbench.debug.task_cancels.retain(|cancel| !cancel.is_canceled());
-        workbench.debug.task_cancels.push(cancel);
-        (workbench.run_task_for_debug(task.clone(), window, cx), cancelled)
+        workbench.debug.task_cancels.retain(|(cancel, _)| !cancel.is_canceled());
+        workbench.debug.task_cancels.push((cancel, requested.clone()));
+        (workbench.run_task_for_debug(task.clone(), requested.clone(), window, cx), cancelled)
     })?;
-    let mut done = async move {
+    let mut done = async {
         match wait {
             DebugTaskWait::Idle => None,
             DebugTaskWait::Exit(ended) => Some(TaskSummary { exit_code: ended.await.ok().flatten(), cancelled: false }),
@@ -164,7 +165,11 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
                 Ok(false) => None,
                 Ok(true) => Some(TaskSummary { exit_code: None, cancelled: false }),
                 // A background task that ended with an exit code and never went inactive: upstream waits on.
-                Err(_) => std::future::pending().await,
+                Err(_) => {
+                    // The terminal can already belong to another task while the debugger keeps waiting.
+                    requested.take();
+                    std::future::pending().await
+                }
             },
         }
     }
@@ -179,7 +184,9 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
     let mut slow_notification = None;
     let terminate = |this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, configure: bool| {
         on_workbench(this, cx, |workbench, window, cx| {
-            workbench.terminate_task(&task, window, cx);
+            if let Some((terminal, _)) = workbench.debug_task_instance(&requested) {
+                workbench.kill_terminal(terminal, window, cx);
+            }
             if configure {
                 workbench.open_task_entry(&task, window, cx);
             }
@@ -192,13 +199,13 @@ pub(super) async fn run_task(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowC
                 terminate(this, cx, false)?;
                 break Ok(Some(CANCELLED));
             }
-            _ = not_tracked => match on_workbench(this, cx, |workbench, _, _| workbench.debug_task_started(&task))? {
-                Some(true) => {}
-                Some(false) => break Err(crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#taskNotTracked", "The task '{0}' has not exited and doesn't have a 'problemMatcher' defined. Make sure to define a problem matcher for watch tasks.", &[&task_label(task_id)])),
+            _ = not_tracked => match on_workbench(this, cx, |workbench, _, _| workbench.debug_task_instance(&requested))? {
+                Some((_, true)) => {}
+                Some((_, false)) => break Err(crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugTaskRunner#taskNotTracked", "The task '{0}' has not exited and doesn't have a 'problemMatcher' defined. Make sure to define a problem matcher for watch tasks.", &[&task_label(task_id)])),
                 None => not_tracked = timer(cx, wait_time),
             },
             _ = slow => {
-                let (launched, hide) = on_workbench(this, cx, |workbench, _, _| (workbench.debug_task_started(&task).is_some(), workbench.setting("debug.hideSlowPreLaunchWarning") == true))?;
+                let (launched, hide) = on_workbench(this, cx, |workbench, _, _| (workbench.debug_task_instance(&requested).is_some(), workbench.setting("debug.hideSlowPreLaunchWarning") == true))?;
                 if !launched {
                     slow = timer(cx, 10);
                 } else if !hide {
@@ -244,7 +251,10 @@ fn task_label(task_id: &Value) -> String {
 impl Workbench {
     /// `DebugTaskRunner.cancel`: every task run a debug start waits for ends as cancelled.
     pub(super) fn cancel_debug_tasks(&mut self) {
-        for cancel in self.debug.task_cancels.drain(..) {
+        for (cancel, requested) in self.debug.task_cancels.drain(..) {
+            let mut run = requested.get();
+            run.terminate = true;
+            requested.set(run);
             let _ = cancel.send(());
         }
     }
@@ -289,9 +299,15 @@ mod tests {
 
         let (workbench, cx) = super::super::update::tests::workbench(cx);
         workbench.update(cx, |workbench, _| workbench.commands.register("test.cancel", |_, _, _, _| Outcome::done()));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.commands.register("test.late", |_, _, _, _| panic!("input requested after Stop"));
+            let task = Task { execution: Some(json!({ "command": "echo", "options": { "cwd": "${command:test.late}" } })), ..Task::default() };
+            drop(workbench.run_task_for_debug(task, Default::default(), window, cx));
+        });
+        cx.run_until_parked();
         let mut run = |options: Value, is_background| {
             let task = Task { execution: Some(json!({ "command": "echo", "options": options })), is_background, ..Task::default() };
-            let wait = workbench.update_in(cx, |workbench, window, cx| workbench.run_task_for_debug(task, window, cx));
+            let wait = workbench.update_in(cx, |workbench, window, cx| workbench.run_task_for_debug(task, Default::default(), window, cx));
             cx.run_until_parked();
             match wait {
                 DebugTaskWait::Exit(mut ended) => ended.try_recv() == Ok(Some(None)),

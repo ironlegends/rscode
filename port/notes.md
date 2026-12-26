@@ -954,7 +954,7 @@ Scope as in the M19 Work row of port/ledger.md.
 
 - Decision (rscode#1806): `task_service.rs` (`start_task`, `launch_task`, `run_task_for_debug`) reports no exit code when input is cancelled, resolution fails or the terminal cannot start. Upstream `terminalTaskSystem.ts` (`_executeCommand`) returns zero on cancellation and `debugTaskRunner.ts` (`runTask`) waits for background events by task key. Here a prerequisite that never ran must stop its dependents and its own debug attempt, even if another instance runs later.
 
-- In `task_service.rs`, `run_dependencies` propagates cancellation to pending dependencies. If an extension terminates the request during input resolution, `start_task` skips the launch. Waiting for terminal attachment as in `terminalTaskSystem.ts` would let the command run after cancellation.
+- In `task_service.rs`, `run_dependencies` propagates cancellation to pending dependencies. Stop targets only the terminal selected by that debug attempt. During input resolution, a cancelled debug or extension request skips subsequent commands and the launch. Waiting for terminal attachment as in `terminalTaskSystem.ts` would let the command run after cancellation.
 
 - `debug.addConfiguration` (debugCommands.ts, debugEditorContribution.ts): the Run menu and picker insert only into folder `launch.json` models. An explicit workspace or user settings URI is unsupported and must not fall back to a folder. Malformed or non-object documents and non-array or duplicate `configurations` properties open without edits. A missing property is added after an undo stop.
 

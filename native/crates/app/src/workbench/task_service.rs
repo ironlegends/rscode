@@ -104,14 +104,14 @@ pub struct TaskService {
 }
 
 /// mainThreadTask.ts `IRequestedExecution`, which the run keeps when a later one of the same id takes its place.
-type RequestedExecution = Rc<Cell<Requested>>;
+pub(super) type RequestedExecution = Rc<Cell<Requested>>;
 
 #[derive(Clone, Copy, Default)]
-struct Requested {
+pub(super) struct Requested {
     /// The terminal of the instance the run selected.
     terminal: Option<u32>,
     /// `$terminateTask` asked to end it before that.
-    terminate: bool,
+    pub(super) terminate: bool,
 }
 
 /// `ITerminalData`: the `presentation.group` the terminal was created for and the `waitOnExit` of its last task.
@@ -196,6 +196,14 @@ enum TaskWaiter {
 }
 
 impl TaskWaiter {
+    fn stopped(&self) -> bool {
+        match self {
+            Self::RequiredExit(sender, owner) => sender.is_canceled() || owner.as_ref().is_some_and(|run| run.get().terminate),
+            Self::Inactive(sender) => sender.is_canceled(),
+            Self::Exit(_) => false,
+        }
+    }
+
     async fn cancelled(&mut self) {
         match self {
             Self::RequiredExit(sender, _) => sender.cancellation().await,
@@ -729,7 +737,8 @@ impl Workbench {
             false => self.task_inputs(task.workspace_folder.as_deref()),
         };
         cx.spawn_in(window, async move |workbench, cx| {
-            let resolved = super::configuration_resolver::resolve_with_interaction(&workbench, cx, &variables, "tasks", inputs.as_deref(), &Default::default()).await;
+            let stopped = || reply.stopped() || requested.as_ref().is_some_and(|run| run.get().terminate);
+            let resolved = super::configuration_resolver::resolve_with_interaction(&workbench, cx, &variables, "tasks", inputs.as_deref(), &Default::default(), stopped).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| match resolved {
                 Ok(Some(resolved)) if !requested.as_ref().is_some_and(|run| run.get().terminate) => workbench.launch_task(super::configuration_resolver::task_with_variables(task, &resolved), requested, start_id, reply, window, cx),
                 outcome => {
@@ -746,12 +755,7 @@ impl Workbench {
     /// terminalTaskSystem.ts `_executeInTerminal`: a terminal named after the task runs it.
     fn launch_task(&mut self, task: Task, requested: Option<RequestedExecution>, start_id: Option<String>, reply: TaskWaiter, window: &mut Window, cx: &mut Context<Self>) {
         // Debug Stop may have dropped this attempt while a task input was pending. Ordinary runs need no listener.
-        let stopped = match &reply {
-            TaskWaiter::RequiredExit(sender, owner) => sender.is_canceled() || owner.as_ref().is_some_and(|run| run.get().terminate),
-            TaskWaiter::Inactive(sender) => sender.is_canceled(),
-            TaskWaiter::Exit(_) => false,
-        };
-        if stopped {
+        if reply.stopped() {
             return self.abort_task_start(&task, requested, start_id, reply);
         }
         // `run`: past `runOptions.instanceLimit` (1 by default) the task does not start again; the caller waits for the
@@ -1218,29 +1222,31 @@ impl Workbench {
 
     /// debugTaskRunner.ts `runTask` on the task service: a running instance that is not busy needs nothing, a busy
     /// one is waited for until it goes inactive, else the task runs; a background run is waited for until inactive.
-    pub(super) fn run_task_for_debug(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) -> DebugTaskWait {
+    pub(super) fn run_task_for_debug(&mut self, task: Task, requested: RequestedExecution, window: &mut Window, cx: &mut Context<Self>) -> DebugTaskWait {
         let running = self.tasks.active.iter_mut().find(|active| active.task.map_key() == task.map_key());
         if running.as_ref().is_some_and(|active| !active.busy) {
             return DebugTaskWait::Idle;
         }
         if running.is_none() && !task.is_background {
             let (sender, receiver) = oneshot::channel();
-            self.run_with_waiter(task, None, TaskWaiter::RequiredExit(sender, None), window, cx);
+            self.run_with_waiter(task, Some(requested.clone()), TaskWaiter::RequiredExit(sender, Some(requested)), window, cx);
             return DebugTaskWait::Exit(receiver);
         }
         let (sender, receiver) = oneshot::channel();
         let waiter = TaskWaiter::Inactive(sender);
         if let Some(active) = running {
+            requested.set(Requested { terminal: Some(active.terminal), ..Default::default() });
             active.waiters.push(waiter);
         } else {
-            self.run_with_waiter(task, None, waiter, window, cx);
+            self.run_with_waiter(task, Some(requested), waiter, window, cx);
         }
         DebugTaskWait::Inactive(receiver)
     }
 
-    /// Whether a launched task fired `Active` (debugTaskRunner.ts `taskStarted`), `None` before it launched.
-    pub(super) fn debug_task_started(&self, task: &Task) -> Option<bool> {
-        self.tasks.active.iter().find(|active| active.task.map_key() == task.map_key()).map(|active| active.started)
+    /// The terminal selected by this debug attempt and whether it fired `Active` (debugTaskRunner.ts `taskStarted`).
+    pub(super) fn debug_task_instance(&self, requested: &RequestedExecution) -> Option<(u32, bool)> {
+        let terminal = requested.get().terminal?;
+        self.tasks.active.iter().find(|active| active.terminal == terminal).map(|active| (terminal, active.started))
     }
 
     fn apply_marker_changes(&mut self, changes: Vec<MarkerChange>, cx: &mut Context<Self>) {
@@ -1528,9 +1534,9 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| {
             workbench.tasks.active.iter_mut().for_each(|active| active.busy = false);
             let task = workbench.running_tasks().remove(0);
-            assert!(matches!(workbench.run_task_for_debug(task.clone(), window, cx), DebugTaskWait::Idle));
+            assert!(matches!(workbench.run_task_for_debug(task.clone(), Default::default(), window, cx), DebugTaskWait::Idle));
             let other = Task { workspace_folder: Some(dir.join("a")), ..task };
-            assert!(matches!(workbench.run_task_for_debug(other, window, cx), DebugTaskWait::Exit(_)));
+            assert!(matches!(workbench.run_task_for_debug(other, Default::default(), window, cx), DebugTaskWait::Exit(_)));
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
