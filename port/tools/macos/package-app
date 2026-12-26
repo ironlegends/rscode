@@ -11,14 +11,13 @@
 // Next to the app it writes the update zip and the feed entries of port/notes.md "Update feed", per platform and arch:
 //   RSCode-<display version>-darwin-<arch>.zip and darwin-<arch>-prerelease.json, and darwin-<arch>.json unless PRERELEASE=1.
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
-import { buildProduct, copyAppFiles, displayVersion, rebuildNativeModule, writeFeedEntries } from '../package/app-files.ts';
+import { dirname, join, relative } from 'node:path';
+import { buildProduct, copyAppFiles, displayVersion, rebuildNativeModule, targetDir, writeFeedEntries } from '../package/app-files.ts';
 import { vscodeSrc } from '../lib/vscode-src.ts';
 
 const root = process.cwd();
 const ref = process.env.REF ?? join(process.env.HOME!, 'Developer/vscode-ref-1.151.0');
 const extensionsDir = process.env.VSCODE_GPUI_EXTENSIONS ?? join(ref, 'extensions');
-const targetDir = resolve(root, 'native', process.env.CARGO_TARGET_DIR || 'target');
 const out = process.env.OUT ?? join(targetDir, 'RSCode.app');
 const identity = process.env.IDENTITY ?? '-';
 // VS Code's target platform names (darwin-arm64, darwin-x64), as stores/mod.rs CURRENT_TARGET_PLATFORM and the update feeds.
