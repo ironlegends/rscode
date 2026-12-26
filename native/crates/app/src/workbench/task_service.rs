@@ -903,12 +903,16 @@ impl Workbench {
             }
             None => {
                 let command_line = shell_command_line(execution);
+                let shell_args: Option<Vec<String>> = options["shellArgs"].as_array().map(|args| args.iter().filter_map(Value::as_str).map(str::to_owned).collect());
                 let (executable, mut args) = match options["executable"].as_str() {
-                    Some(shell) => (PathBuf::from(shell), options["shellArgs"].as_array().into_iter().flatten().filter_map(|arg| arg.as_str().map(str::to_owned)).collect()),
+                    Some(shell) => (PathBuf::from(shell), shell_args.unwrap_or_default()),
                     None => {
                         let profile = self.default_terminal_profile();
-                        let mut args = profile.args;
-                        args.push("-c".into());
+                        let mut args = shell_args.unwrap_or(profile.args);
+                        // terminalTaskSystem.ts _addAllArgument: only a trailing run of flags can supply -c.
+                        if !args.iter().rev().take_while(|arg| arg.starts_with('-')).any(|arg| arg.eq_ignore_ascii_case("-c")) {
+                            args.push("-c".into());
+                        }
                         (profile.path, args)
                     }
                 };
