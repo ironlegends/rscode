@@ -1330,9 +1330,14 @@ impl Workbench {
         let Some(session) = self.debug.session_mut(&session_id) else { return ready(Value::Null) };
         session.terminated = true;
         let handle = session.handle;
-        let mut arguments = json!({ "restart": restart, "terminateDebuggee": debuggee == Debuggee::Terminate });
-        if debuggee == Debuggee::Suspend {
-            arguments["suspendDebuggee"] = json!(true);
+        let mut arguments = json!({ "restart": restart });
+        // rawDebugSession.ts: an attached stopAll peer must not get a target disposition it did not advertise.
+        let attached_peer = session.compound_root.is_some() && session.configuration["request"] == "attach";
+        if !attached_peer || session.capabilities["supportTerminateDebuggee"] == true {
+            arguments["terminateDebuggee"] = json!(debuggee == Debuggee::Terminate);
+            if debuggee == Debuggee::Suspend && (!attached_peer || session.capabilities["supportSuspendDebuggee"] == true) {
+                arguments["suspendDebuggee"] = json!(true);
+            }
         }
         let reply = self.dap_request(&session_id, "disconnect", arguments);
         let (sender, receiver) = oneshot::channel();
@@ -2393,7 +2398,9 @@ mod tests {
                     continue; // The adapter stays alive without answering.
                 }
                 if request["command"] == "disconnect" {
-                    assert_eq!(request["arguments"]["terminateDebuggee"], true);
+                    let handle = message.args[0].as_u64().unwrap() as u32;
+                    let attached = workbench.read_with(cx, |workbench, _| workbench.debug.session_by_handle(handle).unwrap().configuration["request"] == "attach");
+                    assert_eq!(request["arguments"].get("terminateDebuggee"), (!attached).then_some(&Value::Bool(true)));
                 }
                 let response = json!({ "type": "response", "request_seq": request["seq"], "command": request["command"], "success": true });
                 workbench.update_in(cx, |workbench, window, cx| workbench.accept_adapter_message(message.args[0].as_u64().unwrap() as u32, &response, window, cx));
@@ -2407,7 +2414,7 @@ mod tests {
         assert_eq!(started.len(), 4);
         let child = |name: &str| ForwardedRequest {
             req: 1, proxy: "MainThreadDebugService", method: "$startDebugging".into(),
-            args: vec![Value::Null, json!({ "name": name, "type": "mock", "request": "launch" }), json!({ "parentSessionID": started[0] })],
+            args: vec![Value::Null, json!({ "name": name, "type": "mock", "request": "attach" }), json!({ "parentSessionID": started[0] })],
         };
         workbench.update_in(cx, |workbench, window, cx| {
             drop(workbench.handle_debug_request(child("worker"), window, cx));
