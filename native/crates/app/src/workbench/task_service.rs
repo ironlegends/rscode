@@ -1757,8 +1757,13 @@ mod tests {
         workbench.update(cx, |workbench, _| {
             workbench.settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
             workbench.tasks.active.extend([running("build", "a"), running("watch", "b")]);
-            let folder_uri = exthost::scan::file_uri(&dir.join("a"));
-            workbench.debug.sessions.push(crate::debug::session::Session::new("s".into(), 1, json!({ "name": "Launch", "type": "node", "request": "attach" }), json!({}), Some(folder_uri), json!({})));
+            let root = crate::debug::session::CompoundRoot::default();
+            for (id, handle, folder) in [("s", 1, "a"), ("peer", 2, "b")] {
+                let folder_uri = exthost::scan::file_uri(&dir.join(folder));
+                let mut session = crate::debug::session::Session::new(id.into(), handle, json!({ "name": "Launch", "type": "node", "request": "attach" }), json!({}), Some(folder_uri), json!({}));
+                session.compound_root = Some(root.clone());
+                workbench.debug.sessions.push(session);
+            }
         });
         let folders = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.workspace().unwrap().folders.iter().map(|folder| folder.name.clone()).collect::<Vec<_>>());
         let remove_first = |force: bool, cx: &mut gpui::VisualTestContext| {
@@ -1781,6 +1786,9 @@ mod tests {
         remove_first(false, cx);
         answer(0, cx);
         assert_eq!(folders(cx), ["a", "b"], "the folder stays until the debug session ended");
+        assert!(workbench.read_with(cx, |workbench, _| !workbench.debug.session("peer").unwrap().terminated), "the other folder keeps its session");
+        // Let the peer exit before changing the first folder triggers a separate extension host restart prompt.
+        workbench.update_in(cx, |workbench, window, cx| workbench.session_ended("peer", window, cx));
         workbench.update_in(cx, |workbench, window, cx| workbench.session_ended("s", window, cx));
         cx.run_until_parked();
         assert_eq!(folders(cx), ["b"]);

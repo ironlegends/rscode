@@ -1263,7 +1263,8 @@ impl Workbench {
             let (sender, receiver) = oneshot::channel();
             self.debug.end_waiters.push((id.clone(), sender));
             ended.push(receiver);
-            drop(self.stop_session(Some(id), false, false, window, cx));
+            // The removal prompt and its waiters cover only the selected folders.
+            drop(self.terminate_session(id, false, window, cx));
         }
         ended
     }
@@ -2084,9 +2085,12 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     }
     let found = on_workbench(this, cx, |workbench, _, _| {
         let session = workbench.debug.session(session_id)?;
-        Some((session.folder_uri.clone(), session.configuration.clone(), session.unresolved_configuration.clone(), session.capabilities["supportsRestartRequest"] == true, session.compound_root.clone()))
+        // A cancelled replacement cannot take over a process this adapter leaves behind. Decide before re-resolving the configuration.
+        let owns_target = session.compound_root.is_some() && session.configuration["request"] == "launch"
+            && session.options["lifecycleManagedByParent"] != true && session.capabilities["supportTerminateDebuggee"] == true;
+        Some((session.folder_uri.clone(), session.configuration.clone(), session.unresolved_configuration.clone(), session.capabilities["supportsRestartRequest"] == true, session.compound_root.clone(), owns_target))
     })?;
-    let Some((folder_uri, configuration, unresolved_before, supports_restart, root)) = found else { return Ok(()) };
+    let Some((folder_uri, configuration, unresolved_before, supports_restart, root, owns_target)) = found else { return Ok(()) };
     let stopped = || root.as_ref().is_some_and(|root| root.get());
     let launch = match folder_uri.as_ref().and_then(crate::debug::configuration_folder) {
         Some(folder) => Some(on_workbench(this, cx, |workbench, _, _| workbench.folder_launch(&folder))?),
@@ -2140,7 +2144,7 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     let should_focus = on_workbench(this, cx, |workbench, _, _| workbench.debug.focus.session.as_deref() == Some(session_id))?;
     // #55064: an automatic restart disconnects, a restart by the user terminates.
     let stop = on_workbench(this, cx, |workbench, window, cx| match restart_data {
-        Some(_) => workbench.disconnect_session(session_id.to_owned(), true, Debuggee::Keep, window, cx),
+        Some(_) => workbench.disconnect_session(session_id.to_owned(), true, if owns_target { Debuggee::Terminate } else { Debuggee::Keep }, window, cx),
         None => workbench.terminate_session(session_id.to_owned(), true, window, cx),
     })?;
     let _ = stop.await;
