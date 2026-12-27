@@ -50,6 +50,8 @@ pub struct ProblemCollector {
     has_started: bool,
     /// Output not ended by a line break yet.
     partial_line: String,
+    /// A watch pattern already consumed the pending line unless the next read confirms a wrap.
+    watch_reported: bool,
 }
 
 impl ProblemCollector {
@@ -83,6 +85,7 @@ impl ProblemCollector {
             active_background: BTreeSet::new(),
             has_started: false,
             partial_line: String::new(),
+            watch_reported: false,
         };
         if !collector.is_watching() {
             let owners: Vec<String> = collector.apply_to_by_owner.keys().cloned().collect();
@@ -120,6 +123,13 @@ impl ProblemCollector {
         let repaint = conpty.filter(|&(_, rows)| rows > 1 && self.partial_line.contains('\r')).map(|(cols, rows)| (cols, format!("\r\n\x1b[{};{cols}H", rows - 1)));
         while let Some(offset) = self.partial_line[start..].find(['\n', '\r']) {
             let index = start + offset;
+            // An OSC title can contain line breaks and span PTY reads.
+            if let Some((_, title)) = self.partial_line[..index].rsplit_once("\x1b]")
+                && !title.contains('\x07') && !title.contains("\x1b\\")
+            {
+                start = index + 1;
+                continue;
+            }
             let end = &self.partial_line[index..];
             let mut pending = false;
             // On scroll ConPTY moves back to the previous row's last column and rewrites that cell.
@@ -129,15 +139,19 @@ impl ProblemCollector {
                     && self.partial_line[..index].ends_with(cell)
                 {
                     self.partial_line.drain(index..index + repaint.len() + cell.len_utf8());
+                    self.watch_reported = false;
                     start = index;
                     continue;
                 }
                 pending = repaint.starts_with(end);
             }
             let line = strip_ansi(&self.partial_line[..index]);
-            // A repaint can span reads, but a watch cycle must fire even if the process goes quiet.
-            let mut watches = self.matchers.iter().filter_map(|m| m.matcher.watching.as_ref());
-            if pending && !watches.any(|w| w.begins.regexp.find(&line).is_some() || w.ends.regexp.find(&line).is_some()) {
+            if pending {
+                // A quiet watcher must signal now, but its prefix can still be part of a wrapped diagnostic.
+                if !self.watch_reported && self.is_watching() {
+                    self.watch_reported = self.try_begin(&line, markers, changes, &mut events) || self.try_finish(&line, markers, changes, &mut events);
+                }
+                self.reset_current_resource(changes);
                 break;
             }
             let after = index + if end.starts_with("\r\n") { 2 } else { 1 };
@@ -150,6 +164,9 @@ impl ProblemCollector {
 
     pub fn process_line(&mut self, line: &str, markers: &dyn Markers, changes: &mut Vec<MarkerChange>) -> Vec<CollectorEvent> {
         let mut events = Vec::new();
+        if std::mem::take(&mut self.watch_reported) {
+            return events;
+        }
         if self.is_watching() {
             if self.try_begin(line, markers, changes, &mut events) || self.try_finish(line, markers, changes, &mut events) {
                 return events;
@@ -430,7 +447,7 @@ mod tests {
         let service = Service { existing: vec![PathBuf::from("/old.go"), PathBuf::from("/a.go")] };
         let mut collector = ProblemCollector::new(vec![matcher(&registry, false)], &service);
         let mut changes = Vec::new();
-        collector.process_output("\x1b[31m/a.go:1: x\x1b[0m\r\n/a.go:2: y\n/b.go:3: z", None, &service, &mut changes);
+        collector.process_output("\x1b]0;title\n/hidden.go:1: hidden\x07\x1b[31m/a.go:1: x\x1b[0m\r\n/a.go:2: y\n/b.go:3: z", None, &service, &mut changes);
         assert!(changes.is_empty(), "the file is delivered once another file starts, and the last line has no break yet");
         collector.done(&service, &mut changes);
         let MarkerChange::Set { resource, markers, .. } = &changes[0] else { panic!() };
@@ -448,8 +465,8 @@ mod tests {
         for chunk in ["/src/mai\r\n", "\x1b[2;", "8Hin.go:2: x\r\n\x1b[2;8H/b.go:3: y\r\n"] {
             collector.process_output(chunk, Some((8, 3)), &service, &mut changes);
         }
+        assert!(matches!(changes.first(), Some(MarkerChange::Set { resource, .. }) if resource == std::path::Path::new("/src/main.go")));
         collector.done(&service, &mut changes);
-        assert!(matches!(&changes[0], MarkerChange::Set { resource, .. } if resource == std::path::Path::new("/src/main.go")));
         assert_eq!(collector.number_of_matches, 2);
     }
 
@@ -459,9 +476,11 @@ mod tests {
         let service = Service { existing: vec![PathBuf::from("/old.go")] };
         let mut collector = ProblemCollector::new(vec![matcher(&registry, true)], &service);
         let mut changes = Vec::new();
-        let events = collector.process_output("start\n/a.go:1: x\nend\r\n\x1b[3;3H", Some((3, 4)), &service, &mut changes);
-        assert_eq!(events, [CollectorEvent::BackgroundProcessingBegins, CollectorEvent::BackgroundProcessingEnds]);
-        assert!(matches!(&changes[0], MarkerChange::Set { resource, .. } if resource == std::path::Path::new("/a.go")));
+        let first = collector.process_output("start\r\n\x1b[3;", Some((3, 4)), &service, &mut changes);
+        assert_eq!(first, [CollectorEvent::BackgroundProcessingBegins]);
+        let rest = collector.process_output("3Ht.go:1: x\nend\r\n\x1b[3;3H", Some((3, 4)), &service, &mut changes);
+        assert_eq!(rest, [CollectorEvent::BackgroundProcessingEnds]);
+        assert!(matches!(&changes[0], MarkerChange::Set { resource, .. } if resource == std::path::Path::new("/start.go")));
         assert_eq!(changes[1], MarkerChange::Remove { owner: "go".into(), resources: vec!["/old.go".into()] });
     }
 }
