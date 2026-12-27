@@ -112,18 +112,37 @@ impl ProblemCollector {
         events
     }
 
-    /// Splits terminal output into lines (`LineDecoder` over the data with escapes removed) and processes each.
-    pub fn process_output(&mut self, data: &str, markers: &dyn Markers, changes: &mut Vec<MarkerChange>) -> Vec<CollectorEvent> {
-        let text = strip_ansi(data);
-        self.partial_line.push_str(&text);
+    /// `lineDataEventAddon.ts` feeds logical lines to the matcher, including rows wrapped by ConPTY.
+    pub fn process_output(&mut self, data: &str, conpty: Option<(usize, usize)>, markers: &dyn Markers, changes: &mut Vec<MarkerChange>) -> Vec<CollectorEvent> {
+        self.partial_line.push_str(data);
         let mut events = Vec::new();
-        while let Some(index) = self.partial_line.find(['\n', '\r']) {
-            let line: String = self.partial_line[..index].to_owned();
-            let mut rest = &self.partial_line[index + 1..];
-            if self.partial_line.as_bytes()[index] == b'\r' && rest.starts_with('\n') {
-                rest = &rest[1..];
+        let mut start = 0;
+        let repaint = conpty.filter(|&(_, rows)| rows > 1 && self.partial_line.contains('\r')).map(|(cols, rows)| (cols, format!("\r\n\x1b[{};{cols}H", rows - 1)));
+        while let Some(offset) = self.partial_line[start..].find(['\n', '\r']) {
+            let index = start + offset;
+            let end = &self.partial_line[index..];
+            let mut pending = false;
+            // On scroll ConPTY moves back to the previous row's last column and rewrites that cell.
+            if let Some((cols, repaint)) = &repaint && index >= *cols {
+                if let Some(next) = end.strip_prefix(repaint)
+                    && let Some(cell) = next.chars().next()
+                    && self.partial_line[..index].ends_with(cell)
+                {
+                    self.partial_line.drain(index..index + repaint.len() + cell.len_utf8());
+                    start = index;
+                    continue;
+                }
+                pending = repaint.starts_with(end);
             }
-            self.partial_line = rest.to_owned();
+            let line = strip_ansi(&self.partial_line[..index]);
+            // A repaint can span reads, but a watch cycle must fire even if the process goes quiet.
+            let mut watches = self.matchers.iter().filter_map(|m| m.matcher.watching.as_ref());
+            if pending && !watches.any(|w| w.begins.regexp.find(&line).is_some() || w.ends.regexp.find(&line).is_some()) {
+                break;
+            }
+            let after = index + if end.starts_with("\r\n") { 2 } else { 1 };
+            self.partial_line.drain(..after);
+            start = 0;
             events.extend(self.process_line(&line, markers, changes));
         }
         events
@@ -158,8 +177,8 @@ impl ProblemCollector {
     /// `done`: the last partial line, then every marker, then the files of the previous run the run did not report.
     pub fn done(&mut self, markers: &dyn Markers, changes: &mut Vec<MarkerChange>) {
         if !self.partial_line.is_empty() {
-            let line = std::mem::take(&mut self.partial_line);
-            self.process_line(&line, markers, changes);
+            let line = strip_ansi(&std::mem::take(&mut self.partial_line));
+            self.process_line(line.trim_end_matches(['\r', '\n']), markers, changes);
         }
         if self.is_watching() {
             let owners: Vec<String> = self.apply_to_by_owner.keys().cloned().collect();
@@ -411,7 +430,7 @@ mod tests {
         let service = Service { existing: vec![PathBuf::from("/old.go"), PathBuf::from("/a.go")] };
         let mut collector = ProblemCollector::new(vec![matcher(&registry, false)], &service);
         let mut changes = Vec::new();
-        collector.process_output("\x1b[31m/a.go:1: x\x1b[0m\r\n/a.go:2: y\n/b.go:3: z", &service, &mut changes);
+        collector.process_output("\x1b[31m/a.go:1: x\x1b[0m\r\n/a.go:2: y\n/b.go:3: z", None, &service, &mut changes);
         assert!(changes.is_empty(), "the file is delivered once another file starts, and the last line has no break yet");
         collector.done(&service, &mut changes);
         let MarkerChange::Set { resource, markers, .. } = &changes[0] else { panic!() };
@@ -422,12 +441,25 @@ mod tests {
     }
 
     #[test]
+    fn conpty_repaints_the_last_cell_when_a_task_line_wraps() {
+        let service = Service { existing: Vec::new() };
+        let mut collector = ProblemCollector::new(vec![matcher(&Registry::new(&[]), false)], &service);
+        let mut changes = Vec::new();
+        for chunk in ["/src/mai\r\n", "\x1b[2;", "8Hin.go:2: x\r\n\x1b[2;8H/b.go:3: y\r\n"] {
+            collector.process_output(chunk, Some((8, 3)), &service, &mut changes);
+        }
+        collector.done(&service, &mut changes);
+        assert!(matches!(&changes[0], MarkerChange::Set { resource, .. } if resource == std::path::Path::new("/src/main.go")));
+        assert_eq!(collector.number_of_matches, 2);
+    }
+
+    #[test]
     fn a_background_cycle_begins_and_ends_with_its_patterns() {
         let registry = Registry::new(&[]);
         let service = Service { existing: vec![PathBuf::from("/old.go")] };
         let mut collector = ProblemCollector::new(vec![matcher(&registry, true)], &service);
         let mut changes = Vec::new();
-        let events = collector.process_output("start\n/a.go:1: x\nend\n", &service, &mut changes);
+        let events = collector.process_output("start\n/a.go:1: x\nend\r\n\x1b[3;3H", Some((3, 4)), &service, &mut changes);
         assert_eq!(events, [CollectorEvent::BackgroundProcessingBegins, CollectorEvent::BackgroundProcessingEnds]);
         assert!(matches!(&changes[0], MarkerChange::Set { resource, .. } if resource == std::path::Path::new("/a.go")));
         assert_eq!(changes[1], MarkerChange::Remove { owner: "go".into(), resources: vec!["/old.go".into()] });

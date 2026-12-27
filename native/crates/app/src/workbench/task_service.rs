@@ -976,7 +976,8 @@ impl Workbench {
         let Some(index) = self.tasks.active.iter().position(|active| active.terminal == terminal) else { return };
         let Some(mut collector) = self.tasks.active[index].collector.take() else { return };
         let mut changes = Vec::new();
-        let events = collector.process_output(text, &WorkbenchMarkers(self), &mut changes);
+        let conpty = self.terminal_view.instance(terminal).filter(|t| cfg!(windows) && !t.launch.extension_pty).map(|t| (t.term.columns(), t.term.screen_lines()));
+        let events = collector.process_output(text, conpty, &WorkbenchMarkers(self), &mut changes);
         for event in events {
             match event {
                 CollectorEvent::BackgroundProcessingBegins => {
