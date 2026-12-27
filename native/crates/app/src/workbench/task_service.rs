@@ -187,18 +187,34 @@ pub(super) struct ActiveTask {
     started: bool,
 }
 
+impl ActiveTask {
+    fn add_waiter(&mut self, waiter: TaskWaiter) {
+        if self.started && !self.busy && waiter.waits_for_inactive() {
+            waiter.finish(Some(0));
+        } else {
+            self.waiters.push(waiter);
+        }
+    }
+}
+
 /// Keep the debug wait with this launch through input resolution, then with the instance it selected.
 enum TaskWaiter {
     Exit(oneshot::Sender<Option<i32>>),
     /// Debug prerequisites and their dependencies require a listener. A dependency also follows the requesting extension.
     RequiredExit(oneshot::Sender<Option<i32>>, Option<RequestedExecution>),
+    /// terminalTaskSystem.ts `_createInactiveDependencyPromise`: race readiness against the real exit code.
+    BackgroundDependency(oneshot::Sender<Option<i32>>, Option<RequestedExecution>),
     Inactive(oneshot::Sender<bool>),
 }
 
 impl TaskWaiter {
+    fn waits_for_inactive(&self) -> bool {
+        matches!(self, Self::Inactive(_) | Self::BackgroundDependency(..))
+    }
+
     fn stopped(&self) -> bool {
         match self {
-            Self::RequiredExit(sender, owner) => sender.is_canceled() || owner.as_ref().is_some_and(|run| run.get().terminate),
+            Self::RequiredExit(sender, owner) | Self::BackgroundDependency(sender, owner) => sender.is_canceled() || owner.as_ref().is_some_and(|run| run.get().terminate),
             Self::Inactive(sender) => sender.is_canceled(),
             Self::Exit(_) => false,
         }
@@ -206,7 +222,7 @@ impl TaskWaiter {
 
     async fn cancelled(&mut self) {
         match self {
-            Self::RequiredExit(sender, _) => sender.cancellation().await,
+            Self::RequiredExit(sender, _) | Self::BackgroundDependency(sender, _) => sender.cancellation().await,
             Self::Inactive(sender) => sender.cancellation().await,
             Self::Exit(_) => std::future::pending().await,
         }
@@ -214,7 +230,7 @@ impl TaskWaiter {
 
     fn finish(self, code: Option<i32>) {
         match self {
-            Self::Exit(reply) | Self::RequiredExit(reply, _) => {
+            Self::Exit(reply) | Self::RequiredExit(reply, _) | Self::BackgroundDependency(reply, _) => {
                 let _ = reply.send(code);
             }
             Self::Inactive(reply) => {
@@ -668,6 +684,13 @@ impl Workbench {
     }
 
     fn run_trusted_task(&mut self, task: Task, requested: Option<RequestedExecution>, reply: TaskWaiter, window: &mut Window, cx: &mut Context<Self>) {
+        // terminalTaskSystem.ts `_getDependencyPromise`: reuse the running watcher before resolving its inputs again.
+        if matches!(reply, TaskWaiter::BackgroundDependency(..))
+            && let Some(active) = self.tasks.active.iter_mut().rfind(|active| active.task.map_key() == task.map_key())
+        {
+            active.add_waiter(reply);
+            return;
+        }
         // `CustomExecutionAccepted` (`reserveCustomExecution`): the host keeps a custom execution's callback from
         // the moment the run is accepted, before its dependencies, until `$OnDidEndTask` with the start id.
         let custom = task.execution.as_ref().is_some_and(|execution| execution["customExecution"] == "customExecution");
@@ -696,7 +719,7 @@ impl Workbench {
             }
             // Dropping the dependency waits cancels pending inputs down the same chain.
             let owner = match &reply {
-                TaskWaiter::RequiredExit(_, owner) => owner.clone(),
+                TaskWaiter::RequiredExit(_, owner) | TaskWaiter::BackgroundDependency(_, owner) => owner.clone(),
                 _ => requested.clone(),
             };
             let mut reply = reply;
@@ -764,12 +787,7 @@ impl Workbench {
         let limit = task.run_options["instanceLimit"].as_u64().unwrap_or(1).max(1) as usize;
         if task.execution.is_some() && instances.len() >= limit {
             let newest = *instances.last().expect("the limit is at least one instance");
-            let active = &mut self.tasks.active[newest];
-            if matches!(reply, TaskWaiter::Inactive(_)) && active.started && !active.busy {
-                reply.finish(Some(0));
-            } else {
-                active.waiters.push(reply);
-            }
+            self.tasks.active[newest].add_waiter(reply);
             if let Some(start_id) = start_id {
                 self.host.send("ExtHostTask", "$OnDidEndTask", vec![json!({ "id": task.id, "task": task.to_dto() }), json!(start_id)]);
             }
@@ -1065,8 +1083,10 @@ impl Workbench {
                     self.task_status_active(terminal, true);
                 }
                 CollectorEvent::BackgroundProcessingEnds => {
+                    // An activeOnStart matcher began in about_to_start, before the first output line.
+                    self.tasks.active[index].started = true;
                     self.tasks.active[index].busy = false;
-                    for waiter in self.tasks.active[index].waiters.extract_if(.., |waiter| matches!(waiter, TaskWaiter::Inactive(_))) {
+                    for waiter in self.tasks.active[index].waiters.extract_if(.., |waiter| waiter.waits_for_inactive()) {
                         waiter.finish(Some(0));
                     }
                     self.task_status_inactive(terminal, &collector);
@@ -1301,7 +1321,8 @@ async fn run_dependencies(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindo
     let mut started = Vec::new();
     for task in dependencies {
         let (sender, ended) = oneshot::channel();
-        let Ok(()) = workbench.update_in(cx, |workbench, window, cx| workbench.run_with_waiter(task, None, TaskWaiter::RequiredExit(sender, owner.clone()), window, cx)) else { return false };
+        let waiter = if task.is_background { TaskWaiter::BackgroundDependency(sender, owner.clone()) } else { TaskWaiter::RequiredExit(sender, owner.clone()) };
+        let Ok(()) = workbench.update_in(cx, |workbench, window, cx| workbench.run_with_waiter(task, None, waiter, window, cx)) else { return false };
         if in_sequence {
             if ended.await.ok().flatten() != Some(0) {
                 return false;
@@ -1813,6 +1834,45 @@ mod tests {
         let exit = request("MainThreadTerminalService", "$sendProcessExit", vec![json!(terminal), json!(0)]);
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_terminal_request(exit, window, cx)));
         assert_eq!(events(cx), ended);
+    }
+
+    /// terminalTaskSystem.test.ts: a background dependency completes on readiness or the actual exit, whichever comes first.
+    #[gpui::test]
+    fn a_background_dependency_can_be_ready_before_it_exits(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = super::super::update::tests::workbench(cx);
+        let watch = Task {
+            id: "watch".into(),
+            is_background: true,
+            execution: Some(json!({ "customExecution": "customExecution" })),
+            run_options: json!({ "instanceLimit": 2 }),
+            problem_matchers: vec![json!({
+                "owner": "watch", "pattern": { "regexp": "^(.*):(.*)$", "file": 1, "message": 2 },
+                "background": { "activeOnStart": true, "beginsPattern": "^busy$", "endsPattern": "^ready$" }
+            })],
+            ..Task::default()
+        };
+        let depend = |cx: &mut gpui::VisualTestContext| {
+            let task = watch.clone();
+            let wait = workbench.update_in(cx, |_, window, cx| cx.spawn_in(window, async move |workbench, cx| run_dependencies(&workbench, cx, vec![task], true, None).await));
+            cx.run_until_parked();
+            wait
+        };
+        let mut first = depend(cx);
+        let terminal = workbench.read_with(cx, |workbench, _| workbench.tasks.active[0].terminal);
+        assert!((&mut first).now_or_never().is_none());
+        workbench.update(cx, |workbench, cx| workbench.task_output(terminal, "ready\n", cx));
+        cx.run_until_parked();
+        assert_eq!(first.now_or_never(), Some(true));
+        assert_eq!(depend(cx).now_or_never(), Some(true), "already inactive");
+        workbench.update(cx, |workbench, cx| workbench.task_output(terminal, "busy\n", cx));
+        let mut next = depend(cx);
+        assert!((&mut next).now_or_never().is_none());
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert_eq!(workbench.running_tasks().len(), 1);
+            workbench.task_process_exited(terminal, Some(7), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(next.now_or_never(), Some(false), "exit before readiness");
     }
 
     /// terminalTaskSystem.ts `_executeCommand` resolves the matchers' `${workspaceFolder}` (`_collectMatcherVariables`)
