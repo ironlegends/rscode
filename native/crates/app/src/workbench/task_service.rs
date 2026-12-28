@@ -189,7 +189,9 @@ pub(super) struct ActiveTask {
 
 impl ActiveTask {
     fn add_waiter(&mut self, waiter: TaskWaiter) {
-        if self.started && !self.busy && waiter.waits_for_inactive() {
+        // terminalTaskSystem.ts `_getDependencyPromise`: ProblemMatcherFoundErrors supersedes Inactive for later dependencies.
+        let failed_cycle = matches!(waiter, TaskWaiter::BackgroundDependency(..)) && self.collector.as_ref().is_some_and(|collector| collector.last_cycle_had_errors);
+        if self.started && !self.busy && waiter.waits_for_inactive() && !failed_cycle {
             waiter.finish(Some(0));
         } else {
             self.waiters.push(waiter);
@@ -1846,7 +1848,7 @@ mod tests {
             execution: Some(json!({ "customExecution": "customExecution" })),
             run_options: json!({ "instanceLimit": 2 }),
             problem_matchers: vec![json!({
-                "owner": "watch", "pattern": { "regexp": "^(.*):(.*)$", "file": 1, "message": 2 },
+                "owner": "watch", "pattern": { "regexp": r"^(.*):(\d+): (.*)$", "file": 1, "line": 2, "message": 3 },
                 "background": { "activeOnStart": true, "beginsPattern": "^busy$", "endsPattern": "^ready$" }
             })],
             ..Task::default()
@@ -1860,9 +1862,14 @@ mod tests {
         let mut first = depend(cx);
         let terminal = workbench.read_with(cx, |workbench, _| workbench.tasks.active[0].terminal);
         assert!((&mut first).now_or_never().is_none());
-        workbench.update(cx, |workbench, cx| workbench.task_output(terminal, "ready\n", cx));
+        workbench.update(cx, |workbench, cx| workbench.task_output(terminal, "build.ts:1: error\nready\n", cx));
         cx.run_until_parked();
-        assert_eq!(first.now_or_never(), Some(true));
+        assert_eq!(first.now_or_never(), Some(true), "Inactive precedes ProblemMatcherFoundErrors");
+        let mut retry = depend(cx);
+        assert!((&mut retry).now_or_never().is_none(), "a later dependency must wait after errors");
+        workbench.update(cx, |workbench, cx| workbench.task_output(terminal, "busy\nready\n", cx));
+        cx.run_until_parked();
+        assert_eq!(retry.now_or_never(), Some(true));
         assert_eq!(depend(cx).now_or_never(), Some(true), "already inactive");
         workbench.update(cx, |workbench, cx| workbench.task_output(terminal, "busy\n", cx));
         let mut next = depend(cx);
