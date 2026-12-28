@@ -1635,9 +1635,12 @@ impl Workbench {
                 workbench.selecting_text = None;
                 workbench.cancel_text_drag(cx);
             }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|workbench, _, _, cx| {
+            .on_mouse_up_out(MouseButton::Left, cx.listener(move |workbench, _, _, cx| {
                 workbench.selecting_text = None;
-                workbench.cancel_text_drag(cx);
+                // Outside releases run in capture, before the focused editor's row can handle the drop.
+                if workbench.row_editor_active(model_id) {
+                    workbench.cancel_text_drag(cx);
+                }
             }))
             .child(
                 canvas(
@@ -4323,6 +4326,57 @@ mod tests {
         let settings = Arc::new(Mutex::new(settings));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
         (dir, workbench, cx)
+    }
+
+    /// dnd.ts _onEditorMouseDrop: releasing over text moves the selection in the editor that owns the drag.
+    fn drag_selection_onto_text(cx: &mut TestAppContext, split: bool) {
+        use crate::editor::{Position, Selection};
+        use gpui::{Modifiers, MouseButton, point, px};
+
+        let (dir, workbench, cx) = workbench_in(if split { "drag-split" } else { "drag" }, "{}", cx);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "abcDEFghi\n123456").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(file, true, window, cx);
+            if split {
+                workbench.execute_command("workbench.action.splitEditor", vec![], window, cx);
+                assert_eq!(workbench.groups_in_grid_order().len(), 2);
+            }
+            workbench.editors.active_mut().unwrap().set_selections(vec![Selection { anchor: Position::new(0, 3), head: Position::new(0, 6) }]);
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (model_id, metrics) = workbench.update_in(cx, |workbench, window, _| {
+            let editor = workbench.editors.active().unwrap();
+            (editor.model_id, workbench.editor_metrics(editor, window))
+        });
+        let area = cx.debug_bounds(format!("text-area-{model_id}").leak()).unwrap();
+        let at = |line: f32, column: f32| area.origin + point(px(metrics.content_left() + column * metrics.char_width), px((line + 0.5) * metrics.line_height));
+        cx.simulate_mouse_down(at(0., 4.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(0., 5.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(1., 3.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| assert_eq!(workbench.text_drag.as_ref().unwrap().target, Some(Position::new(1, 3))));
+        cx.simulate_mouse_up(at(1., 3.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert!(workbench.text_drag.is_none());
+            let editor = workbench.editors.active().unwrap();
+            assert_eq!(editor.document().lines, ["abcghi", "123DEF456"]);
+            assert_eq!(editor.selection(), Selection { anchor: Position::new(1, 3), head: Position::new(1, 6) });
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn releasing_selected_text_moves_it_in_the_editor(cx: &mut TestAppContext) {
+        drag_selection_onto_text(cx, false);
+    }
+
+    #[gpui::test]
+    fn releasing_selected_text_moves_it_in_the_active_split_editor(cx: &mut TestAppContext) {
+        drag_selection_onto_text(cx, true);
     }
 
     /// #886: a click on the right half of the letter before a zero-width non-joiner puts the caret before the joiner, so
