@@ -1604,25 +1604,28 @@ impl Workbench {
         Some((count, message))
     }
 
-    /// Downloads a gallery icon once; the row shows it when it arrives, drawn again by `view`.
-    pub(super) fn request_extension_icon(&mut self, url: &str, view: gpui::EntityId, cx: &mut Context<Self>) {
-        if self.extensions_viewlet.icons.contains_key(url) {
+    /// extensionsWidgets.ts `ExtensionIconWidget`: try the fallback on error, caching either image under the primary URL.
+    pub(super) fn request_extension_icon(&mut self, icon: &exthost::stores::Asset, view: gpui::EntityId, cx: &mut Context<Self>) {
+        if self.extensions_viewlet.icons.contains_key(&icon.uri) {
             return;
         }
-        self.extensions_viewlet.icons.insert(url.to_owned(), None);
-        let url = url.to_owned();
-        let fetch = {
-            let url = url.clone();
-            cx.background_executor().spawn(async move {
-                let response = exthost::request::request(&exthost::request::Request { url: &url, method: "GET", headers: &[], body: None, timeout: Duration::from_secs(30) })?;
-                anyhow::ensure!(response.status == 200, "status {}", response.status);
-                Ok(response.body)
-            })
-        };
+        self.extensions_viewlet.icons.insert(icon.uri.clone(), None);
+        let icon = icon.clone();
+        let fetch = cx.background_executor().spawn(async move {
+            let get = |url: &str| {
+                let response = exthost::request::request(&exthost::request::Request { url, method: "GET", headers: &[], body: None, timeout: Duration::from_secs(30) }).ok()?;
+                if response.status != 200 {
+                    return None;
+                }
+                Some(Arc::new(Image::from_bytes(image_format(&response.body)?, response.body)))
+            };
+            let fallback = (!icon.fallback_uri.is_empty() && icon.fallback_uri != icon.uri).then_some(icon.fallback_uri.as_str());
+            let image = get(&icon.uri).or_else(|| fallback.and_then(get));
+            (icon.uri, image)
+        });
         cx.spawn(async move |workbench, cx| {
-            let bytes: anyhow::Result<Vec<u8>> = fetch.await;
+            let (url, image) = fetch.await;
             let _ = workbench.update(cx, |workbench, cx| {
-                let image = bytes.ok().and_then(|bytes| image_format(&bytes).map(|format| Arc::new(Image::from_bytes(format, bytes))));
                 workbench.extensions_viewlet.icons.insert(url, image);
                 App::notify(cx, view);
             });
