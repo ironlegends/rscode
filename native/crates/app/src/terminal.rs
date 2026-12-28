@@ -54,6 +54,7 @@ pub struct ShellLaunchConfig {
     /// terminalTaskSystem.ts: cmd shell tasks supply an already quoted command line.
     #[cfg(windows)]
     pub windows_verbatim_args: bool,
+    pub injected_args: Option<Vec<String>>,
     pub cwd: PathBuf,
     pub env: HashMap<String, String>,
     pub icon: Option<String>,
@@ -282,7 +283,8 @@ impl TerminalInstance {
         let (sender, receiver) = unbounded();
         let flow_control = FlowControl::new();
         let launch = &self.launch;
-        match Pty::spawn(&launch.executable, &launch.args, #[cfg(windows)] launch.windows_verbatim_args, &launch.cwd, &launch.env, cols, rows, conpty_inherit_cursor, sender, flow_control.clone()) {
+        let args = launch.injected_args.as_ref().unwrap_or(&launch.args);
+        match Pty::spawn(&launch.executable, args, #[cfg(windows)] launch.windows_verbatim_args, &launch.cwd, &launch.env, cols, rows, conpty_inherit_cursor, sender, flow_control.clone()) {
             Ok(pty) => {
                 self.pid = Some(pty.pid);
                 self.pty = Some(pty);
