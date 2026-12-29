@@ -164,6 +164,11 @@ pub(crate) fn guess_compositor() -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn missing_display() -> bool {
+    std::env::var_os("GPUI_HEADLESS").is_none() && guess_compositor() == "headless"
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -256,6 +261,11 @@ fn main() -> anyhow::Result<()> {
     }
     if launch::send_to_running_instance(&socket, &args, &working_dir) {
         return Ok(());
+    }
+    // A shell without a display can forward to an existing window, but must not claim the socket itself.
+    #[cfg(target_os = "linux")]
+    if missing_display() {
+        anyhow::bail!("Missing X server or $DISPLAY");
     }
     let launches = launch::listen(&socket);
     #[cfg(unix)]
