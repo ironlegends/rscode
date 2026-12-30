@@ -897,7 +897,19 @@ impl Workbench {
                 if event.click_count() == 2 {
                     // multiEditorTabsControl.ts: the tab stops its double click, which the tabs container takes for a new editor.
                     cx.stop_propagation();
-                    workbench.editors.pin(index);
+                    // multiEditorTabsControl.ts: a double click pins a preview editor; on a pinned one it toggles the
+                    // group sizes per `workbench.editor.doubleClickTabToToggleEditorGroupSizes` (editor.ts: expand by
+                    // default, an unknown value falls back to it). The press already focused this group, so the toggle
+                    // commands act on it (editorPart.ts `toggleExpandGroup`/`toggleMaximizeGroup`).
+                    if workbench.editors.editors[index].preview {
+                        workbench.editors.pin(index);
+                    } else {
+                        match workbench.setting("workbench.editor.doubleClickTabToToggleEditorGroupSizes").as_str() {
+                            Some("off") => {}
+                            Some("maximize") => drop(workbench.execute_command("workbench.action.toggleMaximizeEditorGroup", vec![], window, cx)),
+                            _ => drop(workbench.execute_command("workbench.action.toggleEditorWidths", vec![], window, cx)),
+                        }
+                    }
                 }
                 workbench.editors_changed(cx);
             }))
