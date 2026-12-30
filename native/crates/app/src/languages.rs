@@ -67,7 +67,8 @@ pub struct Languages {
 impl Languages {
     pub fn new(extensions: &[ScannedExtension]) -> Self {
         let mut languages = Languages { associations: Vec::new(), ids: Vec::new(), names: HashMap::new(), lowercase_names: HashMap::new(), off_side: HashMap::new(), folding_markers: HashMap::new(), block_comments: HashMap::new(), line_comments: HashMap::new(), first_lines: Vec::new(), grammars: textmate::Registry::default(), zed_grammars: HashMap::new(), brackets: HashMap::new(), rules: HashMap::new(), file_configurations: HashMap::new(), api_configurations: Vec::new() };
-        languages.register(&serde_json::json!({ "id": PLAINTEXT, "extensions": [".txt"], "aliases": ["Plain Text", "text"] }), None);
+        let plain_text = crate::nls::localize_key(Some("vs/editor/common/languages/modesRegistry#plainText.alias"), "Plain Text").into_owned();
+        languages.register(&serde_json::json!({ "id": PLAINTEXT, "extensions": [".txt"], "aliases": [plain_text, "text"] }), None);
         // languageConfigurationRegistry.ts registers plaintext's configuration itself.
         let pairs = ["{}", "[]", "()", "<>", "\"\"", "''", "``"].map(|pair| serde_json::json!({ "open": &pair[..1], "close": &pair[1..] }));
         let plaintext = serde_json::json!({ "brackets": [["(", ")"], ["[", "]"], ["{", "}"]], "surroundingPairs": pairs, "colorizedBracketPairs": [], "folding": { "offSide": true } });
@@ -80,7 +81,7 @@ impl Languages {
             let Some(contribution) = extension.description["contributes"].get("languages") else { continue };
             let error = |message: String| crate::perf::extension_point_message(&extension.id, crate::notifications::Severity::Error, message);
             let Some(contributed) = contribution.as_array() else {
-                error("Invalid `contributes.languages`. Expected an array.".into());
+                error(crate::nls::localize_args("vs/workbench/services/language/common/languageService#invalid", "Invalid `contributes.{0}`. Expected an array.", &["languages"]));
                 continue;
             };
             for language in contributed {
@@ -722,5 +723,15 @@ mod tests {
             languages.validate_grammar(root, &serde_json::json!({ "scopeName": "s", "path": "../g.tmLanguage.json" })).unwrap().unwrap(),
             "`contributes.grammars.path` (/g.tmLanguage.json) sollte innerhalb des Erweiterungsordners (/ext) liegen. Dies könnte die Erweiterung nicht portabel machen."
         );
+    }
+
+    /// modesRegistry.ts `plainText.alias`: the language picker's name for plain text.
+    #[test]
+    fn the_plaintext_alias_follows_the_display_language_pack() {
+        let _pack = crate::nls::test_pack::set(serde_json::json!({
+            "vs/editor/common/languages/modesRegistry": { "plainText.alias": "Nur Text" },
+        }));
+        let languages = Languages::new(&[]);
+        assert_eq!(languages.name(PLAINTEXT), "Nur Text");
     }
 }

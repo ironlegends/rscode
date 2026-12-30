@@ -6,6 +6,7 @@ use config::service::Settings;
 use serde_json::{Value, json};
 
 use super::Workbench;
+use super::editor_view::font_info::{FONT_LIGATURES_OFF, FONT_LIGATURES_ON};
 use crate::editor::OpenEditor;
 
 /// editorOptions.ts `IEditorOption`: the setting and its `validate`, which falls back to the option's default.
@@ -95,6 +96,9 @@ pub(super) const FIND_LOOP: EditorOption<bool> = EditorOption { key: "editor.fin
 pub(super) const FIND_SEED_SEARCH_STRING_FROM_SELECTION: EditorOption<&str> = EditorOption { key: "editor.find.seedSearchStringFromSelection", validate: |value| find_string_set(value, "always", &["never", "always", "selection"]) };
 pub(super) const FOLDING: EditorOption<bool> = EditorOption { key: "editor.folding", validate: |value| boolean(value, true) };
 pub(super) const FONT_FAMILY: EditorOption<String> = EditorOption { key: "editor.fontFamily", validate: |value| string(value, DEFAULT_FONT_FAMILY) };
+/// `EditorFontLigatures.validate`: the CSS `font-feature-settings` of the editor's text, `liga` and `calt` off unless
+/// a truthy value or `"true"` turns them on, any other string the property itself; as GPUI's font features.
+pub(super) const FONT_LIGATURES: EditorOption<gpui::FontFeatures> = EditorOption { key: "editor.fontLigatures", validate: |value| super::editor_view::font_info::font_feature_settings(font_ligatures(value)) };
 /// `EditorFontSize.validate`: 0 is the default, else clamped to 6 to 100.
 pub(super) const FONT_SIZE: EditorOption<f32> = EditorOption { key: "editor.fontSize", validate: |value| match float(value, DEFAULT_FONT_SIZE as f64) { 0. => DEFAULT_FONT_SIZE, size => size.clamp(6., 100.) as f32 } };
 /// `EditorFontWeight.validate`: "normal" (400), "bold" (700), else a number clamped to 1 to 1000; anything else is "normal".
@@ -144,6 +148,7 @@ pub(super) const RENAME_ENABLE_PREVIEW: EditorOption<bool> = EditorOption { key:
 pub(super) const RENDER_CONTROL_CHARACTERS: EditorOption<bool> = EditorOption { key: "editor.renderControlCharacters", validate: |value| boolean(value, true) };
 pub(super) const RENDER_WHITESPACE: EditorOption<&str> = EditorOption { key: "editor.renderWhitespace", validate: |value| string_set(value, "selection", &["none", "boundary", "selection", "trailing", "all"]) };
 pub(super) const ROUNDED_SELECTION: EditorOption<bool> = EditorOption { key: "editor.roundedSelection", validate: |value| boolean(value, true) };
+pub(super) const RULERS: EditorOption<Vec<Ruler>> = EditorOption { key: "editor.rulers", validate: rulers };
 pub(crate) const SCROLL_BEYOND_LAST_LINE: EditorOption<bool> = EditorOption { key: "editor.scrollBeyondLastLine", validate: |value| boolean(value, true) };
 pub(super) const SCROLL_ON_MIDDLE_CLICK: EditorOption<bool> = EditorOption { key: "editor.scrollOnMiddleClick", validate: |value| boolean(value, false) };
 /// `EditorScrollbar.validate`: clamped to 0 to 1000.
@@ -179,6 +184,18 @@ pub(super) const UNICODE_HIGHLIGHT_ALLOWED_CHARACTERS: EditorOption<Value> = Edi
 pub(super) const WORD_SEPARATORS: EditorOption<String> = EditorOption { key: "editor.wordSeparators", validate: |value| string(value, crate::editor::word_operations::DEFAULT_WORD_SEPARATORS) };
 pub(super) const WORD_WRAP_INDICATOR: EditorOption<bool> = EditorOption { key: "editor.wordWrapIndicator", validate: |value| boolean(value, false) };
 
+/// `EditorFontLigatures.validate`: `EditorFontLigatures.OFF` when undefined, `"false"`, empty or falsy.
+fn font_ligatures(value: &Value) -> &str {
+    match value {
+        Value::Null | Value::Bool(false) => FONT_LIGATURES_OFF,
+        Value::String(text) if text.is_empty() || text == "false" => FONT_LIGATURES_OFF,
+        Value::String(text) if text == "true" => FONT_LIGATURES_ON,
+        Value::String(text) => text,
+        Value::Number(number) if number.as_f64() == Some(0.) => FONT_LIGATURES_OFF,
+        _ => FONT_LIGATURES_ON,
+    }
+}
+
 /// editorOptions.ts `boolean`: the string `"false"` is false, any other value is JavaScript's `Boolean(value)`.
 /// shortcut: an unset option and an explicit `null` are both the default, upstream makes `null` false.
 fn boolean(value: &Value, default: bool) -> bool {
@@ -189,6 +206,27 @@ fn boolean(value: &Value, default: bool) -> bool {
         Value::String(text) => !text.is_empty() && text != "false",
         Value::Array(_) | Value::Object(_) => true,
     }
+}
+
+/// editorOptions.ts `IRulerOption`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Ruler {
+    pub column: usize,
+    /// Any CSS color; without one the ruler is `editorRuler.foreground`.
+    pub color: Option<String>,
+}
+
+/// `EditorRulers.validate`: columns or `{ column, color }`, sorted by column.
+fn rulers(value: &Value) -> Vec<Ruler> {
+    let column = |value: &Value| clamped_int(value, 0, 0, 10000);
+    let ruler = |value: &Value| match value {
+        Value::Number(_) => Some(Ruler { column: column(value), color: None }),
+        Value::Object(ruler) => Some(Ruler { column: column(ruler.get("column").unwrap_or(&Value::Null)), color: ruler.get("color").and_then(Value::as_str).map(str::to_owned) }),
+        _ => None,
+    };
+    let mut rulers: Vec<Ruler> = value.as_array().map_or_else(Vec::new, |values| values.iter().filter_map(ruler).collect());
+    rulers.sort_by_key(|ruler| ruler.column);
+    rulers
 }
 
 /// editorOptions.ts `clampedInt`: a string is `parseInt`, a number is clamped then truncated.

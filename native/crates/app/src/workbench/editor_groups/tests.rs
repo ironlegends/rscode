@@ -79,6 +79,29 @@ fn limited_workbench<'a>(name: &str, limit: usize, cx: &'a mut TestAppContext) -
     (dir, workbench, cx)
 }
 
+#[gpui::test]
+fn splitting_extension_details_leaves_the_new_group_empty(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("split-extension-details", &[], cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let extension = scan_extension(&workbench.app_root.join("extensions/theme-defaults"), true).unwrap();
+        workbench.extensions_viewlet.installed.push(extension);
+        let extension = workbench.find_extension("vscode.theme-defaults").unwrap();
+        workbench.open_extension_editor(extension, false, window, cx);
+    });
+    let original = groups(&workbench, cx).0.pop().unwrap();
+    assert_eq!(original.len(), 1);
+    run(&workbench, "workbench.action.splitEditorRight", cx);
+    assert_eq!(groups(&workbench, cx), (vec![original.clone(), vec![]], 1));
+    workbench.update(cx, |workbench, _| {
+        workbench.refresh_extension_editors();
+        assert_eq!(workbench.extension_editors.len(), 1, "a refresh keeps the details of a tab in another group");
+    });
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+    run(&workbench, "workbench.action.splitEditorToRightGroup", cx);
+    assert_eq!(groups(&workbench, cx), (vec![original.clone(), original], 1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// rscode#1158: both showTextDocument and vscode.open pass preview: false as pinned: true, not sticky.
 #[gpui::test]
 fn the_editor_limit_applies_to_files_opened_by_extensions(cx: &mut TestAppContext) {
@@ -1269,6 +1292,21 @@ fn model_commands_answer_for_a_model_in_another_group(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// documentSymbols.ts reads its resource through `createModelReference`: a file no editor has open answers, one that
+/// does not exist fails.
+#[gpui::test]
+fn document_symbols_answer_for_a_file_that_is_not_open(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("closed-file-symbols", &["a.txt"], cx);
+    std::fs::write(dir.join("closed.json"), "{}").unwrap();
+    let mut symbols = |name: &str| {
+        let uri = exthost::scan::file_uri(&dir.join(name));
+        workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_executeDocumentSymbolProvider", vec![uri], window, cx))
+    };
+    assert!(matches!(symbols("closed.json"), crate::commands::Outcome::Pending(_)));
+    assert!(matches!(symbols("gone.json"), crate::commands::Outcome::Ready(Err(_))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// contextkeys.ts sets `dirtyWorkingCopies` from `workingCopyService.hasDirty`, which no group limits: a dirty file
 /// shown only in another group keeps Save All enabled.
 #[gpui::test]
@@ -1633,5 +1671,42 @@ fn restore_editors_off_leaves_the_stored_editors_closed(cx: &mut TestAppContext)
     assert_eq!(editors(&workbench, cx), 0, "nothing restored with the setting off");
     workbench.update(cx, |workbench, _| restore(workbench, true));
     assert_eq!(editors(&workbench, cx), 1, "the stored editor is back with the setting on");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A NativeView's hitbox blocks everything behind it, including the group body's capture
+/// handler. The first press must still activate the panel group and reach the view (rscode#414).
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_press_on_a_native_panel_activates_its_group(cx: &mut TestAppContext) {
+    use gpui::{Context, IntoElement, MouseButton, Render, Window, div, point, prelude::*, px};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Panel(gpui::Entity<Workbench>, u32, Rc<Cell<bool>>);
+    impl Render for Panel {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let pressed = self.2.clone();
+            self.0.update(cx, |workbench, cx| {
+                workbench.swapped_group_body(self.1, |_, _, _| {
+                    div().relative().size_full().child(div().size_full().occlude().on_mouse_down(MouseButton::Left, move |_, _, _| pressed.set(true)))
+                }, window, cx)
+            })
+        }
+    }
+
+    let (dir, workbench, first) = workbench_with("native-panel", &["a.md"], cx);
+    let group = workbench.update_in(first, |workbench, window, cx| {
+        let args = [json!({ "id": "ext" }), json!("panel"), json!("preview"), json!({ "title": "Chat", "panelOptions": {}, "webviewOptions": {} }), json!({ "viewColumn": -2, "preserveFocus": true })];
+        drop(workbench.handle_webview_request("$createWebviewPanel", &args, window, cx));
+        let (group, _) = workbench.webview_editor_group("panel").unwrap();
+        assert_ne!(workbench.editors.id, group);
+        group
+    });
+    let pressed = Rc::new(Cell::new(false));
+    let (_, cx) = cx.add_window_view(|_, _| Panel(workbench.clone(), group, pressed.clone()));
+    cx.simulate_mouse_down(point(px(20.), px(20.)), MouseButton::Left, gpui::Modifiers::none());
+    assert!(pressed.get());
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.id), group);
     std::fs::remove_dir_all(dir).unwrap();
 }
