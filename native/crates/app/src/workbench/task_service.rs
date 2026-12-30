@@ -806,15 +806,15 @@ impl Workbench {
             self.host.send("ExtHostTask", "$onDidStartTaskProcess", vec![json!({ "id": task.id, "processId": pid })]);
         }
         let mut collector = self.task_collector(&task);
+        let mut busy = !task.is_background;
         if let Some(collector) = &mut collector {
             // `aboutToStart`: background matchers active on start begin with the task.
-            collector.about_to_start(&WorkbenchMarkers(self));
+            busy |= collector.about_to_start(&WorkbenchMarkers(self)).contains(&CollectorEvent::BackgroundProcessingBegins);
         }
         if collector.is_some() {
             self.host.send("ExtHostTask", "$onDidStartTaskProblemMatchers", vec![json!({ "execution": execution_dto })]);
         }
         let has_collector = collector.is_some();
-        let busy = !task.is_background;
         self.tasks.active.push(ActiveTask { task, key, terminal, start_id, process_started: pid.is_some(), collector, waiters: vec![reply], busy, started: busy });
         // `addTerminal`, then `ProcessStarted`.
         if let Some(instance) = self.terminal_view.instance_mut(terminal) {
@@ -1381,6 +1381,36 @@ mod tests {
             }
         }
         asked
+    }
+
+    /// terminalTaskSystem.ts calls aboutToStart before the first line. Debug must wait for Inactive even when
+    /// the preLaunchTask was already running and has printed nothing yet.
+    #[gpui::test]
+    fn debug_waits_for_a_silent_active_on_start_task(cx: &mut gpui::TestAppContext) {
+        use futures::FutureExt;
+
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("active-on-start", cx);
+        let execution = json!({ "customExecution": "customExecution" });
+        let mut watch = cppbuild_task(&json!("watch"), Some(&dir.join("a")), execution.clone());
+        watch["isBackground"] = json!(true);
+        watch["problemMatchers"] = json!([{
+            "owner": "watch", "pattern": { "regexp": r"^(.*):(\d+): (.*)$", "file": 1, "line": 2, "message": 3 },
+            "background": { "activeOnStart": true, "beginsPattern": "^busy$", "endsPattern": "^ready$" }
+        }]);
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.run_task_command(json!("watch"), window, cx)));
+        answer_tasks(&host, std::slice::from_ref(&watch), &execution, cx);
+        let terminal = workbench.read_with(cx, |workbench, _| workbench.tasks.active[0].terminal);
+        let mut launch = workbench.update_in(cx, |_, window, cx| cx.spawn_in(window, async move |workbench, cx| {
+            super::super::debug_task_runner::run_task(&workbench, cx, None, &json!("watch"), None).await
+        }));
+        answer_tasks(&host, &[watch], &execution, cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+        assert!((&mut launch).now_or_never().is_none(), "a silent watcher is still busy past the task tracking timeout");
+        workbench.update(cx, |workbench, cx| workbench.task_output(terminal, "ready\n", cx));
+        cx.run_until_parked();
+        assert!(matches!(launch.now_or_never(), Some(Ok(None))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// abstractTaskService.ts `_getCustomTaskPromises`: a tasks.json configuration of a contributed type that no
