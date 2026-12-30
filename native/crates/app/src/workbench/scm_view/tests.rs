@@ -232,6 +232,45 @@ fn the_repositories_rows_draw_inset_guides_and_more_actions(cx: &mut TestAppCont
     });
 }
 
+/// menus.ts `getRepositoryContextMenu` and `getRepositoryMenu` (#1651): a repository's right-click menu and its row's
+/// actions read the provider's `contextValue` as `scmProviderContext`, so Git's worktree actions show on a worktree
+/// and not on a repository or a provider without the value.
+#[gpui::test]
+fn a_repositorys_menus_read_its_context_value(cx: &mut TestAppContext) {
+    use crate::menus::{Entry, MenuAction, MenuId, MenuItem};
+    let (workbench, _receiver, cx) = workbench_in("scm-provider-context", cx);
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| {
+        for (handle, root, context) in [(0, "/w/repo", Some("repository")), (1, "/w/worktree", Some("worktree")), (2, "/w/plain", None)] {
+            drop(workbench.handle_scm_request("$registerSourceControl", &register(handle, root), window, cx));
+            if let Some(context) = context {
+                drop(workbench.handle_scm_request("$updateSourceControl", &[json!(handle), json!({ "contextValue": context })], window, cx));
+            }
+        }
+        for menu in [MenuId::ScmSourceControl, MenuId::ScmSourceControlInline] {
+            let entry = Entry::Command { id: "git.openWorktree".into(), precondition: None, toggled: None, alt: None };
+            let when = crate::contextkey::Expr::deserialize("scmProvider == git && scmProviderContext == worktree");
+            workbench.menus.push(MenuItem { menu, entry, title: "Open Worktree".into(), group: "1_worktree".into(), order: 1., when });
+        }
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+        drop(workbench.execute_command("workbench.scm.repositories.focus", vec![], window, cx));
+    });
+    cx.run_until_parked();
+    for (handle, shown) in [(0, false), (1, true), (2, false)] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.show_scm_source_control_menu(handle, Vec::new(), Default::default(), window, cx);
+            let menu = workbench.context_menu.take();
+            let found = menu.is_some_and(|menu| menu.levels[0].actions.iter().any(|action| matches!(action, MenuAction::Command { id, .. } if id == "git.openWorktree")));
+            assert_eq!(found, shown, "the right-click menu of repository {handle}");
+        });
+    }
+    // The row draws its "..." only when an action outside `inline` matches.
+    assert!(cx.debug_bounds("scm-repository-more-ScmSourceControlInline-1").is_some(), "the worktree's row has the action");
+    assert!(cx.debug_bounds("scm-repository-more-ScmSourceControlInline-0").is_none(), "the repository's row does not");
+    assert!(cx.debug_bounds("scm-repository-more-ScmSourceControlInline-2").is_none(), "a row without a context value does not");
+}
+
 /// scmViewPane.ts `SCMActionButton` (#1210): the action button's chevron opens `secondaryCommands`, a separator
 /// between groups and labels without their icons (menu.ts `stripIcons`); its hover is button.ts `ButtonWithDropdown`'s
 /// "More Actions..."; and an entry runs its own command with its own arguments, as git's share `git.commit`.
@@ -421,6 +460,63 @@ fn the_scm_input_scrolls_with_the_wheel(cx: &mut TestAppContext) {
 
     wheel(cx, trackpad(-40.));
     assert!(offsets(cx).1 < list_top, "the enclosing list scrolls when the box reaches the bottom");
+}
+
+/// scmViewPane.ts `InputRenderer` gives each repository its own input editor, so another repository's input takes the
+/// wheel too, and yields it to the list at its bounds (`alwaysConsumeMouseWheel: false`), without the focus moving.
+#[gpui::test]
+fn another_repositorys_scm_input_scrolls_with_the_wheel(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point, px};
+
+    let (workbench, _receiver, cx) = workbench_in("scm-input-preview-wheel", cx);
+    cx.simulate_resize(gpui::size(px(1024.), px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_user_setting("scm.inputMaxLineCount", json!(3));
+        for args in [register(0, "/w/alpha"), register(1, "/w/beta")] {
+            drop(workbench.handle_scm_request("$registerSourceControl", &args, window, cx));
+        }
+        let resources: Vec<_> = (1..=40)
+            .map(|handle| json!([handle, { "scheme": "file", "path": format!("/w/beta/{handle}.txt") }, [null, null], "Modified", false, false, "", null, null, null]))
+            .collect();
+        drop(workbench.handle_scm_request("$registerGroups", &[json!(1), json!([[2, "workingTree", "Changes", {}, false]]), json!([[2, [[0, 0, resources]]]])], window, cx));
+        drop(workbench.handle_scm_request("$setInputBoxValue", &[json!(1), json!("one\ntwo\nthree\nfour\nfive\nsix")], window, cx));
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+        workbench.focus_scm_repository(Some(0));
+        cx.notify();
+    });
+    let line_height = workbench.read_with(cx, |workbench, _| workbench.scm_input_line_height());
+    let offsets = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        let field = cx.debug_bounds("scm-input-field-1").unwrap();
+        let rows = cx.debug_bounds("scm-input-preview-1").unwrap();
+        (f32::from(rows.top() - field.top()), workbench.read_with(cx, |workbench, _| workbench.scrollable_handle("scm-list").offset().y))
+    };
+    let wheel = |cx: &mut VisualTestContext, lines| {
+        let position = cx.debug_bounds("scm-input-field-1").unwrap().center();
+        cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Lines(point(0., lines)), ..Default::default() });
+    };
+
+    let (top, list_top) = offsets(cx);
+    assert_eq!(top, 3., "the first line starts below the border and the 2px padding");
+    wheel(cx, -10.);
+    assert_eq!(offsets(cx), (3. - 3. * line_height, list_top), "the last three of the six lines show, the list stays");
+    wheel(cx, -1.);
+    let (bottom, scrolled) = offsets(cx);
+    assert_eq!(bottom, 3. - 3. * line_height);
+    assert!(scrolled < list_top, "the list scrolls when the input is at its end");
+    wheel(cx, 10.);
+    assert_eq!(offsets(cx), (3., scrolled), "the input scrolls back before the list does");
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.scm.focused), Some(0));
+
+    // A shorter message has nothing to scroll.
+    wheel(cx, -10.);
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_scm_request("$setInputBoxValue", &[json!(1), json!("one\ntwo")], window, cx));
+        cx.notify();
+    });
+    assert_eq!(offsets(cx).0, 3.);
 }
 
 /// scmInput.ts: the input editor draws its first line, caret and placeholder at its 2px top padding however tall
@@ -1376,6 +1472,7 @@ fn scm_repositories_pane_virtualizes_offscreen_rows(cx: &mut TestAppContext) {
     draw(cx);
     assert!(cx.debug_bounds("scm-repositories-row-0").is_some(), "top repository row is drawn");
     assert!(cx.debug_bounds("scm-repositories-row-59").is_none(), "offscreen bottom repository row is virtualized");
+    assert!(cx.debug_bounds("scm-repositories-row-30").is_none(), "a row below the pane but within the window's height is virtualized");
 
     workbench.update(cx, |workbench, cx| workbench.set_list_scroll(ListId::Scrollable("scm-repositories"), gpui::point(0., 1e6), cx));
     draw(cx);
@@ -1383,4 +1480,65 @@ fn scm_repositories_pane_virtualizes_offscreen_rows(cx: &mut TestAppContext) {
     let last = cx.debug_bounds("scm-repositories-row-59").expect("bottom repository row is drawn after scrolling");
     assert_eq!(last.bottom(), list.bottom(), "virtualized spacers preserve exact scroll height");
     assert!(cx.debug_bounds("scm-repositories-row-0").is_none(), "offscreen top repository row is virtualized after scrolling");
+}
+
+/// scmViewPane.ts `shouldAlignSCMTreeIconsAndTwisties` and abstractTree.ts `indentSize`:
+/// in tree mode with folder icons, file rows keep their 16px twistie space so sibling folder and file icons align
+/// and child file icons indent by `workbench.tree.indent` past their parent's icon instead of colliding with indent
+/// guides; with a theme without folder icons (Seti), file icons align with folder twisties.
+#[gpui::test]
+fn scm_tree_indentation_aligns_folder_and_file_icons_and_respects_tree_indent(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-tree-indentation", cx);
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let modern = exthost::scan::scan_extension(&app_root.join("extensions/theme-modern-icons"), true).unwrap();
+    let seti = exthost::scan::scan_extension(&app_root.join("extensions/theme-seti"), true).unwrap();
+    let modern_icons = crate::file_icons::FileIconTheme::load(&[modern], "vscode-modern-icons").unwrap();
+    let seti_icons = crate::file_icons::FileIconTheme::load(&[seti], "vs-seti").unwrap();
+
+    let resources = vec![
+        json!([1, { "scheme": "file", "path": "/w/repo/src/nested/child.ts" }, [null, null], "Modified", false, false, "", null, null, null]),
+        json!([2, { "scheme": "file", "path": "/w/repo/src/sibling.ts" }, [null, null], "Modified", false, false, "", null, null, null]),
+    ];
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.file_icons = Some(modern_icons);
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w/repo"), window, cx));
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(1, "/w/other"), window, cx));
+        drop(workbench.handle_scm_request("$registerGroups", &[json!(0), json!([[1, "workingTree", "Changes", {}, false]]), json!([[1, [[0, 0, resources]]]])], window, cx));
+        drop(workbench.execute_command("workbench.scm.action.setTreeViewMode", Vec::new(), window, cx));
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+    });
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    };
+    draw(cx);
+
+    let nested_folder = if cfg!(windows) { "scm-folder-0-1-src\\nested-icon" } else { "scm-folder-0-1-src/nested-icon" };
+    let nested_folder_icon = cx.debug_bounds(nested_folder).expect("folder icon drawn");
+    let sibling_file_icon = cx.debug_bounds("scm-resource-icon-0-1-2").expect("sibling file icon drawn");
+    let child_file_icon = cx.debug_bounds("scm-resource-icon-0-1-1").expect("child file icon drawn");
+    assert_eq!(sibling_file_icon.origin.x, nested_folder_icon.origin.x, "sibling file and folder icons align when theme has folder icons");
+    assert_eq!(child_file_icon.origin.x - nested_folder_icon.origin.x, gpui::px(8.), "child file icon indents one tree level past its parent folder icon");
+
+    // Changing `workbench.tree.indent` moves both folder and child file icons by the new step.
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value_derived("workbench.tree.indent", Some(&json!(16))).unwrap();
+        cx.notify();
+    });
+    draw(cx);
+    let nested_16 = cx.debug_bounds(nested_folder).unwrap();
+    let child_16 = cx.debug_bounds("scm-resource-icon-0-1-1").unwrap();
+    assert_eq!(child_16.origin.x - nested_16.origin.x, gpui::px(16.), "tree indentation follows workbench.tree.indent");
+
+    // A theme without folder icons (Seti) aligns file icons with folder twisties (`align-icons-and-twisties`).
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value_derived("workbench.tree.indent", Some(&json!(8))).unwrap();
+        workbench.file_icons = Some(seti_icons);
+        cx.notify();
+    });
+    draw(cx);
+    let seti_sibling_icon = cx.debug_bounds("scm-resource-icon-0-1-2").unwrap();
+    let seti_child_icon = cx.debug_bounds("scm-resource-icon-0-1-1").unwrap();
+    assert_eq!(seti_child_icon.origin.x - seti_sibling_icon.origin.x, gpui::px(8.));
+    assert!(seti_sibling_icon.origin.x < sibling_file_icon.origin.x, "Seti aligns file icon into the twistie column");
 }

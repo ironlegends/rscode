@@ -35,6 +35,11 @@ fn action_title<'a>(command: &str, title: &'a str) -> std::borrow::Cow<'a, str> 
         ("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#toggleSecondarySideBar",
         ("editor.closeTestPeek", "Close") => "vs/workbench/contrib/testing/browser/testingOutputPeek#close",
         ("workbench.action.openSettingsJson", "Open Settings (JSON)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openSettingsJson",
+        ("workbench.action.openGlobalKeybindings", "Open Keyboard Shortcuts") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openGlobalKeybindings",
+        ("workbench.action.openSettings2", "Open Settings (UI)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openSettings2",
+        ("workbench.action.openWorkspaceSettings", "Open Settings (UI)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openSettings2",
+        ("_workbench.action.openFolderSettings", "Open Settings (UI)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openSettings2",
+        ("workbench.action.reopenTextEditor", "Reopen as Text") => "vs/workbench/browser/parts/editor/editor.contribution#reopenAsText",
         ("workbench.action.openGlobalKeybindingsFile", "Open Keyboard Shortcuts (JSON)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openGlobalKeybindingsFile",
         ("workbench.files.action.createFileFromExplorer", "New File...") => "vs/workbench/contrib/files/browser/views/explorerView#createNewFile",
         ("workbench.files.action.createFolderFromExplorer", "New Folder...") => "vs/workbench/contrib/files/browser/views/explorerView#createNewFolder",
@@ -66,6 +71,7 @@ fn action_title<'a>(command: &str, title: &'a str) -> std::borrow::Cow<'a, str> 
         ("editor.showIncomingCalls", "Show Incoming Calls") => "vs/workbench/contrib/callHierarchy/browser/callHierarchy.contribution#title.incoming",
         ("editor.showSubtypes", "Show Subtypes") => "vs/workbench/contrib/typeHierarchy/browser/typeHierarchy.contribution#title.subtypes",
         ("editor.showSupertypes", "Show Supertypes") => "vs/workbench/contrib/typeHierarchy/browser/typeHierarchy.contribution#title.supertypes",
+        ("closeQuickDiff", "Close") => "vs/workbench/contrib/scm/browser/quickDiffWidget#label.close",
         ("closeReferenceSearch", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
         ("editor.closeCallHierarchy", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
         ("editor.closeTypeHierarchy", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
@@ -1019,7 +1025,7 @@ fn wrapped_lines(text: &str, window: &Window) -> usize {
 fn hover_link_hrefs(shown: &ShownHover) -> Vec<String> {
     let HoverContent::Markdown(markdown) = &shown.target.content else { return Vec::new() };
     let mut blocks = markdown_blocks(markdown);
-    link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.clone()).collect()
+    link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.as_deref().map(str::to_owned)).collect()
 }
 
 /// The hover's `IMarkdownString`s: the one, or the non-empty sections of an array.
@@ -1074,10 +1080,10 @@ pub(super) fn link_spans(blocks: &mut [Block]) -> Vec<Vec<&mut Span>> {
     for block in blocks {
         match block {
             Block::Paragraph(inline) | Block::Heading(_, inline) => {
-                for span in &mut inline.spans {
-                    if span.link.is_none() {
-                        continue;
-                    }
+                let mut spans: Vec<&mut Span> = inline.spans.iter_mut().chain(inline.icon_links.iter_mut().map(|(_, span)| span)).filter(|span| span.link.is_some()).collect();
+                // Links are numbered in document order; an icon's span goes with the text of its link.
+                spans.sort_by_key(|span| span.link_index);
+                for span in spans {
                     let continues = links.last().is_some_and(|link| link[0].link_index == span.link_index);
                     match links.last_mut().filter(|_| continues) {
                         Some(link) => link.push(span),

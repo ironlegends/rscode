@@ -462,6 +462,10 @@ fn a_reloaded_window_keeps_its_title_bar_style(cx: &mut TestAppContext) {
 /// A scratch dir holding `p/sub/deep.txt`, a local folder on `p`, and a `vscode-vfs` folder at the same path.
 fn local_and_vfs(name: &str) -> (PathBuf, config::workspace::Workspace, config::workspace::Workspace) {
     let dir = std::env::temp_dir().join(format!("rscode-{name}-{}", std::process::id()));
+    // The `fsPath` of the stored URI: Windows reads the drive letter back in lower case (windows_state.rs `scratch`).
+    // Elsewhere the path stays as it is: `fsPath` would also drop the leading `/` of a `TMPDIR` such as `/C:/tmp`.
+    #[cfg(windows)]
+    let dir = PathBuf::from(Uri::file(&dir.to_string_lossy()).fs_path());
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("p/sub")).unwrap();
     std::fs::write(dir.join("p/sub/deep.txt"), "").unwrap();
@@ -634,5 +638,16 @@ fn removing_a_folder_uri_with_wait_waits_on_the_window_it_left(cx: &mut TestAppC
     assert_eq!(handles.len(), 1, "no empty window opens for the marker");
     let markers = cx.update(|cx| handles[0].read(cx).unwrap().wait_markers.clone());
     assert_eq!(markers, [PathBuf::from(&marker)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// windowsMainService.ts `open` turns `addMode` off without a last active window: `code --add <folder>` with no window
+/// open (the last one closed) opens the folder, as a plain `code <folder>` does, instead of dropping it.
+#[gpui::test]
+fn adding_a_folder_with_no_window_opens_it(cx: &mut TestAppContext) {
+    let (dir, local, _) = local_and_vfs("cli-add-no-window");
+    cx.update(|cx| super::start_open_window(["", "--add", "p"].map(String::from).to_vec(), dir.clone(), false, true, cx));
+    cx.run_until_parked();
+    assert_eq!(open_workspaces(cx), [Some(local)]);
     std::fs::remove_dir_all(dir).unwrap();
 }

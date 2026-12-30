@@ -62,7 +62,7 @@ pub enum EditReason {
 }
 
 /// How many replaces a model keeps for its other editors to follow (`sync_with_model`).
-const MAX_LOGGED_EDITS: usize = 1000;
+pub(super) const MAX_LOGGED_EDITS: usize = 1000;
 pub(super) const TYPED: EditReason = EditReason::Cursor { kind: "type", detailed_source: "keyboard" };
 
 pub(super) fn command(id: &'static str) -> EditReason {
@@ -407,10 +407,12 @@ impl OpenEditor {
         let selection = self.selection();
         let (start, end) = (selection.start(), selection.end());
         let document = self.document();
-        let text = &document.lines[start.line];
-        let word_pattern = document.word_pattern.as_deref().unwrap_or(&super::in_place_replace::DEFAULT_WORD_REGEXP);
-        let word = super::smart_select::pattern_word_at(word_pattern, text, start.column).filter(|word| start.line == end.line && word.start <= start.column && end.column <= word.end);
-        let word = word.map(|range| text.chars().skip(range.start).take(range.len()).collect::<String>());
+        // A highlight command can run after another pane edits the shared model, before this cursor follows the edit.
+        let word = document.lines.get(start.line).and_then(|text| {
+            let pattern = document.word_pattern.as_deref().unwrap_or(&super::in_place_replace::DEFAULT_WORD_REGEXP);
+            let range = super::smart_select::pattern_word_at(pattern, text, start.column).filter(|word| start.line == end.line && word.start <= start.column && end.column <= word.end)?;
+            Some(text.chars().skip(range.start).take(range.len()).collect::<String>())
+        });
         drop(document);
         let Some(word) = word else {
             self.highlights = Vec::new();
@@ -740,7 +742,7 @@ impl OpenEditor {
             return self.apply_between_stops(edits, reason);
         }
         // `_simplePaste`: one non-empty selection turns `pasteOnNewLine` off for the cursors after it.
-        let mut on_new_line = paste_on_new_line && text.find('\n') == Some(text.len() - 1);
+        let mut on_new_line = paste_on_new_line && !text.is_empty() && text.find('\n') == Some(text.len() - 1);
         let mut edits = Vec::new();
         for &selection in &self.selections {
             on_new_line &= selection.is_empty();
@@ -882,6 +884,7 @@ impl OpenEditor {
         // cursor.ts: a model change the cursor did not make resets the previous edit type.
         self.text_model_mut().history.last_kind = EditKind::Other;
         self.after_text_change(selections);
+        self.unfold_at_hidden_cursors();
         ContentChanged { model: self.model.clone(), changes, version_id: self.text_model().version_id, is_undoing, is_redoing: !is_undoing, reason: EditReason::ApplyEdits, was_dirty }
     }
 
@@ -1037,6 +1040,7 @@ impl OpenEditor {
         }
         drop(model);
         self.after_text_change(selections);
+        self.unfold_at_hidden_cursors();
         self.set_after_cursor_state();
         Some(change)
     }
@@ -1083,6 +1087,7 @@ impl OpenEditor {
         };
         drop(model);
         self.after_text_change(selections);
+        self.unfold_at_hidden_cursors();
         self.set_after_cursor_state();
         Some(change)
     }
@@ -1122,7 +1127,9 @@ impl OpenEditor {
         }
         let selections = selections_after(&edits, &self.selections);
         let replaces = edits.into_iter().flat_map(|edit| edit.replaces).collect();
-        self.apply(replaces, selections, reason)
+        let change = self.apply(replaces, selections, reason)?;
+        self.unfold_at_hidden_cursors();
+        Some(change)
     }
 
     /// Applies the replaces end to beginning, so each range still holds, as one model change event
@@ -1177,8 +1184,9 @@ impl OpenEditor {
             return;
         }
         let mut element = SingleModelEditStackElement::new(Self::undo_resource(&service, key, &uri, &scheme, path), alternative_before, eol_before, selections_before);
+        element.typing = true;
         element.append(edits, eol, version_id, self.selections.clone());
-        service.push(super::edit_stack::TYPING_LABEL.into(), vec![element.resource()], 0, 0, false, UndoElement::Model(element));
+        service.push(super::edit_stack::typing_label().into_owned(), vec![element.resource()], 0, 0, false, UndoElement::Model(element));
     }
 
     /// The resource of the stack's last element when it is this model's, so the elements of a typing session share one.
@@ -1233,6 +1241,7 @@ impl OpenEditor {
         }
         self.injected_text.sort_by_key(|injection| injection.position);
         super::decoration_types::place_decoration_content(&self.text_decorations, lines, &mut self.injected_text);
+        self.hidden_text = super::decoration_types::hidden_text(&self.text_decorations, lines);
         self.word_wrap.lines_changed_elsewhere(lines, &self.injected_text);
         self.shaped_lines.borrow_mut().clear();
         drop(model);
@@ -1249,7 +1258,10 @@ impl OpenEditor {
         self.adjust_selections_to_folds();
     }
 
-    /// Word highlights stop while the text changes: wordHighlighter.ts ignores non-explicit cursor changes.
+    /// Word highlights stop while the text changes: wordHighlighter.ts ignores non-explicit cursor changes. The caller
+    /// calls `unfold_at_hidden_cursors` once the selections are the final ones: folding.ts `triggerFoldingModelChanged`
+    /// unfolds the regions a cursor moved into, and computes them again in its update Delayer (workbench
+    /// `trigger_folding_model_changed`).
     fn after_text_change(&mut self, selections: Vec<Selection>) {
         self.selections = selections;
         self.cursor_changed = true;
@@ -1266,8 +1278,6 @@ impl OpenEditor {
         drop(model);
         let version = self.text_model().version_id;
         self.seen_version = version;
-        // folding.ts computes the regions again in its update Delayer (workbench `trigger_folding_model_changed`).
-        self.adjust_selections_to_folds();
     }
 
     /// Replaces `start..end` with `text` in the lines and describes it in the text before it.
@@ -1510,15 +1520,15 @@ pub fn utf16_column(line: &str, column: usize) -> usize {
     line.chars().take(column).map(char::len_utf16).sum()
 }
 
-/// The text from `start` to `end`, lines joined by "\n".
 /// `TextModel.validatePosition`: a line past the document becomes the end of the last line.
-fn valid_position(lines: &[String], position: Position) -> Position {
+pub fn valid_position(lines: &[String], position: Position) -> Position {
     if position.line >= lines.len() {
         return cursor::last_position(lines);
     }
     Position::new(position.line, position.column.min(cursor::line_len(lines, position.line)))
 }
 
+/// The text from `start` to `end`, lines joined by "\n".
 pub fn text_between(lines: &[String], start: Position, end: Position) -> String {
     if start.line == end.line {
         return lines[start.line].chars().skip(start.column).take(end.column - start.column).collect();
@@ -1608,6 +1618,13 @@ pub(super) mod tests {
         assert_eq!((undone.reason, undone.is_undoing, model.document().eol, model.is_dirty()), (EditReason::EolChange, true, "\n", false));
         model.redo().expect("and on the redo stack");
         assert_eq!((model.document().eol, model.is_dirty()), ("\r\n", true));
+    }
+
+    #[test]
+    fn paste_empty_text_with_paste_on_new_line_does_not_underflow() {
+        let mut model = editor("abc", "\n");
+        model.paste(Pasted { text: "", paste_on_new_line: true, multicursor_text: None, is_block: false }, false, false);
+        assert_eq!(model.document().lines, ["abc"]);
     }
 
     pub(crate) fn editor(text: &str, eol: &'static str) -> OpenEditor {

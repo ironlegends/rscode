@@ -6,8 +6,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempDisposableSync, readdirSync, read
 import { isBuiltin } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
-import { inertPackages, packageDirs, portBuiltins, shippedBuiltins, shipsFetchedFile, treeSitterLanguages } from './shipped-files.ts';
-import { copyTsrs } from '../tsrs/package.ts';
+import { fetchedBuiltins, inertPackages, ownBuiltins, packageDirs, shippedBuiltins, shipsFetchedFile, treeSitterLanguages } from './shipped-files.ts';
+import { bundleClient, copyTsrs } from '../tsrs/package.ts';
 import { vscodeSrc } from '../lib/vscode-src.ts';
 
 const root = join(import.meta.dir, '../../..');
@@ -119,7 +119,7 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	};
 
 	const skipped = /(^|[/\\])(src|test|tests|node_modules|\.vscode)([/\\]|$)|\.(ts|map)$/;
-	for (const extension of shippedBuiltins(extensionsDir)) {
+	for (const extension of [...shippedBuiltins(extensionsDir), ...ownBuiltins(join(app, 'product.json'), extensionsDir)]) {
 		const target = join(app, 'extensions', basename(extension));
 		cpSync(extension, target, { recursive: true, filter: source => !skipped.test(relative(extension, source)) });
 		for (const dir of packageDirs(target)) {
@@ -127,7 +127,7 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 		}
 	}
 	// The Open VSX ones ship their bundled node_modules.
-	for (const extension of portBuiltins(`${platform}-${arch}`)) {
+	for (const extension of fetchedBuiltins(`${platform}-${arch}`)) {
 		cpSync(extension, join(app, 'extensions', basename(extension)), { recursive: true, filter: source => shipsFetchedFile(source, `${platform}-${arch}`) });
 	}
 	for (const patch of new Bun.Glob('port/patches/extensions-*.patch').scanSync(root)) {
@@ -137,6 +137,7 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	const tsExtension = join(app, 'extensions/typescript-language-features');
 	install(join(extensionsDir, 'json-language-features'), ['vscode-languageclient'], tsExtension);
 	const tsrs = await copyTsrs(tsExtension, platform, arch);
+	const typescriptLicense = await bundleClient(tsExtension);
 	writeDistEntry(tsExtension);
 	install(extensionsDir, ['typescript'], join(app, 'extensions'));
 	// The extension host bundle keeps its packages external; codicons and ripgrep are read by the workbench and search,
@@ -151,6 +152,7 @@ export async function copyAppFiles(app: string, extensionsDir: string, platform:
 	const guessPackages = ['jschardet', '@vscode/iconv-lite-umd'];
 	let notices = readFileSync(join(vscodeSrc, 'ThirdPartyNotices.txt'), 'utf8');
 	notices += packageNotice('tsrs', tsrs);
+	notices += notice('TypeScript VS Code client', 'https://github.com/microsoft/TypeScript', typescriptLicense);
 	for (const [name, path] of install(vscodeSrc, guessPackages, app)) {
 		notices += packageNotice(name, path);
 	}

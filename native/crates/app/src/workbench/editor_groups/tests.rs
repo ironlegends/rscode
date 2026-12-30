@@ -116,6 +116,22 @@ fn different_extension_details_stay_visible_in_both_groups(cx: &mut TestAppConte
     };
     assert_eq!(visible(cx), both);
     assert_eq!(focus(0, first, false, cx), second, "an unfocused native view cannot take the group");
+    // On Linux release_keyboard hands held keys to the page before its last did-keydown comes back.
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    workbench.update_in(cx, |workbench, window, cx| {
+        use crate::keybindings::{Item, parse_keybinding};
+        let calls = calls.clone();
+        workbench.commands.register("returnedKey", move |_, _, _, _| {
+            calls.set(calls.get() + 1);
+            crate::commands::Outcome::done()
+        });
+        workbench.set_user_keybindings(vec![Item::new(parse_keybinding("ctrl+p"), "returnedKey", None, None, false)]);
+        let key = json!({ "key": "p", "code": "KeyP", "keyCode": 80, "ctrlKey": true });
+        workbench.handle_mounted_extension_editor_event((0, first, false), "did-keydown", &key, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.id), second);
     assert_eq!(focus(1, first, true, cx), second, "another view cannot take this group's identity");
     assert_eq!(focus(0, first, true, cx), first);
     assert_eq!(visible(cx), both);
@@ -142,6 +158,29 @@ fn different_extension_details_stay_visible_in_both_groups(cx: &mut TestAppConte
     assert_eq!(cx.windows().len(), 2);
     assert_ne!(workbench.read_with(cx, |workbench, _| workbench.part_of_group(workbench.editor_group_id())), Some(MAIN_PART));
     assert_eq!(visible(cx), [PathBuf::from("fixture.first")], "auxiliary focus does not remount the main README");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui::test]
+fn splitting_extension_details_leaves_the_new_group_empty(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("split-extension-details", &[], cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        let extension = scan_extension(&workbench.app_root.join("extensions/theme-defaults"), true).unwrap();
+        workbench.extensions_viewlet.installed.push(extension);
+        let extension = workbench.find_extension("vscode.theme-defaults").unwrap();
+        workbench.open_extension_editor(extension, false, window, cx);
+    });
+    let original = groups(&workbench, cx).0.pop().unwrap();
+    assert_eq!(original.len(), 1);
+    run(&workbench, "workbench.action.splitEditorRight", cx);
+    assert_eq!(groups(&workbench, cx), (vec![original.clone(), vec![]], 1));
+    workbench.update(cx, |workbench, _| {
+        workbench.refresh_extension_editors();
+        assert_eq!(workbench.extension_editors.len(), 1, "a refresh keeps the details of a tab in another group");
+    });
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+    run(&workbench, "workbench.action.splitEditorToRightGroup", cx);
+    assert_eq!(groups(&workbench, cx), (vec![original.clone(), original], 1));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -692,6 +731,84 @@ fn the_grid_and_its_editors_come_back_from_workspace_storage(cx: &mut TestAppCon
     assert_eq!(groups(&workbench, cx), before);
     let active = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().name());
     assert_eq!(active, "b.txt");
+}
+
+#[gpui::test]
+fn editors_mru_restores_interleaved_recency_across_groups(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("part-state-mru", &["a.txt", "b.txt"], cx);
+    let c_path = dir.join("c.txt");
+    std::fs::write(&c_path, "c").unwrap();
+    cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-\\"));
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        let doc = workbench.read_document("file", &c_path).unwrap();
+        workbench.editors.open(doc, false);
+        workbench.send_host_changes();
+        cx.notify();
+        let _ = window;
+    });
+    // Interleave activations across both groups:
+    // oldest: group 0 a.txt, then group 1 c.txt, then group 0 b.txt, newest: group 1 b.txt.
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        workbench.editors.activate(0);
+        workbench.send_host_changes();
+        cx.notify();
+    });
+    run(&workbench, "workbench.action.focusSecondEditorGroup", cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        let c_idx = workbench.editors.editors.iter().position(|e| e.document().name() == "c.txt").unwrap();
+        workbench.editors.activate(c_idx);
+        workbench.send_host_changes();
+        cx.notify();
+    });
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        workbench.editors.activate(1);
+        workbench.send_host_changes();
+        cx.notify();
+    });
+    run(&workbench, "workbench.action.focusSecondEditorGroup", cx);
+    workbench.update_in(cx, |workbench, _, cx| {
+        let b_idx = workbench.editors.editors.iter().position(|e| e.document().name() == "b.txt").unwrap();
+        workbench.editors.activate(b_idx);
+        workbench.send_host_changes();
+        cx.notify();
+    });
+    // Focusing group 0 again promotes its active tab (b.txt) while leaving a.txt oldest:
+    // true interleaved order is (0, b.txt), (1, b.txt), (1, c.txt), (0, a.txt).
+    run(&workbench, "workbench.action.focusFirstEditorGroup", cx);
+
+    let order = |workbench: &Workbench| {
+        let cols = workbench.editors.column_ids();
+        let mut tabs: Vec<(u64, usize, String)> = cols
+            .iter()
+            .enumerate()
+            .flat_map(|(col, &group)| workbench.editors.group_tabs(group).0.iter().map(move |editor| (editor.last_active, col, editor.document().name())))
+            .collect();
+        tabs.sort_by(|a, b| b.0.cmp(&a.0));
+        tabs.into_iter().map(|(_, col, name)| (col, name)).collect::<Vec<_>>()
+    };
+    let (saved_state, saved_mru, expected) = workbench.read_with(cx, |workbench, _| {
+        let storage = workbench.workspace_storage.lock().unwrap();
+        let state = storage.get("memento/workbench.parts.editor").map(str::to_owned).unwrap();
+        let mru = storage.get("editors.mru").map(str::to_owned).unwrap();
+        (state, mru, order(workbench))
+    });
+    let parsed_mru: serde_json::Value = serde_json::from_str(&saved_mru).unwrap();
+    assert!(parsed_mru["entries"].as_array().is_some_and(|entries| entries.len() == expected.len()));
+    assert_eq!(expected, [(0, "b.txt".to_string()), (1, "b.txt".to_string()), (1, "c.txt".to_string()), (0, "a.txt".to_string())]);
+
+    run(&workbench, "workbench.action.closeAllEditors", cx);
+    let storage = std::sync::Arc::new(std::sync::Mutex::new(storage::Storage::in_memory()));
+    {
+        let mut storage = storage.lock().unwrap();
+        storage.set("memento/workbench.parts.editor", saved_state);
+        storage.set("editors.mru", saved_mru);
+    }
+    workbench.update(cx, |workbench, _| workbench.restore_workspace_state(storage));
+    let restored = workbench.read_with(cx, |workbench, _| order(workbench));
+    assert_eq!(restored, expected);
 }
 
 /// editorCommands.ts `moveEditorToRightGroup` (the tab menu's Split & Move > Move Right): a new group when there is
@@ -1257,6 +1374,21 @@ fn model_commands_answer_for_a_model_in_another_group(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// documentSymbols.ts reads its resource through `createModelReference`: a file no editor has open answers, one that
+/// does not exist fails.
+#[gpui::test]
+fn document_symbols_answer_for_a_file_that_is_not_open(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_with("closed-file-symbols", &["a.txt"], cx);
+    std::fs::write(dir.join("closed.json"), "{}").unwrap();
+    let mut symbols = |name: &str| {
+        let uri = exthost::scan::file_uri(&dir.join(name));
+        workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_executeDocumentSymbolProvider", vec![uri], window, cx))
+    };
+    assert!(matches!(symbols("closed.json"), crate::commands::Outcome::Pending(_)));
+    assert!(matches!(symbols("gone.json"), crate::commands::Outcome::Ready(Err(_))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// contextkeys.ts sets `dirtyWorkingCopies` from `workingCopyService.hasDirty`, which no group limits: a dirty file
 /// shown only in another group keeps Save All enabled.
 #[gpui::test]
@@ -1621,5 +1753,42 @@ fn restore_editors_off_leaves_the_stored_editors_closed(cx: &mut TestAppContext)
     assert_eq!(editors(&workbench, cx), 0, "nothing restored with the setting off");
     workbench.update(cx, |workbench, _| restore(workbench, true));
     assert_eq!(editors(&workbench, cx), 1, "the stored editor is back with the setting on");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A NativeView's hitbox blocks everything behind it, including the group body's capture
+/// handler. The first press must still activate the panel group and reach the view (rscode#414).
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_press_on_a_native_panel_activates_its_group(cx: &mut TestAppContext) {
+    use gpui::{Context, IntoElement, MouseButton, Render, Window, div, point, prelude::*, px};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Panel(gpui::Entity<Workbench>, u32, Rc<Cell<bool>>);
+    impl Render for Panel {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let pressed = self.2.clone();
+            self.0.update(cx, |workbench, cx| {
+                workbench.swapped_group_body(self.1, |_, _, _| {
+                    div().relative().size_full().child(div().size_full().occlude().on_mouse_down(MouseButton::Left, move |_, _, _| pressed.set(true)))
+                }, window, cx)
+            })
+        }
+    }
+
+    let (dir, workbench, first) = workbench_with("native-panel", &["a.md"], cx);
+    let group = workbench.update_in(first, |workbench, window, cx| {
+        let args = [json!({ "id": "ext" }), json!("panel"), json!("preview"), json!({ "title": "Chat", "panelOptions": {}, "webviewOptions": {} }), json!({ "viewColumn": -2, "preserveFocus": true })];
+        drop(workbench.handle_webview_request("$createWebviewPanel", &args, window, cx));
+        let (group, _) = workbench.webview_editor_group("panel").unwrap();
+        assert_ne!(workbench.editors.id, group);
+        group
+    });
+    let pressed = Rc::new(Cell::new(false));
+    let (_, cx) = cx.add_window_view(|_, _| Panel(workbench.clone(), group, pressed.clone()));
+    cx.simulate_mouse_down(point(px(20.), px(20.)), MouseButton::Left, gpui::Modifiers::none());
+    assert!(pressed.get());
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.id), group);
     std::fs::remove_dir_all(dir).unwrap();
 }
