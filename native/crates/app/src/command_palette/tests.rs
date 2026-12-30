@@ -188,7 +188,7 @@ fn strip_icons_like_icon_labels_test() {
     assert_eq!(strip_icons("$(Hello) World"), " World");
     assert_eq!(strip_icons("$(Hello) W$(oi)rld"), " Wrld");
     assert_eq!(strip_icons("$(bad$(ok)"), "$(bad");
-    assert_eq!(strip_icons(r"\$(gear~spin) $(ok) word"), r"\$(gear~spin) word");
+    assert_eq!(strip_icons(r"\$(gear~spin) $(ok) word"), r"\$(gear~spin)  word");
     assert_eq!(strip_icons("$(gear~) $(naïve)"), "$(gear~) $(naïve)");
     let malformed = "$(".repeat(10_000);
     assert_eq!(strip_icons(&malformed), malformed);
@@ -306,7 +306,7 @@ fn linux_lists_paste_selection() {
 /// pack it keeps its argument, and no row shows a bare `{0}`.
 #[test]
 fn a_language_pack_fills_the_arguments_of_formatted_titles() {
-    let pack: Value = serde_json::from_str(include_str!("../../../../../port/extensions/language-pack-nb/translations/main.i18n.json")).unwrap();
+    let pack: Value = serde_json::from_str(include_str!("../../../../../extensions/builtin/language-pack-nb/translations/main.i18n.json")).unwrap();
     let _pack = crate::nls::test_pack::set(pack["contents"].clone());
     let menu = menu(&[]);
     let label = |id: &str| menu.iter().find(|item| item.id == id).unwrap_or_else(|| panic!("{id}")).label();

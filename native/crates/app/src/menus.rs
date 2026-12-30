@@ -582,6 +582,8 @@ const WORKBENCH_MENUS: &[Row] = &[
     // codeActionCommands.ts `contextKeyForSupportedActions`: shown when a provider offers the kind.
     (MenuId::EditorContext, None, "editor.action.refactor", "Refactor...", "1_modification", 2., Some("!editorReadonly && supportedCodeAction =~ /(\\s|^)refactor\\b/"), Some("!editorReadonly && editorHasCodeActionsProvider")),
     (MenuId::EditorContext, None, "editor.action.sourceAction", "Source Action...", "1_modification", 2.1, Some("!editorReadonly && supportedCodeAction =~ /(\\s|^)source\\b/"), Some("!editorReadonly && editorHasCodeActionsProvider")),
+    // Port feature (Artur), no upstream counterpart.
+    (MenuId::EditorContext, None, crate::editor::BLOCK_COMMENT_LINES, "Toggle Block Comment Around Lines", "1_modification", 3., Some("!editorReadonly"), None),
     (MenuId::EditorContext, None, "editor.action.clipboardCutAction", "Cut", "9_cutcopypaste", 1., Some("!editorReadonly"), None),
     (MenuId::EditorContext, None, "editor.action.clipboardCopyAction", "Copy", "9_cutcopypaste", 2., None, None),
     (MenuId::EditorContext, None, "editor.action.clipboardPasteAction", "Paste", "9_cutcopypaste", 4., Some("!editorReadonly"), None),
@@ -1268,6 +1270,7 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
             // Short titles and stable-only entries absent from the OSS reference's menu dump, and the menus it has
             // no scope for.
             let value = match (item.menu, title.as_str()) {
+                (MenuId::EditorContext, "Toggle Block Comment Around Lines") => crate::nls::localize_key(Some("rscode/editor/comment#blockCommentLines"), title),
                 (MenuId::MenubarAppearanceMenu, "Menu &&Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#miMenuBar"), title),
                 (MenuId::TitleBarContext | MenuId::TitleBarTitleContext, "Menu Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#miMenuBarNoMnemonic"), title),
                 (MenuId::MenubarAppearanceMenu, "&&Primary Side Bar") => crate::nls::localize_key(Some("vs/workbench/browser/actions/layoutActions#primary sidebar mnemonic"), title),

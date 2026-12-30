@@ -478,3 +478,53 @@ fn a_workspace_folder_deleted_from_outside_draws_the_explorer_again(cx: &mut Tes
     workbench.update(cx, |workbench, cx| workbench.files_changed(vec![Change { path: dir.clone(), kind: ChangeType::Deleted }], cx));
     assert!(notified.get() > 0, "the explorer still shows the folder's children");
 }
+
+/// A gate for a release build: a branch switch that changes 30,000 files, the most upstream's watcher buffers
+/// (parcelWatcher.ts `maxBufferedWork`), with 50 tabs open stays inside one 60 Hz frame.
+#[gpui::test]
+#[ignore]
+fn a_branch_switch_with_many_tabs_takes_less_than_a_frame(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("branch-switch", "{}", cx);
+    for tab in 0..50 {
+        let file = dir.join(format!("tab-{tab}.txt"));
+        std::fs::write(&file, "one").unwrap();
+        open(&workbench, &file, cx);
+    }
+    let edited = dir.join("tab-7.txt");
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&edited, "two").unwrap();
+    let mut changes: Vec<Change> = (0..30_000).map(|file| Change { path: dir.join(format!("src/folder-{}/file-{file}.ts", file % 300)), kind: ChangeType::Updated }).collect();
+    changes.push(Change { path: edited.clone(), kind: ChangeType::Updated });
+    let mut times: Vec<f64> = (0..20)
+        .map(|_| {
+            let changes = changes.clone();
+            let start = std::time::Instant::now();
+            workbench.update(cx, |workbench, cx| workbench.files_changed(changes, cx));
+            start.elapsed().as_secs_f64() * 1000.
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    eprintln!("branch switch: median {:.2} ms, max {:.2} ms", times[10], times[19]);
+    let text = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &edited).unwrap().document().lines.join("\n"));
+    assert_eq!(text, "two", "the open file still follows the disk");
+    assert!(times[10] < 16., "median {:.2} ms, the gate is 16 ms", times[10]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A Save As over a file whose only editor is in another group shows it in the source's place too, one model in both.
+#[gpui::test]
+fn save_as_over_a_file_open_in_another_group(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("save-as-other-group", "{}", cx);
+    let (source, target) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&source, "one").unwrap();
+    std::fs::write(&target, "two").unwrap();
+    open(&workbench, &target, cx);
+    crate::workbench::editor_groups::tests::move_active_editor_to_another_group(&workbench, cx);
+    open(&workbench, &source, cx);
+    assert!(workbench.update(cx, |workbench, cx| workbench.do_save_as("file", &source, target.clone(), Default::default(), cx)));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+    type_text(&workbench, "new ", cx);
+    let tabs = workbench.read_with(cx, |workbench, _| workbench.editors.all_tabs().filter(|tab| tab.document().scheme == "file").map(|tab| (tab.document().path.clone(), tab.document().lines.concat(), tab.preview)).collect::<Vec<_>>());
+    assert_eq!(tabs, vec![(target.clone(), "new one".to_owned(), false); 2]);
+    std::fs::remove_dir_all(dir).unwrap();
+}

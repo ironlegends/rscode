@@ -66,25 +66,27 @@ impl Workbench {
         let icon = self.file_icons.as_ref().and_then(|icons| icons.folder_icon(FolderIcon { path: Path::new(&label), is_root: false, expanded }, self.theme.kind, 13., ROW_HEIGHT, foreground));
         let label_margin = if icon.is_some() { 6. } else { 3. };
         let id = gpui::SharedString::from(format!("scm-folder-{}-{}-{}", provider.handle, group.handle, key.2.display()));
+        let hovered = self.scm.hovered_row.as_ref() == Some(&id);
+        let hover_id = id.clone();
         let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
-        let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
         let folder = root.join(&key.2);
-        let args: Vec<Value> = folder_resources(&folder, &paths).into_iter().map(|index| Self::resource_arg(provider, group, &group.resources[index])).collect();
         // renderCompressedElements: `fileDecorations: { colors: false, badges: true }`; labels.ts titles the label with
         // its path, then the decoration's tooltip.
         let decoration = self.file_decoration(&folder, true);
-        let badge = self.decoration_badge(decoration.as_ref(), foreground);
+        let badge = self.scm_decoration_badge(decoration.as_ref(), foreground, Some(format!("scm-folder-badge-{}-{}-{}", provider.handle, group.handle, key.2.display())));
         let title = match decoration.as_ref().and_then(|decoration| decoration.tooltip.as_deref()) {
             Some(tooltip) => format!("{} \u{2022} {tooltip}", crate::quick_input::path_label(&folder, None)),
             None => crate::quick_input::path_label(&folder, None),
         };
         let hover = self.hover_target(gpui::SharedString::from(format!("{id}-hover")), super::hover::HoverContent::Text(title), super::hover::HoverOptions::mouse());
-        let actions = self.inline_actions(MenuId::ScmResourceFolderContext, None, &context, args.clone(), foreground, cx);
+        let actions = self.scm_inline_actions_row(hovered, || self.inline_actions(MenuId::ScmResourceFolderContext, None, &context, Self::folder_args(provider, group, &folder), foreground, cx));
+        let (provider_handle, group_handle) = (provider.handle, group.handle);
         let selector = id.to_string();
         div()
             .id(id.clone())
             .debug_selector(move || selector)
             .group(id.clone())
+            .on_hover(cx.listener(move |workbench, hovered: &bool, _, cx| workbench.scm_row_hover(hover_id.clone(), hovered, cx)))
             .h(px(ROW_HEIGHT))
             .relative()
             // A group's children: one tree level (`tree_indent`) further in than the group row's twistie.
@@ -102,8 +104,11 @@ impl Workbench {
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                let Some(provider) = workbench.scm.model.provider(provider_handle) else { return };
+                let Some(group) = provider.groups.iter().find(|group| group.handle == group_handle) else { return };
+                let args = Self::folder_args(provider, group, &folder);
                 let actions = crate::menus::menu_group_actions(&workbench.menus, MenuId::ScmResourceFolderContext, &*context, |group| group != "inline");
-                workbench.show_context_menu_actions(actions, &context, Bounds::new(event.position, Default::default()), args.clone(), window, cx);
+                workbench.show_context_menu_actions(actions, &context, Bounds::new(event.position, Default::default()), args, window, cx);
             }))
             .child(hover)
             .child(self.icon(if expanded { "chevron-down" } else { "chevron-right" }, TWISTIE, 16., foreground))
@@ -112,9 +117,16 @@ impl Workbench {
                 let icon_selector = format!("{id}-icon");
                 icon.debug_selector(move || icon_selector).ml(px(3.))
             }))
-            .child(div().flex_1().min_w_0().ml(px(label_margin)).truncate().child(label))
-            .child(div().flex_shrink_0().invisible().group_hover(id, |actions| actions.visible()).child(actions))
+            .child(folder_label(label, label_margin))
+            .children(actions)
             .children(badge)
+    }
+
+    /// `RepositoryPaneActionRunner.runAction`: a folder's resources. It reads every change of the group, so a row asks
+    /// for them when its actions show or its menu opens, not in each frame.
+    fn folder_args(provider: &Provider, group: &Group, folder: &Path) -> Vec<Value> {
+        let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
+        folder_resources(folder, &paths).into_iter().map(|index| Self::resource_arg(provider, group, &group.resources[index])).collect()
     }
 
     pub(super) fn scm_tree_mode(&self) -> bool {
@@ -151,6 +163,23 @@ impl Workbench {
             tree_rows(root, &paths, mode.compact, &|_| false)
         })
     }
+}
+
+/// iconLabel.ts with a compressed label array, shared by Changes and Graph.
+pub(super) fn folder_label(label: String, margin: f32) -> Div {
+    let label_box = div().flex_1().min_w_0().ml(px(margin));
+    if !label.contains('/') {
+        return label_box.truncate().child(label);
+    }
+    let mut label_box = label_box.flex().overflow_hidden().text_ellipsis();
+    for (index, part) in label.split('/').enumerate() {
+        if index != 0 {
+            label_box = label_box.child(div().flex_shrink_0().mx(px(2.)).opacity(0.5).debug_selector(|| "scm-folder-separator".into()).child(if cfg!(windows) { "\\" } else { "/" }));
+        }
+        // Each segment shrinks within the flex box so the ellipsis reaches the text.
+        label_box = label_box.child(div().min_w_0().truncate().child(part.to_string()));
+    }
+    label_box
 }
 
 /// What the rows of a group come from: they stay as built while all of it is the same.
@@ -204,8 +233,13 @@ impl RowCache {
 /// The rows of a fully expanded `rows` that show when the folders `collapsed` is true for hide their children: the
 /// deeper rows that follow such a folder. The same rows as `tree_rows` builds with the folders collapsed.
 pub fn visible_rows<'a>(rows: &'a [TreeRow], collapsed: &'a dyn Fn(&Path) -> bool) -> impl Iterator<Item = &'a TreeRow> {
+    visible_row_indices(rows, collapsed).map(move |index| &rows[index])
+}
+
+pub(super) fn visible_row_indices<'a>(rows: &'a [TreeRow], collapsed: &'a dyn Fn(&Path) -> bool) -> impl Iterator<Item = usize> + 'a {
     let mut hidden_below: Option<usize> = None;
-    rows.iter().filter(move |row| {
+    (0..rows.len()).filter(move |&index| {
+        let row = &rows[index];
         let (TreeRow::Folder { depth, .. } | TreeRow::Resource { depth, .. }) = row;
         if let Some(folder_depth) = hidden_below {
             if *depth > folder_depth {

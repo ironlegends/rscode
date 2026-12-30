@@ -188,6 +188,8 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
     let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
     let dir = std::env::temp_dir().join(format!("rscode-scm-history-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let seti = exthost::scan::scan_extension(&app_root.join("extensions/theme-seti"), true).unwrap();
     std::fs::create_dir(&dir).unwrap();
     let user = dir.join("User");
     std::fs::create_dir(&user).unwrap();
@@ -202,6 +204,7 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
         cx.run_until_parked();
     };
     workbench.update_in(cx, |workbench, window, cx| {
+        workbench.file_icons = Some(crate::file_icons::FileIconTheme::load(&[seti], "vs-seti").unwrap());
         let input = json!({ "scheme": "vscode-scm", "path": "git/scm0/input" });
         drop(workbench.handle_scm_request("$registerSourceControl", &[json!(0), Value::Null, json!("git"), json!("Git"), json!({ "scheme": "file", "path": "/repo" }), Value::Null, input], window, cx));
         drop(workbench.handle_scm_request("$updateSourceControl", &[json!(0), json!({ "hasHistoryProvider": true })], window, cx));
@@ -210,7 +213,10 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
         drop(workbench.execute_command("workbench.scm.action.graph.setListViewMode", Vec::new(), window, cx));
     });
     draw(cx);
-    receiver.try_iter().find(|message| message.method == "$provideHistoryItems").unwrap().reply.unwrap().send(Ok(json!([{ "id": "ahead", "parentIds": ["c0"], "subject": "Ahead" }, { "id": "c0", "parentIds": [], "subject": "Commit", "message": "$(git-commit) Commit\nBody", "author": "Alice" }]))).unwrap();
+    // Leave enough rows after the current commit to distinguish centered reveal from bottom alignment.
+    let mut page = vec![json!({ "id": "ahead", "parentIds": ["c0"], "subject": "Ahead" }), json!({ "id": "c0", "parentIds": ["c1"], "subject": "Commit", "message": "$(git-commit) Commit\nBody", "author": "Alice" })];
+    page.extend((1..=24).map(|i| json!({ "id": format!("c{i}"), "parentIds": [], "subject": "Older" })));
+    receiver.try_iter().find(|message| message.method == "$provideHistoryItems").unwrap().reply.unwrap().send(Ok(json!(page))).unwrap();
     draw(cx);
     workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 1, cx));
     let old = receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap();
@@ -227,6 +233,10 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     draw(cx);
     let state = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.scm_graph_view_mode(), workbench.scm_graph.changes.get("c0").and_then(|(_, changes)| changes.as_ref()).map(|changes| changes.len())));
     assert_eq!(state(cx), ("list", Some(3)));
+    assert!(workbench.read_with(cx, |workbench, _| {
+        let changes = workbench.scm_graph.changes["c0"].1.as_ref().unwrap();
+        changes.tree.is_none() && !changes.preparing_tree
+    }), "list mode does not build a tree");
     assert!(cx.debug_bounds("scm-graph-list").is_some());
     assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.scroll.bounds_for_item(3).is_some()));
     assert!(cx.debug_bounds("scm-history-folder-c0-src").is_none());
@@ -278,9 +288,24 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     cx.simulate_event(gpui::MouseUpEvent { position: src.center(), modifiers: gpui::Modifiers::none(), button: MouseButton::Left, click_count: 2 });
     draw(cx);
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_none());
+    workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 1, cx));
+    draw(cx);
+    assert!(cx.debug_bounds(folder).is_none());
+    workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 1, cx));
+    receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap().send(Ok(json!(changes))).unwrap();
+    draw(cx);
+    folder_is_expanded(cx, false);
+    assert!(cx.debug_bounds("scm-history-change-c0-1").is_none());
     mode("workbench.scm.action.graph.setListViewMode", cx);
     assert!(cx.debug_bounds("scm-history-folder-c0-src").is_none());
     assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
+    mode("workbench.scm.action.graph.setTreeViewMode", cx);
+    folder_is_expanded(cx, true);
+    assert!(cx.debug_bounds("scm-history-change-c0-1").is_some());
+    assert!(cx.debug_bounds("scm-folder-separator").is_some());
+    let icon = cx.debug_bounds("scm-history-change-icon-c0-0").unwrap();
+    assert_eq!(icon.origin.x, cx.debug_bounds(twistie).unwrap().origin.x + px(8.), "Seti file icon indents one level from the folder twistie");
+    mode("workbench.scm.action.graph.setListViewMode", cx);
     assert!(!receiver.try_iter().any(|message| message.method == "$provideHistoryItemChanges"));
 
     // Every path adds one compact folder row in tree mode, but none in list mode.
@@ -302,10 +327,10 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
         draw(cx);
     };
     reveal(cx, "workbench.scm.action.graph.setTreeViewMode");
-    let expected = (2 * N + 2) as f32 * ROW_HEIGHT - viewport;
+    let expected = (2. * N as f32 + 1.5) * ROW_HEIGHT - viewport / 2.;
     assert!(expected > old_max && (scroll_top() - expected).abs() <= 2., "tree-mode logical reveal: {}", scroll_top());
     reveal(cx, "workbench.scm.action.graph.setListViewMode");
-    let expected = ((N + 1) as f32 * ROW_HEIGHT).min(((N + 5) as f32 * ROW_HEIGHT - viewport).max(0.));
+    let expected = (N as f32 + 1.5) * ROW_HEIGHT - viewport / 2.;
     assert!((scroll_top() - expected).abs() <= 2., "list-mode logical reveal: {}", scroll_top());
     assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.selected.as_deref() == Some("c0")));
 
@@ -324,7 +349,7 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     draw(cx);
     draw(cx);
     let smaller = f32::from(scroll.bounds().size.height);
-    assert!(smaller > 0. && smaller < viewport && (scroll_top() - (row_bottom - smaller)).abs() <= 2.);
+    assert!(smaller > 0. && smaller < viewport && (scroll_top() - (row_bottom - (ROW_HEIGHT + smaller) / 2.)).abs() <= 2.);
     assert!(!workbench.read_with(cx, |workbench, _| workbench.scm_graph.reveal_selected.get()));
     std::fs::remove_dir_all(dir).unwrap();
 }

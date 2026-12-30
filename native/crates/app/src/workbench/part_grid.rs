@@ -213,6 +213,9 @@ impl Workbench {
         if part == Part::Panel && hidden && !was_hidden && self.active_container_in(Part::Panel).is_some() && !self.is_auxiliary_bar_maximized() {
             self.focus_editor_after_update(cx);
         }
+        if !hidden {
+            self.ensure_extensions_views_when_ready(cx);
+        }
         cx.notify();
     }
 
