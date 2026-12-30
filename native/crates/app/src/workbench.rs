@@ -65,8 +65,7 @@ mod backup_tracker;
 mod banner;
 mod dialogs;
 mod lifecycle;
-#[cfg(target_os = "macos")]
-pub(crate) use lifecycle::watch_macos_quit;
+pub(crate) use lifecycle::watch_app_quit;
 mod editor_commands;
 mod editor_menus;
 mod add_tab;
@@ -263,6 +262,7 @@ mod language_status;
 mod format;
 mod snippet_completions;
 mod snippet_controller;
+mod snippet_variables;
 mod suggest_controller;
 mod suggest_widget;
 use status_entries::{EDITOR_STATUS_PRIORITY, PROBLEMS_PRIORITY};
@@ -340,7 +340,7 @@ use crate::commands::Commands;
 use crate::contextkey;
 use crate::keybindings::{OS, Os};
 use crate::menus::MenuId;
-use crate::editor::EditorGroup;
+use crate::editor::{EditorGroup, OpenPositioning};
 use crate::explorer::FileTree;
 use explorer_actions::DraggedItems;
 use hover::{HoverContent, HoverOptions, HoverPosition};
@@ -642,6 +642,8 @@ pub struct Workbench {
     menubar_focus: menubar::MenubarFocus,
     /// `BoundModelReferenceCollection`'s timeout: the next host reference to expire, and the task that releases it.
     host_model_release: Option<(std::time::Instant, Task<()>)>,
+    /// The scheme and path of each model a running `register_model_command` command holds.
+    command_models: Vec<(String, PathBuf)>,
     /// StorageScope.PROFILE of the current profile, shared with the extension host's MainThreadStorage.
     pub(crate) profile_storage: Arc<Mutex<Storage>>,
     /// Whether `restore_profile_state` has installed the real profile and application storage: before that the
@@ -780,6 +782,7 @@ impl Render for Workbench {
         self.track_dirty_text_files(cx);
         self.delete_saved_wait_markers();
         self.send_notebook_visible_ranges();
+        self.send_notebook_editor_properties();
         self.render_notebook_cell_lists();
         self.follow_content_hover_editor(window, cx);
         self.follow_debug_hover_editor(window, cx);
@@ -1100,6 +1103,7 @@ impl Workbench {
             menubar_update: None,
             menubar_focus: Default::default(),
             host_model_release: None,
+            command_models: Vec::new(),
             profile_storage: Arc::new(Mutex::new(Storage::in_memory())),
             kwin_blur_ready: false,
             view_customizations_cache: Default::default(),
@@ -1266,6 +1270,7 @@ impl Workbench {
         workbench.register_definition_link_commands();
         workbench.register_document_highlight_commands();
         workbench.register_document_symbol_commands();
+        workbench.register_workspace_symbol_command();
         workbench.register_zed_extension_commands();
         workbench.register_references_peek_commands();
         workbench.register_hierarchy_commands();
@@ -1391,7 +1396,19 @@ impl Workbench {
         workbench.register_store_searches(&exthost::stores::Stores::default());
         workbench.customize_theme(cx);
         workbench.editors.set_previews_disabled(workbench.setting("workbench.editor.enablePreview") == false);
+        workbench.read_editor_group_settings();
         workbench
+    }
+
+    /// editorGroupModel.ts `onConfigurationUpdated`.
+    fn read_editor_group_settings(&mut self) {
+        self.editors.open_positioning = match self.setting("workbench.editor.openPositioning").as_str() {
+            Some("first") => OpenPositioning::First,
+            Some("last") => OpenPositioning::Last,
+            Some("left") => OpenPositioning::Left,
+            _ => OpenPositioning::Right,
+        };
+        self.editors.close_shows_neighbor = self.setting("workbench.editor.focusRecentEditorAfterClose") == false;
     }
 
     /// Switches to the profile's and the application's storage and reads the command history, the quick input
