@@ -431,8 +431,8 @@ fn main() -> anyhow::Result<()> {
         .detach();
         cx.set_global(user_data_profile::UserDataProfilesService::load(&app.user_data, &app.user_extensions_folder));
         cx.set_global(app);
-        #[cfg(target_os = "macos")]
-        workbench::watch_macos_quit(cx);
+        // The Dock on macOS and the session end on Windows quit through the app's quit callback, not the workbench's Quit command.
+        workbench::watch_app_quit(cx);
         for window in restored {
             open_window_or_log(restored_request(window), cx);
         }
@@ -466,6 +466,8 @@ fn main() -> anyhow::Result<()> {
     // the instance lockfile on shutdown too).
     release_instance_socket(&owned_socket);
     exthost::wait_for_exits();
+    // What the extensions stored in `deactivate`.
+    storage::flush_all();
     Ok(())
 }
 
