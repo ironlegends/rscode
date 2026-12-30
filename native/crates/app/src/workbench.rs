@@ -65,8 +65,7 @@ mod backup_tracker;
 mod banner;
 mod dialogs;
 mod lifecycle;
-#[cfg(target_os = "macos")]
-pub(crate) use lifecycle::watch_macos_quit;
+pub(crate) use lifecycle::watch_app_quit;
 mod editor_commands;
 mod editor_menus;
 mod add_tab;
@@ -263,6 +262,7 @@ mod language_status;
 mod format;
 mod snippet_completions;
 mod snippet_controller;
+mod snippet_variables;
 mod suggest_controller;
 mod suggest_widget;
 use status_entries::{EDITOR_STATUS_PRIORITY, PROBLEMS_PRIORITY};
@@ -340,7 +340,7 @@ use crate::commands::Commands;
 use crate::contextkey;
 use crate::keybindings::{OS, Os};
 use crate::menus::MenuId;
-use crate::editor::EditorGroup;
+use crate::editor::{EditorGroup, OpenPositioning};
 use crate::explorer::FileTree;
 use explorer_actions::DraggedItems;
 use hover::{HoverContent, HoverOptions, HoverPosition};
@@ -609,8 +609,8 @@ pub struct Workbench {
     webview_views: webview_views::WebviewViews,
     pub extensions_viewlet: extensions_view::ExtensionsViewlet,
     pub extension_editors: Vec<extension_editor::ExtensionEditor>,
-    /// GPUI focus at the last update of the extension webviews, without keeping its element alive.
-    extension_editor_gpui_focus: Option<gpui::WeakFocusHandle>,
+    /// A GPUI press since the last update of the extension webviews.
+    extension_editor_gpui_press: bool,
     /// `MenuRegistry`.
     pub menus: Vec<crate::menus::MenuItem>,
     pub(crate) context_menu: Option<context_menu::ContextMenu>,
@@ -644,6 +644,8 @@ pub struct Workbench {
     menubar_focus: menubar::MenubarFocus,
     /// `BoundModelReferenceCollection`'s timeout: the next host reference to expire, and the task that releases it.
     host_model_release: Option<(std::time::Instant, Task<()>)>,
+    /// The scheme and path of each model a running `register_model_command` command holds.
+    command_models: Vec<(String, PathBuf)>,
     /// StorageScope.PROFILE of the current profile, shared with the extension host's MainThreadStorage.
     pub(crate) profile_storage: Arc<Mutex<Storage>>,
     /// Whether `restore_profile_state` has installed the real profile and application storage: before that the
@@ -782,6 +784,7 @@ impl Render for Workbench {
         self.track_dirty_text_files(cx);
         self.delete_saved_wait_markers();
         self.send_notebook_visible_ranges();
+        self.send_notebook_editor_properties();
         self.render_notebook_cell_lists();
         self.follow_content_hover_editor(window, cx);
         self.follow_debug_hover_editor(window, cx);
@@ -806,6 +809,7 @@ impl Render for Workbench {
         let main_group = self.part_active_group(editor_groups::MAIN_PART).expect("the main part has a group");
         let status_bar = self.is_status_bar_visible().then(|| self.part_view(part_view::CachedPart::StatusBar, cx));
         let native_menu_bar = self.native_menu_bar(window, cx);
+        let native_menu_bar_height = if native_menu_bar.is_some() { menubar::NATIVE_MENU_BAR_HEIGHT } else { 0. };
         let title_bar = self.shows_custom_title_bar(window).then(|| self.part_view(part_view::CachedPart::TitleBar, cx));
         let grid = div()
             .absolute()
@@ -818,7 +822,7 @@ impl Render for Workbench {
             .children(native_menu_bar)
             .children(title_bar)
             .children(self.banner_part(window, cx))
-            .child(self.middle_section(viewport, window, cx))
+            .child(self.middle_section(viewport, native_menu_bar_height, window, cx))
             .children(status_bar);
         self.cancel_hidden_panel_selection();
         let modal_editor = self.modal_group_widget(window, cx);
@@ -887,7 +891,7 @@ impl Render for Workbench {
                 workbench.cancel_keybinding_repeat();
                 workbench.cancel_terminal_selection_on_press(event.button);
                 // A press back in GPUI can refocus the same handle before the README reports did-focus.
-                workbench.extension_editor_gpui_focus = None;
+                workbench.extension_editor_gpui_press = true;
                 workbench.user_activity(cx);
                 // menubar.ts: a press outside the focused bar is a focus out.
                 if workbench.menubar_focus.state == menubar::MenubarState::Focused {
@@ -1084,7 +1088,7 @@ impl Workbench {
             webview_views: Default::default(),
             extensions_viewlet: extensions_view::ExtensionsViewlet::new(cx),
             extension_editors: Vec::new(),
-            extension_editor_gpui_focus: None,
+            extension_editor_gpui_press: false,
             menus: crate::menus::workbench_menus(),
             context_menu: None,
             manage_bounds: Rc::default(),
@@ -1104,6 +1108,7 @@ impl Workbench {
             menubar_update: None,
             menubar_focus: Default::default(),
             host_model_release: None,
+            command_models: Vec::new(),
             profile_storage: Arc::new(Mutex::new(Storage::in_memory())),
             kwin_blur_ready: false,
             view_customizations_cache: Default::default(),
@@ -1270,6 +1275,7 @@ impl Workbench {
         workbench.register_definition_link_commands();
         workbench.register_document_highlight_commands();
         workbench.register_document_symbol_commands();
+        workbench.register_workspace_symbol_command();
         workbench.register_zed_extension_commands();
         workbench.register_references_peek_commands();
         workbench.register_hierarchy_commands();
@@ -1395,7 +1401,19 @@ impl Workbench {
         workbench.register_store_searches(&exthost::stores::Stores::default());
         workbench.customize_theme(cx);
         workbench.editors.set_previews_disabled(workbench.setting("workbench.editor.enablePreview") == false);
+        workbench.read_editor_group_settings();
         workbench
+    }
+
+    /// editorGroupModel.ts `onConfigurationUpdated`.
+    fn read_editor_group_settings(&mut self) {
+        self.editors.open_positioning = match self.setting("workbench.editor.openPositioning").as_str() {
+            Some("first") => OpenPositioning::First,
+            Some("last") => OpenPositioning::Last,
+            Some("left") => OpenPositioning::Left,
+            _ => OpenPositioning::Right,
+        };
+        self.editors.close_shows_neighbor = self.setting("workbench.editor.focusRecentEditorAfterClose") == false;
     }
 
     /// Switches to the profile's and the application's storage and reads the command history, the quick input

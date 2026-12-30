@@ -20,6 +20,7 @@ use super::extension_features::{self, ColumnWidths, FeatureData};
 use super::list_scroll::ListId;
 use super::opener::{OpenOptions, Target};
 use super::text_selection::TextSurface;
+use super::webview_panels::GpuiFocus;
 use crate::editor::TextDocument;
 use crate::extensions_model::Extension;
 use crate::webview::{self, Webview};
@@ -62,6 +63,7 @@ pub struct ExtensionEditor {
     header_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Whether the webview of the markdown tab shows the start of its content (`isScrolledToStart`).
     webview_at_start: bool,
+    gpui_focus: GpuiFocus,
 }
 
 const EXTENSION_PAGE: &str = "extension-page";
@@ -88,7 +90,7 @@ impl Workbench {
         } else {
             let document = TextDocument::from_text(EXTENSION_EDITOR_SCHEME, &path, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());
             self.extension_editors.retain(|editor| editor.path != path);
-            self.extension_editors.push(ExtensionEditor { id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
+            self.extension_editors.push(ExtensionEditor { id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true, gpui_focus: GpuiFocus::default() });
             self.editors.open(document, preview);
         }
         self.editors_changed(cx);
@@ -260,9 +262,8 @@ impl Workbench {
         }
         let visible = self.visible_extension_groups();
         let covered = self.extension_editor_webview_covered();
-        let focus = window.focused(cx).map(|handle| handle.downgrade());
-        let gpui_took_focus = focus != self.extension_editor_gpui_focus;
-        self.extension_editor_gpui_focus = focus;
+        let focused = window.focused(cx);
+        let gpui_press = std::mem::take(&mut self.extension_editor_gpui_press);
         let styles = self.extension_markdown_styles();
         let tokens_css = self.tokens_css();
         let theme_styles = self.webview_theme_styles();
@@ -282,18 +283,17 @@ impl Workbench {
                 }
             };
             let Some(Ok(text)) = markdown else { continue };
+            let focus_moved = editor.gpui_focus.moved(&focused);
             if let Some((owner, webview)) = &mut editor.webview {
                 *owner = *group;
                 if covered {
                     webview.hide();
-                } else if self.extension_editor_gpui_focus.is_some() {
-                    if cfg!(target_os = "linux") || gpui_took_focus {
-                        webview.release_keyboard();
-                    } else if webview.has_keyboard() {
-                        // A native click can precede the page's did-focus. Linux already blurs on press.
-                        window.blur(cx);
-                        self.extension_editor_gpui_focus = None;
-                    }
+                } else if focus_moved || (gpui_press && focused.is_some()) {
+                    webview.release_keyboard();
+                } else if focused.is_some() && webview.has_keyboard() {
+                    // A native click can precede the page's did-focus. Linux already blurs on press.
+                    window.blur(cx);
+                    editor.gpui_focus.0 = None;
                 }
                 continue;
             }
@@ -347,7 +347,7 @@ impl Workbench {
                     super::webview_panels::page_keydown(data, false, window, cx);
                 } else if has_keyboard {
                     window.blur(cx);
-                    self.extension_editor_gpui_focus = None;
+                    self.extension_editors[index].gpui_focus.0 = None;
                 }
             }
             _ => {}
