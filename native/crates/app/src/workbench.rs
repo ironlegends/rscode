@@ -609,6 +609,8 @@ pub struct Workbench {
     webview_views: webview_views::WebviewViews,
     pub extensions_viewlet: extensions_view::ExtensionsViewlet,
     pub extension_editors: Vec<extension_editor::ExtensionEditor>,
+    /// GPUI focus at the last update of the extension webviews, without keeping its element alive.
+    extension_editor_gpui_focus: Option<gpui::WeakFocusHandle>,
     /// `MenuRegistry`.
     pub menus: Vec<crate::menus::MenuItem>,
     pub(crate) context_menu: Option<context_menu::ContextMenu>,
@@ -884,6 +886,8 @@ impl Render for Workbench {
             .capture_any_mouse_down(cx.listener(|workbench, event: &gpui::MouseDownEvent, window, cx| {
                 workbench.cancel_keybinding_repeat();
                 workbench.cancel_terminal_selection_on_press(event.button);
+                // A press back in GPUI can refocus the same handle before the README reports did-focus.
+                workbench.extension_editor_gpui_focus = None;
                 workbench.user_activity(cx);
                 // menubar.ts: a press outside the focused bar is a focus out.
                 if workbench.menubar_focus.state == menubar::MenubarState::Focused {
@@ -1080,6 +1084,7 @@ impl Workbench {
             webview_views: Default::default(),
             extensions_viewlet: extensions_view::ExtensionsViewlet::new(cx),
             extension_editors: Vec::new(),
+            extension_editor_gpui_focus: None,
             menus: crate::menus::workbench_menus(),
             context_menu: None,
             manage_bounds: Rc::default(),

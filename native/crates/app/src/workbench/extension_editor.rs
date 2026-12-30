@@ -260,7 +260,9 @@ impl Workbench {
         }
         let visible = self.visible_extension_groups();
         let covered = self.extension_editor_webview_covered();
-        let gpui_focused = window.focused(cx).is_some();
+        let focus = window.focused(cx).map(|handle| handle.downgrade());
+        let gpui_took_focus = focus != self.extension_editor_gpui_focus;
+        self.extension_editor_gpui_focus = focus;
         let styles = self.extension_markdown_styles();
         let tokens_css = self.tokens_css();
         let theme_styles = self.webview_theme_styles();
@@ -284,8 +286,14 @@ impl Workbench {
                 *owner = *group;
                 if covered {
                     webview.hide();
-                } else if gpui_focused {
-                    webview.release_keyboard();
+                } else if self.extension_editor_gpui_focus.is_some() {
+                    if cfg!(target_os = "linux") || gpui_took_focus {
+                        webview.release_keyboard();
+                    } else if webview.has_keyboard() {
+                        // A native click can precede the page's did-focus. Linux already blurs on press.
+                        window.blur(cx);
+                        self.extension_editor_gpui_focus = None;
+                    }
                 }
                 continue;
             }
@@ -339,6 +347,7 @@ impl Workbench {
                     super::webview_panels::page_keydown(data, false, window, cx);
                 } else if has_keyboard {
                     window.blur(cx);
+                    self.extension_editor_gpui_focus = None;
                 }
             }
             _ => {}
