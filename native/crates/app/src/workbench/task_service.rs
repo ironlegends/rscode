@@ -475,11 +475,12 @@ impl Workbench {
         let (reply, receiver) = oneshot::channel();
         drop(self.with_task_trust(window, cx, move |workbench, _, cx| {
             let fetched = workbench.fetch_tasks(task_type, cx);
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = reply.send(fetched.await.unwrap_or_default());
-                })
-                .detach();
+            // On the main thread, so requests get their tasks in the order they came: a background thread could let a
+            // later `$executeTask` start first, and the `$terminateTask` of the earlier one would end it.
+            cx.spawn(async move |_, _| {
+                let _ = reply.send(fetched.await.unwrap_or_default());
+            })
+            .detach();
             Outcome::done()
         }));
         receiver
@@ -1276,11 +1277,11 @@ impl Workbench {
         for change in changes {
             match change {
                 MarkerChange::Set { owner, resource, markers } => {
-                    let uri = json!({ "$mid": 1, "scheme": "file", "path": resource });
+                    let uri = exthost::scan::file_uri(&resource);
                     self.change_many_markers(&owner, &json!([[uri, markers, false]]), cx);
                 }
                 MarkerChange::Remove { owner, resources } => {
-                    let entries: Vec<Value> = resources.iter().map(|resource| json!([{ "$mid": 1, "scheme": "file", "path": resource }, [], false])).collect();
+                    let entries: Vec<Value> = resources.iter().map(|resource| json!([exthost::scan::file_uri(resource), [], false])).collect();
                     self.change_many_markers(&owner, &json!(entries), cx);
                 }
             }
@@ -1885,6 +1886,19 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(next.now_or_never(), Some(false), "exit before readiness");
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn task_markers_send_file_uris_on_add_and_remove(cx: &mut gpui::TestAppContext) {
+        let (workbench, host, dir, cx) = two_folders_configure_one_task("marker-uri", cx);
+        let resource = PathBuf::from(r"C:\src\a.cpp");
+        let set = MarkerChange::Set { owner: "cpp".into(), resource: resource.clone(), markers: vec![json!({ "message": "error" })] };
+        let remove = MarkerChange::Remove { owner: "cpp".into(), resources: vec![resource] };
+        workbench.update(cx, |workbench, cx| workbench.apply_marker_changes(vec![set, remove], cx));
+        let paths: Vec<_> = host.try_iter().filter(|m| m.method == "$acceptMarkersChange").map(|m| m.args[0][0][0]["path"].clone()).collect();
+        assert_eq!(paths, ["/C:/src/a.cpp"; 2]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// terminalTaskSystem.ts `_executeCommand` resolves the matchers' `${workspaceFolder}` (`_collectMatcherVariables`)

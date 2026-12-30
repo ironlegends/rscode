@@ -755,6 +755,9 @@ impl Workbench {
         let decoration_color = self.decoration_color(decoration.as_ref(), self.setting("workbench.editor.decorations.colors") != json!(false));
         // multiEditorTabsControl.ts: no badges in compact sticky tabs, for lack of room.
         let badge = self.decoration_badge(decoration.as_ref(), foreground).filter(|_| !compact && self.setting("workbench.editor.decorations.badges") != json!(false));
+        // multiEditorTabsControl.ts redrawTabLabel: number within the group, including tabs on the pinned row.
+        let name = self.editor_name(editor);
+        let name = if !compact && self.setting("workbench.editor.showTabIndex") == true { format!("{}: {name}", index + 1) } else { name };
         let label = div()
             .mt(px(content_top))
             .h(px(24.))
@@ -771,13 +774,12 @@ impl Workbench {
                 // Chrome's `text-overflow: ellipsis` keeps the first character and clips the ellipsis after it, where
                 // GPUI would draw the ellipsis alone; with no room at all the name is clipped away.
                 Some(_) => {
-                    let name = self.editor_name(editor);
                     let (first, rest) = name.split_at(name.chars().next().map_or(0, char::len_utf8));
                     let rest = div().min_w_0().overflow_hidden().text_ellipsis().child(rest.to_string());
                     label.min_w_0().overflow_hidden().child(div().min_w_0().overflow_hidden().flex().child(div().flex_none().child(first.to_string())).child(rest))
                 }
                 // Clip only the painted name. Keep the editor's full name for the tab and screen reader.
-                None => label.min_w_0().overflow_hidden().child(div().min_w_0().overflow_hidden().text_ellipsis().child(self.editor_name(editor))),
+                None => label.min_w_0().overflow_hidden().child(div().min_w_0().overflow_hidden().text_ellipsis().child(name)),
             })
             // multiEditorTabsControl.ts `redrawTabLabel`: a compact sticky tab shows its icon alone, without a description.
             .children((!compact).then(|| self.untitled_description(editor).or_else(|| self.tab_description(model_id))).flatten().map(|description| {
@@ -1635,9 +1637,12 @@ impl Workbench {
                 workbench.selecting_text = None;
                 workbench.cancel_text_drag(cx);
             }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|workbench, _, _, cx| {
+            .on_mouse_up_out(MouseButton::Left, cx.listener(move |workbench, _, _, cx| {
                 workbench.selecting_text = None;
-                workbench.cancel_text_drag(cx);
+                // Outside releases run in capture, before the focused editor's row can handle the drop.
+                if workbench.row_editor_active(model_id) {
+                    workbench.cancel_text_drag(cx);
+                }
             }))
             .child(
                 canvas(
@@ -1803,7 +1808,7 @@ impl Workbench {
                     .children(self.lightbulb_widget(editor, metrics.content_left(), metrics.char_width, cx))
                     .children(self.paste_widget(editor, metrics.content_left(), metrics.char_width, cx))
                     .children(self.inline_progress_widget(editor, metrics.content_left(), metrics.char_width, cx))
-                    .children(self.code_lens_widgets(editor, metrics.content_left(), metrics.char_width, cx))
+                    .children(self.code_lens_widgets(editor, margin_shift + metrics.content_left(), metrics.char_width, cx))
                     .children(self.rename_widget(editor, metrics.content_left(), metrics.char_width, window, cx))
                     .children(self.suggest_widget(editor, metrics.content_left(), metrics.char_width, window, cx))
                     .children(self.find_options_widget(minimap_width, cx))
@@ -3274,8 +3279,8 @@ impl Workbench {
             _ => editor.move_to(position, false),
         }
         let moved = editor.selections != before;
-        // `NavigationCommandRevealType.None` leaves the scroll.
-        let reveal = if reveal { Reveal::All } else { Reveal::Nothing };
+        // `NavigationCommandRevealType.None` leaves the scroll, and so does coreCommands.ts `SelectAll`.
+        let reveal = if reveal && click_count < 4 { Reveal::All } else { Reveal::Nothing };
         self.editor_cursor_changed(Cursor { moved, source: "mouse", reveal }, cx);
     }
 
@@ -4323,6 +4328,113 @@ mod tests {
         let settings = Arc::new(Mutex::new(settings));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
         (dir, workbench, cx)
+    }
+
+    /// dnd.ts _onEditorMouseDrop: releasing over text moves the selection in the editor that owns the drag.
+    fn drag_selection_onto_text(cx: &mut TestAppContext, split: bool) {
+        use crate::editor::{Position, Selection};
+        use gpui::{Modifiers, MouseButton, point, px};
+
+        let (dir, workbench, cx) = workbench_in(if split { "drag-split" } else { "drag" }, "{}", cx);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "abcDEFghi\n123456").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(file, true, window, cx);
+            if split {
+                workbench.execute_command("workbench.action.splitEditor", vec![], window, cx);
+                assert_eq!(workbench.groups_in_grid_order().len(), 2);
+            }
+            workbench.editors.active_mut().unwrap().set_selections(vec![Selection { anchor: Position::new(0, 3), head: Position::new(0, 6) }]);
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (model_id, metrics) = workbench.update_in(cx, |workbench, window, _| {
+            let editor = workbench.editors.active().unwrap();
+            (editor.model_id, workbench.editor_metrics(editor, window))
+        });
+        let area = cx.debug_bounds(format!("text-area-{model_id}").leak()).unwrap();
+        let at = |line: f32, column: f32| area.origin + point(px(metrics.content_left() + column * metrics.char_width), px((line + 0.5) * metrics.line_height));
+        cx.simulate_mouse_down(at(0., 4.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(0., 5.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(1., 3.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| assert_eq!(workbench.text_drag.as_ref().unwrap().target, Some(Position::new(1, 3))));
+        cx.simulate_mouse_up(at(1., 3.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert!(workbench.text_drag.is_none());
+            let editor = workbench.editors.active().unwrap();
+            assert_eq!(editor.document().lines, ["abcghi", "123DEF456"]);
+            assert_eq!(editor.selection(), Selection { anchor: Position::new(1, 3), head: Position::new(1, 6) });
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn releasing_selected_text_moves_it_in_the_editor(cx: &mut TestAppContext) {
+        drag_selection_onto_text(cx, false);
+    }
+
+    #[gpui::test]
+    fn releasing_selected_text_moves_it_in_the_active_split_editor(cx: &mut TestAppContext) {
+        drag_selection_onto_text(cx, true);
+    }
+
+    fn drag_across_editor_groups(cx: &mut TestAppContext, move_after_switch: bool) {
+        use crate::editor::{Position, Selection};
+        use gpui::{Modifiers, MouseButton, point, px};
+
+        let (dir, workbench, cx) = workbench_in(if move_after_switch { "drag-focus-move" } else { "drag-focus-release" }, "{}", cx);
+        let (left, right) = (dir.join("left.txt"), dir.join("right.txt"));
+        std::fs::write(&left, "abcXYZghi\n123456").unwrap();
+        std::fs::write(&right, "abcDEFghi\n123456").unwrap();
+        let (left_id, right_id, metrics) = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_file(left, true, window, cx);
+            let left_id = workbench.editors.active().unwrap().model_id;
+            workbench.execute_command("workbench.action.splitEditor", vec![], window, cx);
+            workbench.open_file(right, true, window, cx);
+            workbench.editors.active_mut().unwrap().set_selections(vec![Selection { anchor: Position::new(0, 3), head: Position::new(0, 6) }]);
+            let right = workbench.editors.active().unwrap();
+            (left_id, right.model_id, workbench.editor_metrics(right, window))
+        });
+        cx.run_until_parked();
+        let right = cx.debug_bounds(format!("text-area-{right_id}").leak()).unwrap();
+        let at = |line: f32, column: f32| point(px(metrics.content_left() + column * metrics.char_width), px((line + 0.5) * metrics.line_height));
+        cx.simulate_mouse_down(right.origin + at(0., 4.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(right.origin + at(0., 5.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(right.origin + at(1., 3.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| {
+            assert_eq!(workbench.text_drag.as_ref().unwrap().target, Some(Position::new(1, 3)));
+            // An extension can focus another group without sending a key press.
+            workbench.execute_command("workbench.action.focusPreviousGroup", vec![], window, cx);
+            assert_eq!(workbench.editors.active().unwrap().model_id, left_id);
+        });
+        cx.run_until_parked();
+        let left = cx.debug_bounds(format!("text-area-{left_id}").leak()).unwrap();
+        if move_after_switch {
+            cx.simulate_mouse_move(left.origin + at(1., 3.), MouseButton::Left, Modifiers::none());
+            workbench.read_with(cx, |workbench, _| assert!(workbench.text_drag.is_none()));
+        }
+        cx.simulate_mouse_up(left.origin + at(1., 3.), MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert!(workbench.text_drag.is_none());
+            assert_eq!(workbench.editors.active().unwrap().document().lines, ["abcXYZghi", "123456"]);
+            assert_eq!(workbench.editors.all_editors().find(|editor| editor.model_id == right_id).unwrap().document().lines, ["abcDEFghi", "123456"]);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn changing_editor_groups_during_a_drag_does_not_move_text_in_the_other_file(cx: &mut TestAppContext) {
+        drag_across_editor_groups(cx, true);
+    }
+
+    #[gpui::test]
+    fn releasing_immediately_after_a_group_switch_cancels_the_drag(cx: &mut TestAppContext) {
+        drag_across_editor_groups(cx, false);
     }
 
     /// #886: a click on the right half of the letter before a zero-width non-joiner puts the caret before the joiner, so
