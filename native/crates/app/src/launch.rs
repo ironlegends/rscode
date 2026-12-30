@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(send_to_running_instance(&socket, &[], &dir), None, "nothing listens yet");
         #[cfg(unix)]
         {
-            std::fs::write(&socket, "").unwrap();
+            drop(Listener::bind(&socket).unwrap());
             assert_eq!(send_to_running_instance(&socket, &[], &dir), None);
             assert!(!socket.exists(), "a stale socket file is removed");
         }
