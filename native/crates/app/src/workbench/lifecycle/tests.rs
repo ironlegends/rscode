@@ -121,7 +121,6 @@ fn closing_the_last_window_saves_it_before_quitting_from_the_dock(cx: &mut TestA
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(target_os = "macos")]
 #[gpui::test]
 fn native_quit_saves_the_last_open_window(cx: &mut TestAppContext) {
     let (_, window, dir) = open(cx, r#"{ "window.restoreWindows": "one" }"#);
@@ -130,6 +129,7 @@ fn native_quit_saves_the_last_open_window(cx: &mut TestAppContext) {
 
     cx.quit();
 
+    assert!(cx.did_hide());
     let restored = crate::last_session_windows(&dir, false, false);
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].folder, Some(Uri::file(&dir.to_string_lossy())));

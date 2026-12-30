@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 use exthost::pipe::{Listener, Stream};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::App;
 use serde_json::{Value, json};
@@ -134,11 +134,28 @@ pub fn listen(socket: &Path) -> Option<UnboundedReceiver<Launch>> {
     std::thread::Builder::new()
         .name("launch".into())
         .spawn(move || {
+            let mut pending = std::collections::VecDeque::<(Stream, futures::future::LocalBoxFuture<'static, Option<String>>)>::new();
             loop {
+                // A later status request or a closed receiver must not lose an earlier dispatch acknowledgement.
+                while let Some((stream, answer)) = pending.front_mut() {
+                    #[cfg(unix)]
+                    let line = futures::executor::block_on(answer);
+                    #[cfg(windows)]
+                    let Some(line) = answer.now_or_never() else { break };
+                    if let Some(line) = line {
+                        let _ = writeln!(stream, "{line}");
+                    } else if sender.is_closed() {
+                        drop(listener); // Release the pipe name before EOF lets the caller claim it.
+                        return;
+                    }
+                    pending.pop_front();
+                }
                 #[cfg(unix)]
                 let accepted = listener.accept().map(|(stream, _)| stream);
+                // Each accept creates the next Windows pipe instance. Keep accepting during startup,
+                // checking for replies only while the main thread has outstanding work.
                 #[cfg(windows)]
-                let accepted = listener.accept(None);
+                let accepted = listener.accept((!pending.is_empty()).then_some(std::time::Duration::from_millis(10)));
                 let Ok(stream) = accepted else { continue };
                 let mut line = String::new();
                 let mut reader = BufReader::new(&stream);
@@ -146,30 +163,19 @@ pub fn listen(socket: &Path) -> Option<UnboundedReceiver<Launch>> {
                     continue;
                 }
                 let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+                // A send to a closed receiver drops the reply. Process that cancellation in order too.
                 if message["status"] == true {
                     let (reply, answer) = futures::channel::oneshot::channel();
-                    if sender.unbounded_send(Launch::Status(reply)).is_err() {
-                        return;
-                    }
-                    if let Ok(diagnostics) = futures::executor::block_on(answer) {
-                        let _ = writeln!(&stream, "{}", json!(diagnostics));
-                    }
+                    let _ = sender.unbounded_send(Launch::Status(reply));
+                    pending.push_back((stream, async move { answer.await.ok().map(|value| json!(value).to_string()) }.boxed_local()));
                     continue;
                 }
                 let args = message["args"].as_array().into_iter().flatten().filter_map(|arg| arg.as_str().map(str::to_owned)).collect();
                 let cwd = PathBuf::from(message["cwd"].as_str().unwrap_or_default());
                 let launched_from_cli = message["launchedFromCli"] == true;
                 let (reply, handled) = futures::channel::oneshot::channel();
-                if sender.unbounded_send(Launch::Open { args, cwd, launched_from_cli, reply }).is_err() {
-                    drop(listener);
-                    return;
-                }
-                if futures::executor::block_on(handled).is_ok() {
-                    let _ = (&stream).write_all(b"ok\n");
-                } else if sender.is_closed() {
-                    drop(listener); // Release the pipe name before EOF lets the caller claim it.
-                    return;
-                }
+                let _ = sender.unbounded_send(Launch::Open { args, cwd, launched_from_cli, reply });
+                pending.push_back((stream, async move { handled.await.ok().map(|()| "ok".to_owned()) }.boxed_local()));
             }
         })
         .expect("spawn the launch thread");
@@ -274,6 +280,29 @@ mod tests {
         reply.send(crate::diagnostics::MainDiagnostics { main_pid: 7, ..Default::default() }).unwrap();
         assert_eq!(request.join().unwrap().map(|info| info.main_pid), Some(7));
         let args = vec!["rscode".to_owned(), "folder".to_owned()];
+        #[cfg(windows)]
+        {
+            // A slow startup can delay dispatch beyond WaitNamedPipeW's timeout for a third client.
+            let connect = |message: Value| {
+                let mut stream = Stream::connect(&socket).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                writeln!(stream, "{message}").unwrap();
+                BufReader::new(stream).lines()
+            };
+            let mut first = connect(json!({ "args": ["first"] }));
+            let mut status = connect(json!({ "status": true }));
+            let mut last = connect(json!({ "args": ["last"] }));
+            let Some(Launch::Open { reply, .. }) = futures::executor::block_on(launches.next()) else { panic!("first launch") };
+            let Some(Launch::Status(diagnostics)) = futures::executor::block_on(launches.next()) else { panic!("status") };
+            reply.send(()).unwrap();
+            assert_eq!(first.next().unwrap().unwrap(), "ok", "status cannot delay an earlier acknowledgement");
+            diagnostics.send(crate::diagnostics::MainDiagnostics { main_pid: 7, ..Default::default() }).unwrap();
+            assert_eq!(serde_json::from_str::<crate::diagnostics::MainDiagnostics>(&status.next().unwrap().unwrap()).unwrap().main_pid, 7);
+            let Some(Launch::Open { args, reply, .. }) = futures::executor::block_on(launches.next()) else { panic!("last launch") };
+            assert_eq!(args, ["last"]);
+            reply.send(()).unwrap();
+            assert_eq!(last.next().unwrap().unwrap(), "ok");
+        }
         std::thread::scope(|scope| {
             for handled in [true, false] {
                 let client = scope.spawn(|| send_to_running_instance(&socket, &args, Path::new("/tmp")));
