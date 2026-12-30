@@ -86,7 +86,7 @@ A panel outlives its webview. `WebviewPanel` holds the HTML, options and state; 
 - Hidden panel: released (`webview = None`) unless `retainContextWhenHidden`, when it is only hidden. The release happens as the editor hides (`release_hidden_webview_panels`), not at the next frame, so a reveal right after loads the page again. An editor inset keeps its webview while hidden.
 - State: `do-update-state` stores what `vscode.setState` gave in the panel, and the next `content` message hands it back to the reloaded page.
 - Dropping the `Native` removes the native view, gives the keyboard back and, on Linux and Windows, closes the proxy or the controller. Drop a `Webview` on the main thread.
-- A theme change sends `styles` again to the live webviews of panels and editor insets only (`restyle_webviews`). The welcome page makes its webview again; the notebook back layer and the extension editor get `styles` only when made.
+- A theme change sends `styles` again to the live webviews of panels and editor insets (`restyle_webviews`). The extension editor refreshes both `styles` and the rendered README or changelog with its embedded token colors (`refresh_extension_markdown`). The welcome page makes its webview again. The notebook back layer gets `styles` only when made.
 
 ## Traps
 
