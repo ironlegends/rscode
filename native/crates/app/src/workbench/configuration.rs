@@ -240,20 +240,35 @@ impl Workbench {
             self.restore_product_icon_theme();
         }
         if ["workbench.colorCustomizations", "editor.tokenColorCustomizations", "editor.semanticTokenColorCustomizations"].iter().any(|key| affects(change, key)) {
-            self.customize_theme();
+            self.customize_theme(cx);
             self.semantic_tokens_settings_changed(true, cx);
             // themeService.ts fires `onDidColorThemeChange` for customizations too.
             self.host.send_color_theme(self.theme.kind);
             self.host.send_syntax_highlighting_theme_changed();
         }
+        if ["window.glass.opacity", "window.glass.blur"].iter().any(|key| affects(change, key)) {
+            self.customize_theme(cx);
+        }
         if affects(change, crate::languages::PREFER_TREE_SITTER) {
             self.refresh_tokenizations(cx);
+        }
+        // workspaceWatcher.ts `onDidChangeConfiguration`.
+        if ["files.watcherExclude", "files.watcherInclude"].iter().any(|key| affects(change, key)) {
+            self.start_file_watcher(cx);
         }
         // filesConfigurationService.ts `onDidChangeReadonly` on the `files.readonly*` settings.
         if ["files.readonlyInclude", "files.readonlyExclude", "files.readonlyFromPermissions"].iter().any(|key| affects(change, key)) {
             self.send_readonly_states();
         }
         // webviewElement.ts restyles on `onDidChangeReducedMotion`.
+        // multiEditorTabsControl.ts `updateOptions`: a new `labelFormat` computes the tab labels again.
+        let label_format_changed = affects(change, "workbench.editor.labelFormat");
+        if label_format_changed {
+            self.editor_groups.tab_descriptions.borrow_mut().clear();
+        }
+        if label_format_changed || affects(change, "workbench.editor.showTabIndex") {
+            self.invalidate_wrapped_tab_widths();
+        }
         if affects(change, "workbench.editor.enablePreview") {
             self.editors.set_previews_disabled(self.setting("workbench.editor.enablePreview") == false);
         }
@@ -321,6 +336,9 @@ impl Workbench {
             let source = crate::timeline::LOCAL_HISTORY_SOURCE.to_string();
             self.load_timeline(true, Some(vec![source]), super::timeline_view::TRIGGER_AUTOMATIC, cx);
         }
+        if affects(change, "terminal.integrated") {
+            self.configure_terminals();
+        }
         if affects(change, "editor.defaultFormatter") {
             self.refresh_language_status(cx);
         }
@@ -329,6 +347,9 @@ impl Workbench {
         }
         if ["http.proxy", "http.noProxy", "http.proxyAuthorization"].iter().any(|key| affects(change, key)) {
             self.apply_proxy_settings();
+        }
+        if affects(change, "workbench.editor.limit") && self.ensure_editor_limit(None) {
+            self.editors_changed(cx);
         }
         self.settings_editor_configuration_changed(cx);
         cx.notify();
@@ -376,8 +397,9 @@ impl Workbench {
         for editor in self.editors.all_editors() {
             let mut model = editor.model.borrow_mut();
             let document = &mut model.document;
-            let tree_sitter = !document.too_large_for_tokenization && crate::languages::tree_sitter_grammar(&document.language_id, &settings).is_some();
-            if tree_sitter != document.tokens.is_tree_sitter() {
+            let grammar = if document.too_large_for_tokenization { None } else { self.languages.tree_sitter_grammar(&document.language_id, &settings) };
+            if !document.tokens.uses_tree_sitter(grammar.as_ref()) {
+                self.document_symbols.invalidate(editor.model_id);
                 document.tokens = self.languages.tokenization(&document.language_id, &settings, document.too_large_for_tokenization, &document.lines);
             }
         }

@@ -76,6 +76,11 @@ fn windows_pipe_name(user_data: &Path, version: &str) -> PathBuf {
 /// None when no peer is reachable; otherwise whether it acknowledged dispatch.
 pub fn send_to_running_instance(socket: &Path, args: &[String], cwd: &Path) -> Option<bool> {
     let stream = Stream::connect(socket);
+    // WaitNamedPipeW timed out with every instance busy. The primary still owns the pipe.
+    #[cfg(windows)]
+    if stream.as_ref().is_err_and(|e| e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT as i32)) {
+        return Some(false);
+    }
     #[cfg(unix)]
     if stream.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
         let _ = std::fs::remove_file(socket);
@@ -94,6 +99,19 @@ pub fn send_to_running_instance(socket: &Path, args: &[String], cwd: &Path) -> O
     }
     let mut answer = String::new();
     Some(BufReader::new(stream).read_line(&mut answer).is_ok() && answer == "ok\n")
+}
+
+/// A replacement may already own the retiring instance's socket. None means it accepted the launch.
+pub fn retry_launch(socket: &Path, args: &[String], cwd: &Path) -> anyhow::Result<Option<UnboundedReceiver<Launch>>> {
+    let peer = send_to_running_instance(socket, args, cwd);
+    if peer == Some(true) {
+        return Ok(None);
+    }
+    // The probe may just have removed a stale Unix socket. Only a successful bind permits local startup.
+    if peer.is_none() && let Some(launches) = listen(socket) {
+        return Ok(Some(launches));
+    }
+    anyhow::bail!("launch was not acknowledged by the replacement instance")
 }
 
 /// `diagnosticsMainService.getMainDiagnostics` of the instance listening on `socket`; None when none listens.
@@ -274,7 +292,13 @@ mod tests {
         });
         drop(Listener::bind(&socket).expect("the caller can take over the retired listener"));
         #[cfg(unix)]
-        std::fs::remove_file(&socket).unwrap();
+        {
+            // A primary that exits before acknowledging can leave its socket file behind.
+            assert!(listen(&socket).is_none());
+            drop(retry_launch(&socket, &args, &dir).unwrap().expect("claim the stale socket"));
+            assert_eq!(send_to_running_instance(&socket, &args, &dir), Some(false));
+            std::fs::remove_file(&socket).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
