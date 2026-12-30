@@ -307,7 +307,7 @@ fn main() -> anyhow::Result<()> {
         diagnostics::print_status(&socket);
         return Ok(());
     }
-    let peer = launch::send_to_running_instance(&socket, &args, &working_dir);
+    let peer = launch::send_to_running_instance(&socket, &args, &working_dir)?;
     if peer == Some(true) {
         return Ok(());
     }

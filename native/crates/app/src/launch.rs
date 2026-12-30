@@ -2,10 +2,11 @@
 //! (on Windows the pipe `\\.\pipe\<hash>-<version>-main-sock`); a later start with the same user data hands its
 //! arguments and working directory to it and exits.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[cfg(windows)]
 use exthost::pipe::{Listener, Stream};
@@ -73,19 +74,19 @@ fn windows_pipe_name(user_data: &Path, version: &str) -> PathBuf {
     PathBuf::from(format!(r"\\.\pipe\{scope}-{version}-main-sock"))
 }
 
-/// None when no peer is reachable; otherwise whether it acknowledged dispatch.
-pub fn send_to_running_instance(socket: &Path, args: &[String], cwd: &Path) -> Option<bool> {
+/// None when no peer is reachable; otherwise whether it acknowledged dispatch. A timeout must not trigger recovery.
+pub fn send_to_running_instance(socket: &Path, args: &[String], cwd: &Path) -> io::Result<Option<bool>> {
     let stream = Stream::connect(socket);
     // WaitNamedPipeW timed out with every instance busy. The primary still owns the pipe.
     #[cfg(windows)]
     if stream.as_ref().is_err_and(|e| e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT as i32)) {
-        return Some(false);
+        return Ok(Some(false));
     }
     #[cfg(unix)]
     if stream.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
         let _ = std::fs::remove_file(socket);
     }
-    let mut stream = stream.ok()?;
+    let Ok(mut stream) = stream else { return Ok(None) };
     // main.ts `windowsAllowSetForegroundWindow`: the running instance may bring its window to the front.
     #[cfg(windows)]
     if let Ok(pid) = stream.server_process_id() {
@@ -95,15 +96,28 @@ pub fn send_to_running_instance(socket: &Path, args: &[String], cwd: &Path) -> O
     let launched_from_cli = std::env::var("VSCODE_CLI").is_ok_and(|cli| cli == "1");
     let message = json!({ "args": args, "cwd": cwd, "launchedFromCli": launched_from_cli });
     if writeln!(stream, "{message}").is_err() {
-        return Some(false);
+        return Ok(Some(false));
     }
-    let mut answer = String::new();
-    Some(BufReader::new(stream).read_line(&mut answer).is_ok() && answer == "ok\n")
+    // Startup can spend up to 120 s resolving the shell environment before it dispatches launches.
+    launch_acknowledged(stream, Duration::from_secs(180)).map(Some)
+}
+
+fn launch_acknowledged(mut stream: Stream, timeout: Duration) -> io::Result<bool> {
+    stream.set_read_timeout(Some(timeout))?;
+    let mut answer = [0; 3];
+    match stream.read_exact(&mut answer) {
+        Ok(()) => Ok(&answer == b"ok\n"),
+        // A slow instance can still open this request. Retrying it could open the same file twice.
+        Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "the running instance did not acknowledge the launch in time"))
+        }
+        Err(_) => Ok(false),
+    }
 }
 
 /// A replacement may already own the retiring instance's socket. None means it accepted the launch.
 pub fn retry_launch(socket: &Path, args: &[String], cwd: &Path) -> anyhow::Result<Option<UnboundedReceiver<Launch>>> {
-    let peer = send_to_running_instance(socket, args, cwd);
+    let peer = send_to_running_instance(socket, args, cwd)?;
     if peer == Some(true) {
         return Ok(None);
     }
@@ -260,15 +274,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_launch_is_not_a_rejection_to_retry() {
+        let (client, peer) = Stream::pair().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || send.send(launch_acknowledged(client, Duration::from_millis(50))).unwrap());
+        let reply = receive.recv_timeout(Duration::from_secs(5));
+        drop(peer);
+        reader.join().unwrap();
+        assert_eq!(reply.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn a_second_instance_hands_its_arguments_to_the_first() {
         let dir = std::env::temp_dir().join(format!("rscode-launch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = socket_path(&dir);
-        assert_eq!(send_to_running_instance(&socket, &[], &dir), None, "nothing listens yet");
+        assert_eq!(send_to_running_instance(&socket, &[], &dir).unwrap(), None, "nothing listens yet");
         #[cfg(unix)]
         {
             drop(Listener::bind(&socket).unwrap());
-            assert_eq!(send_to_running_instance(&socket, &[], &dir), None);
+            assert_eq!(send_to_running_instance(&socket, &[], &dir).unwrap(), None);
             assert!(!socket.exists(), "a stale socket file is removed");
         }
         let mut launches = listen(&socket).unwrap();
@@ -305,7 +330,7 @@ mod tests {
         }
         std::thread::scope(|scope| {
             for handled in [true, false] {
-                let client = scope.spawn(|| send_to_running_instance(&socket, &args, Path::new("/tmp")));
+                let client = scope.spawn(|| send_to_running_instance(&socket, &args, Path::new("/tmp")).unwrap());
                 let Some(Launch::Open { args: sent, cwd, reply, .. }) = futures::executor::block_on(launches.next()) else { panic!("an open launch") };
                 assert_eq!((&sent, cwd), (&args, PathBuf::from("/tmp")));
                 if handled {
@@ -325,7 +350,7 @@ mod tests {
             // A primary that exits before acknowledging can leave its socket file behind.
             assert!(listen(&socket).is_none());
             drop(retry_launch(&socket, &args, &dir).unwrap().expect("claim the stale socket"));
-            assert_eq!(send_to_running_instance(&socket, &args, &dir), Some(false));
+            assert_eq!(send_to_running_instance(&socket, &args, &dir).unwrap(), Some(false));
             std::fs::remove_file(&socket).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();
