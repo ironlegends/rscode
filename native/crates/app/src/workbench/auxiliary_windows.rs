@@ -82,14 +82,25 @@ impl AuxiliaryWindows {
 pub(crate) struct AuxiliaryWindow {
     workbench: WeakEntity<Workbench>,
     part: u32,
+    /// Whether the window was given the `Blurred` background on its last draw (`Theme::glass`): the editor window
+    /// follows the theme's glass the way the main window does, in its own render (`window_glass` there).
+    window_glass: bool,
     _activation: Subscription,
 }
 
 impl Render for AuxiliaryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let part = self.part;
-        match self.workbench.upgrade() {
-            Some(workbench) => workbench.update(cx, |workbench, cx| workbench.auxiliary_window_contents(part, window, cx)),
+        let workbench = self.workbench.upgrade();
+        match workbench {
+            Some(workbench) => workbench.update(cx, |workbench, cx| {
+                let glass = workbench.theme.glass();
+                if glass != self.window_glass {
+                    self.window_glass = glass;
+                    window.set_background_appearance(workbench.theme.window_background());
+                }
+                workbench.auxiliary_window_contents(part, window, cx)
+            }),
             None => div().into_any_element(),
         }
     }
@@ -234,7 +245,7 @@ impl Workbench {
             self.insert_moved_editor(editor);
         }
         for (source, copy) in copied {
-            self.copy_custom_text_editor(source, copy);
+            self.copy_custom_text_editor(source, copy, cx);
         }
         if let (Transfer::CopyGroup | Transfer::MoveGroup, Some(active)) = (transfer, active) {
             self.editors.activate(active.min(self.editors.editors.len().saturating_sub(1)));
@@ -301,10 +312,14 @@ impl Workbench {
         let focus = self.editor_focus.clone();
         // Linux: the editor window takes the main window's title bar style (title_bar_style.rs).
         let window_decorations = super::title_bar_style::window_options_decorations(self.native_title_bar);
+        let simple_full_screen = self.uses_simple_full_screen();
+        // The editor window opens in the theme's glass, as the main window does (`main.rs` `window_options`).
+        let window_glass = self.theme.glass();
+        let window_background = self.theme.window_background();
         cx.defer(move |cx| {
             let titlebar = TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(10.), px(10.))) };
             // window.ts `WindowMinimumSize`.
-            let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size: Some(size(px(400.), px(270.))), app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), window_decorations, ..Default::default() };
+            let options = WindowOptions { window_background, window_bounds: Some(WindowBounds::Windowed(bounds)), titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size: Some(size(px(400.), px(270.))), app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), window_decorations, ..Default::default() };
             let opened = cx.open_window_sync(options, |window, cx| {
                 let closing = workbench.clone();
                 window.on_window_should_close(cx, move |_, cx| {
@@ -318,10 +333,12 @@ impl Workbench {
                     true
                 });
                 super::title_bar_style::refresh_on_decorations_change(window);
+                crate::full_screen::prepare_window(window, simple_full_screen);
                 let activated = workbench.clone();
                 cx.new(|cx| AuxiliaryWindow {
                     workbench: workbench.clone(),
                     part,
+                    window_glass,
                     _activation: cx.observe_window_activation(window, move |_, window, cx| {
                         if window.is_window_active() {
                             let _ = activated.update(cx, |workbench, cx| workbench.window_activated(Some(part), cx));
@@ -447,6 +464,10 @@ impl Workbench {
         let auxiliary = self.auxiliary_part_of_window(window).is_some();
         context.insert("isAuxiliaryWindowFocusedContext".into(), json!(auxiliary));
         context.insert("isAuxiliaryWindow".into(), json!(auxiliary));
+        // titlebarPart.ts `IsCompactTitleBarContext`: an editor window's title bar is compact with its window
+        // (auxiliaryEditorPart.ts `updateOptions({ compact })`); the main window's never is.
+        let compact = self.auxiliary_part_of_window(window).is_some_and(|part| self.is_compact_part(part));
+        context.insert("isCompactTitleBar".into(), json!(compact));
     }
 
     /// An editor window: the title bar, the part's groups and the status bar with the part's editor status
@@ -480,9 +501,12 @@ impl Workbench {
             .bg(self.color("editor.background"))
             .text_color(self.color("foreground"))
             .text_size(px(13.))
-            .capture_any_mouse_down(cx.listener(|workbench, _, _, _| workbench.cancel_keybinding_repeat()))
-            .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, _, _| workbench.repeat_modifiers_changed(event.modifiers)))
-            .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, _, cx| workbench.key_up(event, cx)))
+            .capture_any_mouse_down(cx.listener(|workbench, event: &gpui::MouseDownEvent, _, _| {
+                workbench.cancel_keybinding_repeat();
+                workbench.cancel_terminal_selection_on_press(event.button);
+            }))
+            .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, _, cx| workbench.keybinding_modifiers_changed(event.modifiers, cx)))
+            .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, window, cx| workbench.key_up(event, window, cx)))
             .on_key_down(cx.listener(Self::tab_key_down))
             .child(title_bar)
             .child(editor)
@@ -652,7 +676,12 @@ impl Workbench {
                 });
                 let released = workbench.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left || !dragging_tab(&released, cx) {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let Some(owner) = released.upgrade() else { return };
+                    Workbench::defer_unhandled_terminal_release(&owner, cx);
+                    if owner.read(cx).editor_groups.dragged_tab.is_none() {
                         return;
                     }
                     let dragged = released.update(cx, |workbench, _| {

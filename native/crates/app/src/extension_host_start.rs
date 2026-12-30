@@ -18,7 +18,7 @@ use exthost::main_thread_storage::MainThreadStorage;
 use exthost::main_thread_workspace::MainThreadWorkspace;
 use exthost::rpc::Arg;
 use exthost::scan::ScannedExtension;
-use exthost::session::{ForwardedRequest, Session, SessionPaths, init_data, workspace_data};
+use exthost::session::{Session, SessionPaths, init_data, workspace_data};
 use exthost::{ExtensionHost, HostOptions, Inbox, Runtime, WakingSender};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -29,10 +29,12 @@ use storage::state::FileStorage;
 
 use crate::host_sync::{HostMessage, HostSync};
 use crate::languages::Languages;
-use crate::main_thread::{HostRequest, WorkbenchMainThread};
+use crate::main_thread::{HostEvent, HostRequest, WorkbenchMainThread};
 use crate::theme::ThemeKind;
 use crate::workbench::Workbench;
+use crate::workbench::command_line::normalize_path;
 use crate::workbench::extension_host_restart::{serve_host_requests, serve_main_thread_requests};
+use crate::workspace_trust::is_equal_or_parent_path;
 use crate::{main_thread_commands, main_thread_status_bar, perf, product};
 
 /// How a window's hosts run: set by `open_window`, the same for each restart.
@@ -76,13 +78,13 @@ impl Workbench {
     pub(crate) fn spawn_extension_host(&mut self, start: HostStart, launch: HostLaunch, development: Option<ExtensionDevelopment>, window: &mut Window, cx: &mut Context<Self>) -> oneshot::Receiver<()> {
         let HostStart { inbox, messages } = start;
         let (status, mut status_lines) = unbounded::<String>();
-        let (request_sender, requests) = unbounded::<ForwardedRequest>();
+        let (request_sender, requests) = unbounded::<HostEvent>();
         let (reply_sender, replies) = channel();
         let reply_sender = WakingSender::new(reply_sender, inbox.waker());
         let (main_thread_sender, main_thread_requests) = unbounded::<HostRequest>();
         let user = self.extensions_viewlet.user.as_ref().expect("the user extensions are set at startup").clone_for_profile();
         let extensions = WindowExtensions { builtins: self.extensions_viewlet.builtins.clone(), user, running: self.extensions.clone(), proposed_api: self.proposed_api.clone() };
-        let main_thread = WorkbenchMainThread { requests: main_thread_sender, messages, waiting: Vec::new(), content_providers: Default::default(), extensions };
+        let main_thread = WorkbenchMainThread { events: request_sender, requests: main_thread_sender, messages, waiting: Vec::new(), content_providers: Default::default(), extensions };
         let window_state = WindowState {
             launch,
             app_root: self.app_root.clone(),
@@ -104,7 +106,7 @@ impl Workbench {
             .name("exthost-session".into())
             .spawn(move || {
                 let runs_tests = window_state.development.as_ref().is_some_and(|development| development.tests_path.is_some());
-                if let Err(error) = run_extension_host(window_state, main_thread, request_sender, replies, inbox, &status, &shutdown)
+                if let Err(error) = run_extension_host(window_state, main_thread, replies, inbox, &status, &shutdown)
                     && !shutdown.is_closed()
                 {
                     if runs_tests {
@@ -192,7 +194,6 @@ fn exthost_entry(app_root: &Path) -> PathBuf {
 fn run_extension_host(
     window_state: WindowState,
     main_thread: WorkbenchMainThread,
-    workbench_requests: UnboundedSender<ForwardedRequest>,
     workbench_replies: Receiver<(u32, Result<Value, Value>)>,
     inbox: Inbox,
     status: &UnboundedSender<String>,
@@ -203,17 +204,17 @@ fn run_extension_host(
     let paths = SessionPaths { app_root: &app_root, user_data: &user_data, workspace: workspace.as_ref() };
     let extension_tests = development.as_ref().is_some_and(|development| development.tests_path.is_some());
     let mut init = init_data(&paths, &extensions, &crate::VERSION);
-    init["quality"] = json!(product::quality());
+    init.fields["quality"] = json!(product::quality());
     // localProcessExtensionHost.ts: console stacks are forwarded unless a packaged (built) stable build runs.
-    init["consoleForward"]["includeStack"] = json!(!(product::is_bundled(&app_root) && product::is_stable()));
+    init.fields["consoleForward"]["includeStack"] = json!(!(product::is_bundled(&app_root) && product::is_stable()));
     // StateService of main.ts: `storage.json` in the global storage folder.
     let global_storage = user_data.join("User/globalStorage");
     std::fs::create_dir_all(&global_storage)?;
-    init["telemetryInfo"] = storage.telemetry_info(&mut FileStorage::open(&global_storage.join("storage.json")));
+    init.fields["telemetryInfo"] = storage.telemetry_info(&mut FileStorage::open(&global_storage.join("storage.json")));
     if let Some(development) = &development {
-        development.add_to_init_data(&mut init);
+        development.add_to_init_data(&mut init.fields);
     }
-    init["environment"]["isExtensionDevelopmentDebug"] = json!(host_debug.port.is_some());
+    init.fields["environment"]["isExtensionDevelopmentDebug"] = json!(host_debug.port.is_some());
     let waker = inbox.waker();
     let host = match launch.process {
         HostProcess::Runtime(runtime) => {
@@ -222,12 +223,14 @@ fn run_extension_host(
                 Some(port) => (Runtime::Node, host_debug.node_args(port)),
                 None => (runtime, Vec::new()),
             };
-            ExtensionHost::start(HostOptions { runtime, entry: &entry, extra_env: host_debug.env.into_iter().chain(files::unc::utility_process_env()).collect(), extra_args, inbox }, &init)?
+            let nls = crate::nls::extension_host_env(exthost::language_packs::nls());
+            let extra_env = std::iter::once(nls).chain(host_debug.env).chain(files::unc::utility_process_env()).collect();
+            ExtensionHost::start(HostOptions { runtime, entry: &entry, extra_env, extra_args, inbox }, &init)?
         }
         #[cfg(test)]
         HostProcess::Silent(opened) => {
             let (host, peer) = ExtensionHost::silent(inbox);
-            opened.send((init.clone(), peer))?;
+            opened.send((serde_json::to_value(&init)?, peer))?;
             host
         }
     };
@@ -247,15 +250,15 @@ fn run_extension_host(
             MainThreadSecretState::in_memory()
         }),
     });
+    let workbench_requests = main_thread.events.clone();
     session.forward(main_thread_commands::path, move |request| {
-        let _ = workbench_requests.unbounded_send(request);
+        let _ = workbench_requests.unbounded_send(HostEvent::Request(request));
     }, workbench_replies);
     session.main_thread = Some(Box::new(main_thread));
     session.notify("ExtHostStatusBar", "$acceptStaticEntries", vec![json!(main_thread_status_bar::static_entry_dtos(&extensions))]);
     perf::mark("code/willStartExtensionHost");
     session.start(&extensions, workspace.as_ref().map(|workspace| workspace_data(&init, workspace)))?;
     perf::mark("code/didStartExtensionHost");
-    // A copy of every manifest (3 MB for the built-ins); the loop below runs for the window's life.
     drop(init);
     // No timeout: a host paused in a debugger answers once it runs on.
     let reply = session.request("ExtHostExtensionService", "$test_latency", vec![Arg::Json(json!(7))], None)?;
@@ -299,15 +302,23 @@ const EXITED_LINE: &str = "extension host exited";
 const FAILED_PREFIX: &str = "extension host failed: ";
 const TESTS_EXIT_PREFIX: &str = "extension tests exit ";
 
-/// workspaceWatcher.ts `watchWorkspace`: each folder with its `files.watcherExclude` patterns set to true. The watch
-/// goes through `IFileService.watch`, which routes by scheme (fileService.ts `withProvider`), so a folder of another
-/// scheme is never watched on the disk.
+/// workspaceWatcher.ts `watchWorkspace`: each folder and its `files.watcherInclude` paths, with its
+/// `files.watcherExclude` patterns set to true. The watch goes through `IFileService.watch`, which routes by scheme
+/// (fileService.ts `withProvider`), so a folder of another scheme is never watched on the disk.
 pub(crate) fn workspace_watches(folders: &[WorkspaceFolder], settings: &Settings) -> Vec<(PathBuf, Vec<String>)> {
     let mut watched = Vec::new();
     for folder in folders.iter().filter_map(WorkspaceFolder::local_path) {
         let excludes = settings.get_value(Some("files.watcherExclude"), &Overrides { resource: Some(folder), ..Overrides::default() });
         let excludes: Vec<String> = excludes.as_ref().and_then(|excludes| excludes.as_object()).into_iter().flatten().filter(|(_, on)| **on == true).map(|(pattern, _)| pattern.clone()).collect();
-        watched.push((folder.to_path_buf(), excludes));
+        let includes = settings.get_value(Some("files.watcherInclude"), &Overrides { resource: Some(folder), ..Overrides::default() });
+        let includes = includes.as_ref().and_then(|includes| includes.as_array()).into_iter().flatten().filter_map(|include| include.as_str()).filter(|include| !include.is_empty());
+        let included = includes.filter(|include| !Path::new(include).has_root() || is_equal_or_parent_path(Path::new(include), folder)).map(|include| normalize_path(&folder.join(include)));
+        for path in std::iter::once(folder.to_path_buf()).chain(included) {
+            let request = (path, excludes.clone());
+            if !watched.contains(&request) {
+                watched.push(request);
+            }
+        }
     }
     watched
 }

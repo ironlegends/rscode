@@ -117,7 +117,7 @@ impl Workbench {
             .font_weight(FontWeight::SEMIBOLD)
             .children(COLUMNS.iter().zip(&columns).map(|((title, ..), width)| div().w(px(*width)).flex_none().pl(px(10.)).truncate().child(title())));
         // listView.ts renders only the rows in view; the rows out of it are one space of their height on each side.
-        let view = self.list_view_range("problems-tree", window);
+        let view = self.list_view_range("problems-tree", f32::from(window.viewport_size().height));
         let first = ((view.start / ROW_HEIGHT).floor().max(0.) as usize).min(items.len());
         let end = ((view.end / ROW_HEIGHT).ceil().max(0.) as usize).clamp(first, items.len());
         let space = |rows: usize| div().h(px(ROW_HEIGHT * rows as f32)).flex_none().into_any_element();
@@ -171,6 +171,7 @@ impl Workbench {
         let target = json!({ "resource": crate::debug::uri_from_string(&marker.resource), "startLineNumber": marker.start_line, "startColumn": marker.start_column });
         div()
             .id(("problems-table-row", index))
+            .debug_selector(|| format!("problems-table-row-{index}"))
             .h(px(ROW_HEIGHT))
             .flex_none()
             .flex()
@@ -185,6 +186,12 @@ impl Workbench {
             .child(cell(columns[2]).child(highlighted(&marker.message, &item.message, highlight)))
             .child(cell(columns[3]).child(highlighted(&item.file, &item.file_matches, highlight).flex_none()).child(div().ml(px(6.)).opacity(0.7).min_w_0().truncate().child(crate::nls::localize_args("vs/workbench/contrib/markers/browser/messages#markers.panel.at.ln.col.number", "[Ln {0}, Col {1}]", &[&marker.start_line.to_string(), &marker.start_column.to_string()]))))
             .child(cell(columns[4]).child(highlighted(marker.source.as_deref().unwrap_or_default(), &item.source, highlight)))
+            .on_mouse_down(MouseButton::Right, {
+                let marker = marker.clone();
+                cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                    workbench.show_problems_marker_context_menu(&marker, event.position, window, cx);
+                })
+            })
             .on_click(cx.listener(move |workbench, _, window, cx| workbench.open_marker_related(&target, window, cx)))
             .into_any_element()
     }

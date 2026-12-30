@@ -49,6 +49,9 @@ pub(super) struct MenuLevel {
     pub(super) parent: Option<usize>,
 }
 
+/// An `Action`'s `run`: what a menu item does in place of running its command.
+pub(super) type ItemRun = std::rc::Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
+
 pub struct ContextMenu {
     /// The root menu and its open submenus; keys go to the last.
     pub(super) levels: Vec<MenuLevel>,
@@ -64,6 +67,8 @@ pub struct ContextMenu {
     mouse_up_enabled: bool,
     /// `menuActionOptions.arg` and `getActionsContext`, passed to the command that runs.
     pub(super) args: Vec<Value>,
+    /// The items that run an action of their own instead of their command (an `Action` with a `run`), by item id.
+    pub(super) item_runs: HashMap<String, ItemRun>,
     /// A split button's dropdown: the workspace storage key that remembers the command run from it
     /// (`DropdownWithDefaultActionViewItem`'s `onWillRun`).
     pub(super) primary_action_storage_key: Option<String>,
@@ -74,7 +79,7 @@ pub struct ContextMenu {
     /// entry, the pointer on it focuses that entry, and the entry picked is remembered.
     pub(super) add_tab_button: Option<Bounds<Pixels>>,
     /// `.add-tab-menu-entry-description` after the first entry's label.
-    pub(super) first_description: Option<&'static str>,
+    pub(super) first_description: Option<std::borrow::Cow<'static, str>>,
     /// commentNode.ts `REACTION_PICKER_MENU_CLASS`: a menu of emoji (review.css `.comment-reaction-picker-menu`).
     pub(super) reaction_picker: bool,
     /// A menu of the custom menu bar, whose hiding leaves the bar's focus (menubar.ts `onWillRun`, its blur).
@@ -165,6 +170,7 @@ impl Workbench {
             alt: window.modifiers().alt,
             mouse_up_enabled: false,
             args,
+            item_runs: HashMap::new(),
             primary_action_storage_key: None,
             remember_primary_action: false,
             add_tab_button: None,
@@ -185,16 +191,16 @@ impl Workbench {
     /// editorAddTabControl.ts's dropdown with `recentFirst` and `defaultEntry`: below the button, the first entry
     /// focused while the pointer is on it (`highlightDefault`), `description` after its label.
     #[allow(clippy::too_many_arguments, reason = "the entries, the description, the button, the anchor, the arguments")]
-    pub(super) fn show_add_tab_context_menu(&mut self, actions: Vec<MenuAction>, description: Option<&'static str>, button: Bounds<Pixels>, anchor: Bounds<Pixels>, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_add_tab_context_menu(&mut self, actions: Vec<MenuAction>, description: Option<std::borrow::Cow<'static, str>>, button: Bounds<Pixels>, anchor: Bounds<Pixels>, args: Vec<Value>, window: &mut Window, cx: &mut Context<Self>) {
         self.show_context_menu_actions(actions, &Default::default(), anchor, args, window, cx);
         let Some(menu) = self.context_menu.as_mut() else { return };
         menu.add_tab_button = Some(button);
-        menu.first_description = description;
         let level = &mut menu.levels[0];
         level.focused = Some(0);
-        if let Some(description) = description {
+        if let Some(description) = &description {
             level.width += text_width(description, window);
         }
+        menu.first_description = description;
     }
 
     /// review.css `.comment-reaction-picker-menu`: the emoji neither need a general menu's 160px nor room for checks
@@ -443,6 +449,7 @@ impl Workbench {
             _ => id.clone(),
         };
         let args = menu.args.clone();
+        let item_run = menu.item_runs.get(&id).cloned();
         if let Some(key) = menu.primary_action_storage_key.as_ref().filter(|_| menu.remember_primary_action) {
             self.workspace_storage.lock().unwrap().set(key, id.clone());
         }
@@ -455,10 +462,18 @@ impl Workbench {
         self.hide_context_menu(window, cx);
         self.extensions_viewlet.menu_store = menu_store;
         self.appearance_editor.menu_terminal = menu_terminal;
-        let outcome = self.execute_command(&id, args, window, cx);
+        let outcome = match item_run {
+            Some(run) => {
+                run(self, window, cx);
+                None
+            }
+            None => Some(self.execute_command(&id, args, window, cx)),
+        };
         self.extensions_viewlet.menu_store = None;
         self.appearance_editor.menu_terminal = None;
-        super::keyboard::report_failure(outcome, cx);
+        if let Some(outcome) = outcome {
+            super::keyboard::report_failure(outcome, cx);
+        }
     }
 
     /// The menu over a block that takes every mouse down outside it and hides the menu (`blockMouse`).
@@ -627,7 +642,7 @@ impl Workbench {
                     .when(menu.mnemonics, |label| label.child(super::menubar::underlined_mnemonic(title))),
             )
             // editorAddTabControl.css: `flex: 0 0 auto` at 0.7 opacity, right after the label's padding.
-            .children(menu.first_description.filter(|_| level == 0 && index == 0).map(|description| div().flex_none().opacity(0.7).child(description)))
+            .children(menu.first_description.clone().filter(|_| level == 0 && index == 0).map(|description| div().flex_none().opacity(0.7).child(description)))
             .child(trailing)
             .on_mouse_move(cx.listener(move |workbench, _, window, cx| {
                 if workbench.context_menu.as_ref().is_some_and(|menu| menu.levels.get(level).is_some_and(|open| open.focused != Some(index)) || menu.keyboard_navigation) {

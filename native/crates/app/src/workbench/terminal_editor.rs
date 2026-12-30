@@ -124,8 +124,14 @@ impl Workbench {
 
     /// `createTerminal({ location: { viewColumn } })`: the instance joins no group and opens as an editor.
     pub(super) fn create_terminal_editor(&mut self, profile: Option<Profile>, target: EditorTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_terminal_editor_in(profile, None, target, window, cx);
+    }
+
+    /// `create_terminal_editor` started in `cwd`, or in the initial cwd without one.
+    pub(super) fn create_terminal_editor_in(&mut self, profile: Option<Profile>, cwd: Option<PathBuf>, target: EditorTarget, window: &mut Window, cx: &mut Context<Self>) {
         let profile = profile.unwrap_or_else(|| self.default_terminal_profile());
-        let launch = self.shell_launch_config(&profile, self.terminal_initial_cwd());
+        let cwd = cwd.unwrap_or_else(|| self.terminal_initial_cwd());
+        let launch = self.shell_launch_config(&profile, cwd);
         let id = self.add_terminal_at(launch, TerminalLocation::Editor, window, cx);
         self.open_terminal_editor(id, target, window, cx);
     }
@@ -189,13 +195,7 @@ impl Workbench {
 
         // terminalService.ts `activeInstance`: a focused terminal takes precedence. Remember it before
         // editors_changed selects the newly active tab. All terminals share one GPUI focus handle.
-        // The extension host handles requests in the main window even while an auxiliary editor has focus.
-        let focused = self.terminal_view.active_instance_id().filter(|_| {
-            preserve_focus && match self.group_window(self.editors.id) {
-                Some(active) if active != window.window_handle() => active.update(cx, |_, active, _| self.terminal_view.focus.is_focused(active)).unwrap_or(false),
-                _ => self.terminal_view.focus.is_focused(window),
-            }
-        });
+        let focused = self.terminal_view.active_instance_id().filter(|_| preserve_focus && self.terminal_has_focus(window, cx));
         if preserve_focus {
             self.with_group(group, |workbench| workbench.editors.activate(index));
         } else {
@@ -251,7 +251,7 @@ impl Workbench {
     pub(super) fn sync_terminal_editors(&mut self, terminal: Option<u32>, cx: &mut Context<Self>) {
         match terminal.or_else(|| self.active_terminal_editor()) {
             Some(id) => self.terminal_view.set_active(id),
-            None => self.terminal_view.active_editor = None,
+            None => self.terminal_view.clear_active_editor(),
         }
         let open: Vec<u32> = self.editors.all_tabs().filter_map(terminal_editor_id).collect();
         self.terminal_view.last_active_editor = self.terminal_view.last_active_editor.filter(|id| open.contains(id));
@@ -272,7 +272,7 @@ impl Workbench {
 
     /// `TerminalEditorInput.getName`: the instance's title.
     pub(super) fn terminal_editor_name(&self, path: &Path) -> String {
-        instance_id(path).and_then(|id| self.terminal_view.instance(id)).map(|instance| instance.title()).unwrap_or_default()
+        instance_id(path).and_then(|id| self.terminal_view.instance(id)).map(|instance| self.terminal_title(instance)).unwrap_or_default()
     }
 
     /// `TerminalEditorInput.getIcon`: the instance's icon.
@@ -286,7 +286,7 @@ impl Workbench {
         self.active_terminal_editor()?;
         let foreground = self.color("icon.foreground");
         let new = self.search_action("add", "workbench.action.createTerminalEditorSameGroup", true, cx);
-        let chevron = self.terminal_profile_chevron(foreground, vec![json!({ "location": { "viewColumn": -1 } })], cx);
+        let chevron = self.terminal_profile_chevron(foreground, true, cx);
         // dropdownWithPrimaryActionViewItem.ts: Right and Left move between the primary action and its dropdown.
         let (new, chevron) = (self.title_action(bar, "terminal-new", new, cx), self.title_action(bar, "terminal-profile", chevron, cx));
         // The fixed width of terminal_view.rs's panel title pair: taffy sizes a row with a negative-margin child to 0.
@@ -418,11 +418,16 @@ impl Workbench {
         let terminal = stored["state"].as_array()?.iter().find(|terminal| terminal["id"] == *id)?;
         let (launch, details, replay) = (&terminal["shellLaunchConfig"], &terminal["processDetails"], &terminal["replayEvent"]["events"][0]);
         let cwd = PathBuf::from(details["cwd"].as_str()?);
+        let mut args: Vec<String> = launch["args"].as_array().into_iter().flatten().filter_map(|arg| arg.as_str().map(str::to_owned)).collect();
+        // Builds from before rscode#1652 saved the injected arguments.
+        if args.iter().any(|arg| arg.contains(crate::terminal::injection::SCRIPTS_DIR)) {
+            args.clear();
+        }
         // A name only for a title the API gave, a freshly resolved environment.
         let launch = ShellLaunchConfig {
             name: (details["titleSource"] == TITLE_SOURCE_API).then(|| details["title"].as_str().map(str::to_owned)).flatten(),
             executable: PathBuf::from(launch["executable"].as_str()?),
-            args: launch["args"].as_array().into_iter().flatten().filter_map(|arg| arg.as_str().map(str::to_owned)).collect(),
+            args,
             env: self.terminal_environment(&Default::default()),
             cwd,
             icon: details["icon"]["id"].as_str().map(str::to_owned),

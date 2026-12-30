@@ -137,6 +137,32 @@ fn keybindings_are_not_dispatched_while_an_ime_composition_is_in_progress(cx: &m
     assert_eq!(press(&workbench, "cmd-k", cx, &calls).0, ["myCommand"]);
 }
 
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn keybindings_wait_while_the_terminal_composes(cx: &mut TestAppContext) {
+    let (workbench, cx, calls) = workbench_with(vec![kb_item("cmd+k", "myCommand", None)], cx);
+    cx.update(|window, _| window.activate_window());
+    let id = workbench.update_in(cx, |workbench, window, cx| {
+        let launch = crate::terminal::ShellLaunchConfig { extension_pty: true, cwd: std::env::temp_dir(), ..Default::default() };
+        let id = workbench.add_terminal(launch, None, window, cx);
+        workbench.show_terminal_tab(window, cx);
+        id
+    });
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, _| workbench.terminal_view.instance_mut(id).unwrap().preedit = Some("한".into()));
+    assert_eq!(press(&workbench, "cmd-k", cx, &calls), (vec![], None, None));
+    workbench.update(cx, |workbench, _| workbench.terminal_view.instance_mut(id).unwrap().preedit = None);
+    assert_eq!(press(&workbench, "cmd-k", cx, &calls).0, ["myCommand"]);
+    // A preedit left on a terminal the focus moved away from holds nothing. Dispatch before a repaint could drop it.
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.terminal_view.instance_mut(id).unwrap().preedit = Some("한".into());
+        window.focus(&workbench.editor_focus, cx);
+        workbench.dispatch_key(&crate::parse_keystroke("cmd-k").unwrap(), true, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(calls.borrow_mut().drain(..).map(|(id, _)| id).collect::<Vec<_>>(), ["myCommand"]);
+}
+
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn linux_terminal_dispatches_russian_layout_text_once(cx: &mut TestAppContext) {
@@ -354,16 +380,19 @@ fn a_modifier_pressed_together_with_another_key_is_not_a_press(cx: &mut TestAppC
 /// modifiers go up.
 #[gpui::test]
 fn a_single_modifier_chord_lets_the_modifier_release_through(cx: &mut TestAppContext) {
-    let (workbench, cx, calls) = workbench_with(vec![kb_item("meta meta", "metaCommand", None)], cx);
+    // The terminal's link modifier: Cmd on macOS, Ctrl elsewhere.
+    let key = if crate::keybindings::OS == crate::keybindings::Os::Macintosh { "meta meta" } else { "ctrl ctrl" };
+    let held = crate::keybindings::ctrl_cmd_key();
+    let (workbench, cx, calls) = workbench_with(vec![kb_item(key, "linkModifierCommand", None)], cx);
     focus_an_element(&workbench, cx);
     let link_modifier = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.terminal_view.link_modifier);
-    assert_eq!(tap(meta(), cx, &calls), Vec::<String>::new());
+    assert_eq!(tap(held, cx, &calls), Vec::<String>::new());
     assert!(!link_modifier(cx));
-    cx.simulate_modifiers_change(meta());
+    cx.simulate_modifiers_change(held);
     assert!(link_modifier(cx), "the terminal's link modifier is down");
     cx.simulate_modifiers_change(gpui::Modifiers::none());
     cx.run_until_parked();
-    assert_eq!(calls.borrow_mut().drain(..).map(|(id, _)| id).collect::<Vec<_>>(), ["metaCommand"]);
+    assert_eq!(calls.borrow_mut().drain(..).map(|(id, _)| id).collect::<Vec<_>>(), ["linkModifierCommand"]);
     assert!(!link_modifier(cx), "the terminal saw the modifier go up");
 }
 

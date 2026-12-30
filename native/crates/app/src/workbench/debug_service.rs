@@ -244,6 +244,28 @@ pub(super) fn on_workbench<R>(this: &WeakEntity<Workbench>, cx: &mut AsyncWindow
 }
 
 impl Workbench {
+    /// debugService.ts `showError`: an error dialog with the error's action, then Open 'launch.json' and Cancel; the
+    /// picked button's command runs. The start does not wait for it, so the members of a compound after this one start
+    /// meanwhile, as upstream starts them together.
+    fn show_debug_error(&mut self, message: String, action: (String, &'static str, Vec<Value>), window: &mut Window, cx: &mut Context<Self>) {
+        let (label, command, args) = action;
+        let configure = crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugCommands#openLaunchJson", "Open '{0}'", &["launch.json"]);
+        let cancel = crate::nls::localize_key(Some("vs/platform/dialogs/common/dialogs#cancelButton"), "Cancel");
+        let answer = crate::dialog::show_message_box(window, crate::dialog::InTests::Refuse, gpui::PromptLevel::Critical, &message, None, &[&label, &configure, &cancel], None, cx);
+        cx.spawn_in(window, async move |workbench, cx| {
+            let Ok((picked, _)) = answer.await else { return };
+            let run = match picked {
+                0 => Some((command, args)),
+                1 => Some(("workbench.action.debug.configure", Vec::new())),
+                _ => None,
+            };
+            if let Some((command, args)) = run {
+                let _ = workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, args, window, cx)));
+            }
+        })
+        .detach();
+    }
+
     /// MainThreadDebugService's methods.
     pub(crate) fn handle_debug_request(&mut self, request: ForwardedRequest, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         let args = request.args;
@@ -457,9 +479,11 @@ impl Workbench {
     /// The launch.json of a workspace folder (`Launch.getConfig`: the folder's value of the `launch` setting).
     pub(crate) fn folder_launch(&self, folder: &std::path::Path) -> Launch {
         let settings = self.settings.lock().unwrap();
-        let overrides = config::configuration::Overrides { resource: Some(folder), override_identifier: None };
-        let inspected = settings.configuration.inspect("launch", &overrides);
-        Launch::from_section(inspected.workspace_folder.value.or(inspected.workspace.value).as_ref())
+        Launch::from_section(settings.configuration.folder_or_workspace_value("launch", folder))
+    }
+
+    pub(super) fn has_launch_configuration(&self) -> bool {
+        self.workspace().is_some_and(|workspace| Launch::has_configuration(workspace, &self.settings.lock().unwrap().configuration))
     }
 
     pub(crate) fn workspace_folders(&self) -> Vec<PathBuf> {
@@ -1430,6 +1454,7 @@ impl Workbench {
         self.update_breakpoints_hint(cx);
         self.remove_run_to_cursor_breakpoint(cx);
         let post_debug_task = session.configuration["postDebugTask"].clone();
+        let folder = session.folder_uri.as_ref().and_then(crate::debug::configuration_folder);
         let (waiters, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.debug.end_waiters).into_iter().partition(|(id, _)| id == session_id);
         self.debug.end_waiters = others;
         let tell_waiters = |waiters: Vec<(String, oneshot::Sender<()>)>| waiters.into_iter().for_each(|(_, waiter)| {
@@ -1439,7 +1464,7 @@ impl Workbench {
             true => tell_waiters(waiters),
             false => cx
                 .spawn_in(window, async move |this, cx| {
-                    if let Err(message) = run_task(&this, cx, &post_debug_task).await {
+                    if let Err(message) = run_task(&this, cx, folder.as_deref(), &post_debug_task).await {
                         let _ = on_workbench(&this, cx, |workbench, _, _| workbench.notify_error(message));
                     }
                     tell_waiters(waiters);
@@ -1652,7 +1677,7 @@ async fn start_compound(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     let Some(names) = compound["configurations"].as_array() else {
         return Err(crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugService#compoundMustHaveConfigurations"), "Compound must have \"configurations\" attribute set in order to start multiple configurations.").into_owned());
     };
-    if !run_task_and_check_errors(this, cx, &compound["preLaunchTask"]).await? {
+    if !run_task_and_check_errors(this, cx, folder.as_deref(), &compound["preLaunchTask"]).await? {
         return Ok(false);
     }
     let mut all = true;
@@ -1927,23 +1952,25 @@ async fn finish_session(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContex
     let debug_type = config["type"].as_str().unwrap_or_default().to_owned();
     let registered = on_workbench(this, cx, |workbench, _, _| workbench.debug.adapter_types.contains(&debug_type))?;
     let Some(mut config) = substitute_variables(this, cx, &folder_uri, config, &inputs).await? else { return Ok(false) };
-    if !run_debug_tasks(this, cx, tasks, &config).await? {
+    if !run_debug_tasks(this, cx, tasks, folder.as_deref(), &config).await? {
         return Ok(false);
     }
     let Some(resolved) = resolve_with_substituted_variables(this, cx, &folder_uri, config).await? else { return Ok(false) };
     config = resolved;
     let request = config["request"].as_str();
-    if request != Some("launch") && request != Some("attach") {
-        return Err(match request {
-            Some(request) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugRequestNotSupported", "Attribute '{0}' has an unsupported value '{1}' in the chosen debug configuration.", &["request", request]),
-            None => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugRequesMissing", "Attribute '{0}' is missing from the chosen debug configuration.", &["request"]),
-        });
-    }
-    if !registered {
-        return Err(match config["type"].as_str() {
-            Some(debug_type) if !debug_type.is_empty() => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugTypeNotSupported", "Configured debug type '{0}' is not supported.", &[debug_type]),
+    let supported_request = request == Some("launch") || request == Some("attach");
+    if !supported_request || !registered {
+        let message = match (request, config["type"].as_str()) {
+            (Some(request), _) if !supported_request => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugRequestNotSupported", "Attribute '{0}' has an unsupported value '{1}' in the chosen debug configuration.", &["request", request]),
+            (None, _) => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugRequesMissing", "Attribute '{0}' is missing from the chosen debug configuration.", &["request"]),
+            (_, Some(debug_type)) if !debug_type.is_empty() => crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#debugTypeNotSupported", "Configured debug type '{0}' is not supported.", &[debug_type]),
             _ => crate::nls::localize_key(Some("vs/workbench/contrib/debug/browser/debugService#debugTypeMissing"), "Missing property 'type' for the chosen launch configuration.").into_owned(),
-        });
+        };
+        // debugService.ts `createSession`: the error offers the extensions that contribute the type (rscode#538).
+        let debug_type = config["type"].as_str().unwrap_or_default().to_owned();
+        let install = crate::nls::localize_args("vs/workbench/contrib/debug/browser/debugService#installAdditionalDebuggers", "Install {0} Extension", &[&debug_type]);
+        on_workbench(this, cx, |workbench, window, cx| workbench.show_debug_error(message, (install, "debug.installAdditionalDebuggers", vec![json!(debug_type)]), window, cx))?;
+        return Ok(false);
     }
     let session_id = on_workbench(this, cx, |workbench, _, cx| {
         let id = crate::debug::generate_uuid();
@@ -2013,10 +2040,11 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
         }
     })?;
     let tasks = if restart_data.is_some() { DebugTasks::None } else { DebugTasks::Restart };
+    let task_folder = on_workbench(this, cx, |workbench, _, _| workbench.debug.session(session_id)?.folder_uri.as_ref().and_then(crate::debug::configuration_folder))?;
     // An extension host session reloads its development window instead.
     let extension_host = on_workbench(this, cx, |workbench, _, _| Some((workbench.extension_host_debug_session(session_id)?.id.clone(), workbench.debug.session(session_id)?.configuration.clone())))?;
     if let Some((extension_session_id, configuration)) = extension_host {
-        if run_debug_tasks(this, cx, tasks, &configuration).await? {
+        if run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration).await? {
             on_workbench(this, cx, |_, _, cx| super::host::run_in_extension_development_host(&extension_session_id, "workbench.action.reloadWindow", cx))?;
         }
         return Ok(());
@@ -2066,7 +2094,7 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     })?;
     let Some(configuration) = configuration else { return Ok(()) };
     if supports_restart {
-        if run_debug_tasks(this, cx, tasks, &configuration).await? {
+        if run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration).await? {
             let reply = on_workbench(this, cx, |workbench, _, _| workbench.restart_request(session_id))?;
             answer(reply).await?;
         }
@@ -2080,7 +2108,7 @@ async fn restart_flow(this: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext,
     })?;
     let _ = stop.await;
     cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-    if !run_debug_tasks(this, cx, tasks, &configuration).await? || resolved.is_none() {
+    if !run_debug_tasks(this, cx, tasks, task_folder.as_deref(), &configuration).await? || resolved.is_none() {
         return Ok(());
     }
     on_workbench(this, cx, |workbench, window, cx| workbench.relaunch_session(session_id, window, cx))?;
@@ -2216,6 +2244,41 @@ mod tests {
             }
         }
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.search.value.clone()), "@category:debuggers 'Plain Text'");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// debugService.ts `createSession` and `showError` (rscode#538): a configuration whose type no extension contributes
+    /// shows an error dialog that offers the extensions for the type, then Open 'launch.json'.
+    #[gpui::test]
+    fn an_unsupported_debug_type_offers_to_install_its_extension(cx: &mut gpui::TestAppContext) {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (sender, host) = std::sync::mpsc::channel();
+        // A native message box does not enter the workbench dialog queue.
+        let dir = std::env::temp_dir().join(format!("rscode-{}-{}", crate::test_name(), std::process::id()));
+        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+        settings.lock().unwrap().update_value("window.dialogStyle", Some(&json!("custom")), config::service::Target::User, None, &[]).unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let config = json!({ "type": "mono", "request": "attach", "name": "Attach" });
+            drop(workbench.start_debugging(None, config, json!({}), DebugTasks::PreLaunch, window, cx));
+        });
+        for _ in 0..5 {
+            cx.run_until_parked();
+            for message in host.try_iter() {
+                if let Some(reply) = message.reply {
+                    let _ = reply.send(Ok(Value::Null));
+                }
+            }
+        }
+        let shown = workbench.read_with(cx, |workbench, _| workbench.dialogs.iter().map(|shown| (shown.dialog.icon, shown.dialog.message.clone(), shown.dialog.buttons.iter().map(|button| button.label.clone()).collect::<Vec<_>>())).collect::<Vec<_>>());
+        let buttons = ["Install mono Extension".to_owned(), "Open 'launch.json'".to_owned(), "Cancel".to_owned()];
+        assert_eq!(shown, [("error", "Configured debug type 'mono' is not supported.".to_owned(), buttons.to_vec())]);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.is_empty()), "the dialog stands in for the notification");
+        workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(0, cx));
+        cx.run_until_parked();
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.extensions_viewlet.search.value.clone()), "@category:debuggers mono");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

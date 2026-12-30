@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::configuration::{Configuration, Overrides};
 use crate::indentation::{creation_options, model_indentation};
 use crate::json::{self, ParseOptions, Segment};
-use crate::json_edit::{FormattingOptions, set_property};
+use crate::json_edit::{FormattingOptions, try_set_property};
 use crate::policy::{PolicyValues, policy_model};
 use crate::model::{Change, ConfigurationModel, ParseFilter, compare, is_override_key, key_from_override_identifiers, merge_changes, parse_content, parse_raw, to_values_tree};
 use crate::registry::{APPLICATION_SCOPES, FOLDER_SCOPES, PROFILE_SCOPES, Registry, Scope, WORKSPACE_SCOPES};
@@ -176,7 +176,7 @@ impl Settings {
         let file = self.workspace_file().ok_or("Unable to write into workspace configuration file.")?.to_path_buf();
         let content = std::fs::read_to_string(&file).map_err(|error| error.to_string())?;
         let options = formatting_options(&content, &self.configuration, &file);
-        let edits = set_property(&content, &[Segment::Key("folders".into())], Some(&Value::Array(folders.to_vec())), &options);
+        let edits = try_set_property(&content, &[Segment::Key("folders".into())], Some(&Value::Array(folders.to_vec())), &options)?;
         std::fs::write(&file, crate::json_edit::apply_edits(&content, &edits)).map_err(|error| error.to_string())?;
         Ok(self.set_workspace_folders(Workspace::from_file(file).folders))
     }
@@ -401,7 +401,10 @@ impl Settings {
             let parsed = json::parse(&content, &mut Vec::new(), ParseOptions { allow_trailing_comma: true, allow_empty_content: true, ..ParseOptions::default() });
             if parsed.is_some_and(|workspace| workspace.get("settings").is_none()) {
                 let options = formatting_options(&content, &self.configuration, &path);
-                let edits = set_property(&content, &[Segment::Key("settings".into())], Some(&Value::Object(Map::new())), &options);
+                let edits = match try_set_property(&content, &[Segment::Key("settings".into())], Some(&Value::Object(Map::new())), &options) {
+                    Ok(edits) => edits,
+                    Err(error) => return Some(Err(error)),
+                };
                 if let Err(error) = write_file(&path, &crate::json_edit::apply_edits(&content, &edits)) {
                     return Some(Err(format!("Unable to create '{}' ({error}).", path.display())));
                 }
@@ -693,6 +696,8 @@ impl Settings {
     fn write(&self, path: &Path, operation: &Operation, value: Option<&Value>, editable: Editable) -> Result<(), String> {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
+            // A file that exists but cannot be read (not UTF-8, no permission) is an error, never replaced by `{}`.
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(self.fs_error(editable, &error)),
             Err(_) => {
                 let initial = if operation.standalone == Some("tasks") { TASKS_DEFAULT } else { "{}" };
                 self.write_settings_file(path, initial).map_err(|error| self.fs_error(editable, &error))?;
@@ -708,7 +713,7 @@ impl Settings {
         let options = formatting_options(&content, &self.configuration, path);
         let new_content = match whole_file {
             true => stringify(value.unwrap_or(&Value::Null), &options),
-            false => match set_property(&content, &operation.json_path, value, &options).first() {
+            false => match try_set_property(&content, &operation.json_path, value, &options)?.first() {
                 Some(edit) => format!("{}{}{}", &content[..edit.offset], edit.content, &content[edit.offset + edit.length..]),
                 None => return Ok(()),
             },
@@ -952,13 +957,16 @@ mod tests {
         json::parse(&std::fs::read_to_string(path).unwrap(), &mut Vec::new(), ParseOptions::default()).unwrap()
     }
 
+    /// A settings.json that exists but is not UTF-8 fails the write and keeps its bytes, never replaced by `{}`.
     #[test]
-    fn context_keys_follow_a_write() {
-        let mut fixture = Fixture::new("context-keys", false);
-        let key = "config.configurationEditing.service.testSetting";
-        assert_eq!(fixture.settings.configuration.context_keys()[key], json!("isSet"));
-        fixture.write("configurationEditing.service.testSetting", Some(json!("written")), Target::User).unwrap();
-        assert_eq!(fixture.settings.configuration.context_keys()[key], json!("written"));
+    fn write_keeps_an_unreadable_settings_file() {
+        let mut fixture = Fixture::new("unreadable-settings", false);
+        let path = fixture.user("settings.json");
+        let latin1 = b"{ // caf\xe9\n  \"editor.fontSize\": 20\n}";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, latin1).unwrap();
+        assert!(fixture.write("configurationEditing.service.testSetting", Some(json!("value")), Target::User).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), latin1);
     }
 
     /// rscode#498: the workbench asks for the keys several times a frame, so the map is handed out shared, and a write
@@ -1026,6 +1034,40 @@ mod tests {
         assert_eq!(change.keys.len(), 2);
         assert_eq!(fixture.settings.get_value(Some("configurationEditing.service.policyObjectSetting"), &Overrides::default()), Some(json!({ "b": true })));
         fixture.write("configurationEditing.service.policySetting", Some(json!("value")), Target::UserLocal).unwrap();
+    }
+
+    /// jsonEdit.ts `setProperty` throws for these files, which upstream shows as an error.
+    #[test]
+    fn a_file_without_an_object_for_the_setting_is_an_error_and_stays_as_it_is() {
+        let mut fixture = Fixture::new("not-an-object", false);
+        let settings = fixture.user("settings.json");
+        let cases: [(&str, &[&str], &str); 4] = [
+            ("[]", &[], "Can not add index to parent of type array"),
+            ("null", &[], "Can not add index to parent of type null"),
+            ("// c\n\"text\"", &[], "Can not add index to parent of type string"),
+            (r#"{ "[markdown]": 1 }"#, &["markdown"], "Can not add index to parent of type number"),
+        ];
+        for (content, languages, expected) in cases {
+            write_file(&settings, content);
+            let languages: Vec<String> = languages.iter().map(|language| language.to_string()).collect();
+            for value in [Some(json!("value")), None] {
+                let error = fixture.settings.update_value("configurationEditing.service.languageSetting", value.as_ref(), Target::User, None, &languages).unwrap_err();
+                assert_eq!(error, expected, "{content}");
+            }
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn a_workspace_file_without_an_object_cannot_be_given_settings() {
+        let fixture = Fixture::with_workspace("workspace-not-an-object", |root| {
+            let file = root.join("w.code-workspace");
+            write_file(&file, "[]");
+            Some(Workspace { file: Some(file), folders: Vec::new(), transient: false })
+        });
+        let error = fixture.settings.create_settings_if_not_exists(Target::Workspace, None);
+        assert_eq!(error, Some(Err("Can not add index to parent of type array".into())));
+        assert_eq!(std::fs::read_to_string(fixture.root.join("w.code-workspace")).unwrap(), "[]");
     }
 
     #[test]
