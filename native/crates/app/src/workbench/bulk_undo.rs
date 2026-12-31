@@ -37,7 +37,7 @@ impl Workbench {
             Direction::Redo => service.borrow_mut().redo(&key),
         };
         let notebook = self.active_notebook_tab().filter(|(_, notebook)| notebook == &key)
-            .and_then(|(tab, notebook)| self.host.notebooks.model(&notebook).map(|model| (tab, notebook, model.cells.len())));
+            .and_then(|(tab, notebook)| self.host.notebooks.model(&notebook).map(|model| (tab, notebook, model.cells.len(), Vec::new())));
         self.run_undo_steps_with_focus_repair(service, next, window, cx, notebook);
         Outcome::done()
     }
@@ -48,10 +48,13 @@ impl Workbench {
         self.run_undo_steps_with_focus_repair(service, next, window, cx, None);
     }
 
-    pub(super) fn run_undo_steps_with_focus_repair(&mut self, service: UndoService, mut next: Next<UndoElement>, window: &mut Window, cx: &mut Context<Self>, notebook: Option<(u32, String, usize)>) {
-        let mut repair = notebook.map(|(tab, notebook, len)| move |workbench: &mut Self, cx: &mut Context<Self>| {
+    pub(super) fn run_undo_steps_with_focus_repair(&mut self, service: UndoService, mut next: Next<UndoElement>, window: &mut Window, cx: &mut Context<Self>, notebook: Option<(u32, String, usize, Vec<String>)>) {
+        let mut repair = notebook.map(|(tab, notebook, len, cell_uris)| move |workbench: &mut Self, cx: &mut Context<Self>| {
             if workbench.host.notebooks.model(&notebook).is_some_and(|model| model.cells.len() < len) {
                 workbench.repair_notebook_focus(tab, &notebook, cx);
+            }
+            if !cell_uris.is_empty() {
+                workbench.focus_undone_cells(tab, &notebook, &cell_uris, cx);
             }
         });
         let next = loop {

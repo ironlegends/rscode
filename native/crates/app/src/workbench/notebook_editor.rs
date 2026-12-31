@@ -1798,9 +1798,13 @@ impl Workbench {
             Direction::Undo => service.borrow_mut().undo(&key),
             Direction::Redo => service.borrow_mut().redo(&key),
         };
-        self.run_undo_steps_with_focus_repair(service, next, window, cx, Some((tab, notebook, model.cells.len())));
-        // The same group can remove the cell whose text was undone. Only focus cells that remain.
-        let Some(model) = self.host.notebooks.model(&key) else { return Some(crate::commands::Outcome::done()) };
+        self.run_undo_steps_with_focus_repair(service, next, window, cx, Some((tab, notebook, model.cells.len(), cell_uris)));
+        Some(crate::commands::Outcome::done())
+    }
+
+    /// notebookUndoRedo.ts resolves the edited cells after the whole group, including any file edits.
+    pub(super) fn focus_undone_cells(&mut self, tab: u32, notebook: &str, cell_uris: &[String], cx: &mut Context<Self>) {
+        let Some(model) = self.host.notebooks.model(notebook) else { return };
         let cells: Vec<(usize, u64, bool)> = model
             .cells
             .iter()
@@ -1808,15 +1812,13 @@ impl Workbench {
             .filter(|(_, cell)| self.cell_model(&cell.uri).is_some_and(|editor| cell_uris.contains(&editor.document().uri_string())))
             .map(|(index, cell)| (index, cell.handle, cell.kind == MARKUP))
             .collect();
-        let Some(&(first, _, _)) = cells.first() else { return Some(crate::commands::Outcome::done()) };
+        let Some(&(first, _, _)) = cells.first() else { return };
+        let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab && editor.notebook == notebook) else { return };
         let view = self.notebook_views.views.entry(tab).or_default();
         view.editing.extend(cells.iter().filter(|(_, _, markup)| *markup).map(|(_, handle, _)| *handle));
-        if let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab) {
-            editor.focus = first;
-            editor.selections = vec![(first, first + 1)];
-        }
+        editor.focus = first;
+        editor.selections = vec![(first, first + 1)];
         self.editors_changed(cx);
-        Some(crate::commands::Outcome::done())
     }
 
     /// notebook.contribution.ts `updateCellUndoRedoComparisonKey`: without `notebook.undoRedoPerCell` a cell's text

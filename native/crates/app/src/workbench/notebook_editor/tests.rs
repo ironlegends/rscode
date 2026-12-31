@@ -377,6 +377,40 @@ fn cell_list_undo_does_not_focus_a_cell_removed_by_the_same_group(cx: &mut TestA
     });
 }
 
+#[gpui::test]
+fn cell_list_undo_follows_the_edited_cell_across_a_deferred_removal(cx: &mut TestAppContext) {
+    let cell = |source: &str| json!({ "cellKind": 2, "language": "python", "source": source, "outputs": [], "metadata": {} });
+    let (workbench, cx, _) = workbench_with_cells(json!([cell("a"), cell("c")]), cx);
+    let path = workbench.update(cx, |w, cx| {
+        let before = w.model_creation_options();
+        let change = w.settings.lock().unwrap().update_value("notebook.undoRedoPerCell", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
+        w.configuration_changed(&change, before, cx);
+        let path = w.keybindings.user_file.as_ref().unwrap().with_file_name("created.txt");
+        let model = &w.host.notebooks.models[0];
+        let edit = json!({ "edits": [
+            { "resource": model.uri, "cellEdit": { "editType": 1, "index": 0, "count": 0, "cells": [cell("b")] } },
+            { "newResource": exthost::scan::file_uri(&path) },
+            { "resource": model.cells[0].uri, "textEdit": { "text": "edited" } }
+        ] });
+        cx.spawn(async move |workbench, cx| {
+            crate::workbench::rename::apply_workspace_edit(&workbench, cx, &edit, None).await.unwrap();
+        }).detach();
+        path
+    });
+    focus_cell_list(&workbench, cx);
+    assert!(path.exists());
+    assert_eq!(sources(&workbench, cx), ["b", "edited", "c"]);
+    cx.simulate_keystrokes("down");
+    workbench.read_with(cx, |w, _| assert_eq!(w.active_notebook_editor().unwrap().focus, 1));
+    run(&workbench, "undo", cx);
+    assert!(!path.exists());
+    assert_eq!(sources(&workbench, cx), ["a", "c"]);
+    workbench.read_with(cx, |w, _| {
+        let editor = w.active_notebook_editor().unwrap();
+        assert_eq!((editor.focus, editor.selections.as_slice()), (0, &[(0, 1)][..]));
+    });
+}
+
 /// `StackOperation.label` of the edits a workspace edit applied: `SpliceCellsEdit` names the cells actually removed
 /// (a count past the end is clipped), and an edit that changes nothing pushes no operation.
 #[gpui::test]
