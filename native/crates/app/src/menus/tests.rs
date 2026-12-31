@@ -172,6 +172,20 @@ fn extension_menu_items() {
     assert_eq!(ids(&menu_actions(&items, MenuId::ExplorerContext, &no_context())), ["a.alt"]);
 }
 
+/// `MenuRegistry.addCommand` overwrites: an item and its alt take the last registration of their ids, also one that a
+/// later extension makes.
+#[test]
+fn the_last_registration_of_a_command_fills_the_menus() {
+    let commands = |name: &str| json!([{ "command": "shared.open", "title": format!("Open {name}"), "enablement": name }, { "command": "shared.alt", "title": format!("Alt {name}") }]);
+    let extensions = [
+        extension("a", json!({ "commands": commands("a"), "menus": { "explorer/context": [{ "command": "shared.open", "alt": "shared.alt" }] } })),
+        extension("b", json!({ "commands": commands("b") })),
+    ];
+    let context = HashMap::from([("b".to_string(), json!(true))]);
+    let open = MenuAction::Command { id: "shared.open".into(), title: "Open b".into(), enabled: true, checked: false, alt: Some(("shared.alt".into(), "Alt b".into())) };
+    assert_eq!(menu_actions(&extension_menus(&extensions), MenuId::ExplorerContext, &context), [open]);
+}
+
 /// menusExtensionPoint.ts `apiMenus`: the keys of the menus a view of the port shows.
 #[test]
 fn api_menu_keys_reach_their_menus() {
@@ -467,6 +481,17 @@ fn shared_menu_titles_follow_their_own_keys_without_changing_actions() {
     assert!(matches!(command(MenuId::ExplorerContext, "moveFileToTrash"), MenuAction::Command { alt: Some((id, title)), .. } if id == "deleteFile" && title == "Usuń trwale"));
     assert!(matches!(command(MenuId::MenubarFileMenu, "workbench.action.files.save"), MenuAction::Command { title, enabled: false, .. } if title == "&&Zapisz" && mnemonic_menu_label(&title) == "Zapisz"));
     assert!(actions(MenuId::EditorContext).iter().any(|action| matches!(action, MenuAction::Submenu { title, actions, .. } if title == "Podejrzyj" && actions.iter().any(|item| matches!(item, MenuAction::Command { id, title, enabled: false, .. } if id == "editor.action.peekDefinition" && title == "Podejrzyj definicję")))));
+}
+
+/// markers.contribution.ts `ProblemsPanelContext`: not in the reference dump's `nlsKeys` either.
+#[test]
+fn problems_context_menu_titles_follow_their_own_keys() {
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/contrib/markers/browser/markers.contribution": { "copyMarker": "Kopieren", "copyMessage": "Meldung kopieren" },
+    }));
+    let registry = workbench_menus();
+    let titles: Vec<_> = registry.iter().filter(|item| item.menu == MenuId::ProblemsPanelContext).map(|item| item.title.as_str()).collect();
+    assert_eq!(titles, ["Kopieren", "Meldung kopieren", "Meldung kopieren"]);
 }
 
 /// namedLayouts.contribution.ts `NamedLayoutsMenu` and commentsEditorContribution.ts `CommentGlyphContext`: neither

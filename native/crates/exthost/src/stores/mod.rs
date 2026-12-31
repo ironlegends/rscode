@@ -5,12 +5,14 @@
 //! `Client`. The shared model is upstream's `IGalleryExtension` with the store it came from.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::bail;
 use serde_json::{Map, Value};
 
 use crate::scan::ScannedExtension;
-use vscode::Gallery;
+use vscode::{Gallery, InstallError};
 
 pub(crate) mod static_registry;
 pub use static_registry::{PageSnapshot, RegistryPackage};
@@ -513,8 +515,8 @@ impl Stores {
     pub fn install_store(&self, id: &str, installed: Option<&ScannedExtension>, requested: Option<&str>) -> anyhow::Result<Option<String>> {
         match installed.map(|extension| self.installed_store(extension)) {
             Some(InstalledStore::Enabled(store)) => Ok(Some(store.id.clone())),
-            Some(InstalledStore::Disabled(store)) => bail!("The extension '{id}' cannot be installed because its store '{}' is disabled.", store.name),
-            Some(InstalledStore::Removed(store)) => bail!("The extension '{id}' cannot be installed because its store '{store}' was removed."),
+            Some(InstalledStore::Disabled(store)) => bail!(InstallError::StoreDisabled(id.into(), store.name.clone())),
+            Some(InstalledStore::Removed(store)) => bail!(InstallError::StoreRemoved(id.into(), store)),
             Some(InstalledStore::None) | None => Ok(requested.map(str::to_owned)),
         }
     }
@@ -523,8 +525,8 @@ impl Stores {
     fn enabled_store(&self, extension: &str, id: &str) -> anyhow::Result<&Store> {
         match self.get(id) {
             Some(store) if store.enabled => Ok(store),
-            Some(store) => bail!("The extension '{extension}' cannot be installed because its store '{}' is disabled.", store.name),
-            None => bail!("The extension '{extension}' cannot be installed because its store '{id}' was removed."),
+            Some(store) => bail!(InstallError::StoreDisabled(extension.into(), store.name.clone())),
+            None => bail!(InstallError::StoreRemoved(extension.into(), id.into())),
         }
     }
 
@@ -535,7 +537,7 @@ impl Stores {
             None => self.enabled().collect(),
         };
         if stores.is_empty() {
-            bail!("The extension '{extension}' cannot be installed because no extension store is enabled. Enable one in Extensions: Manage Stores...");
+            bail!(InstallError::NoStore(extension.into()));
         }
         Ok(stores)
     }
@@ -609,7 +611,7 @@ impl Stores {
                 Err(error) => last_error = Some(error),
             }
         }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("The extension '{id}' cannot be installed because it was not found.")))
+        Err(last_error.unwrap_or_else(|| InstallError::NotFound(id.into(), None).into()))
     }
 
     /// `getAllDepsAndPackExtensions` in `store`, else in the first enabled store: what an install brings along.
@@ -682,16 +684,22 @@ impl Stores {
                         && (!store.enabled
                             || store.publisher_authority() != extension.publisher_authority)) =>
             {
-                bail!("The source of '{}' changed or was disabled.", extension.id)
+                bail!(InstallError::SourceChanged(extension.id.clone()))
             }
             Some(store) => Ok(store.client(&self.product_version, &self.registry_cache)),
-            None => bail!("The store '{}' of '{}' was removed.", extension.store, extension.id),
+            None => bail!(InstallError::StoreRemoved(extension.id.clone(), extension.store.clone())),
         }
     }
 
     /// `ExtensionsDownloader.download` into the store's folder of `folder` with the checks of the extension's store.
     pub fn download(&self, extension: &GalleryExtension, operation: Operation, folder: &Path, verify_signature: bool) -> anyhow::Result<PathBuf> {
         self.client_of(extension)?.download(extension, operation, folder, verify_signature)
+    }
+
+    /// `download` of each extension, `OVERLAP` at once: their files in the same order, or the first error once the
+    /// others ended (`joinAllSettled`). What they downloaded stays in `folder` for the next try.
+    pub fn download_all(&self, extensions: &[GalleryExtension], operation: Operation, folder: &Path, verify_signature: bool) -> anyhow::Result<Vec<PathBuf>> {
+        overlapping(extensions, |extension| self.download(extension, operation, folder, verify_signature)).into_iter().collect()
     }
 
     /// The workbench narrows the list to a single VSIX source before opening the pickers.
@@ -725,6 +733,32 @@ impl Stores {
     pub fn get_changelog(&self, extension: &GalleryExtension) -> anyhow::Result<String> {
         self.client_of(extension)?.changelog(extension)
     }
+}
+
+/// NSURLSession opens 6 connections to an HTTP/1.1 host. A request past them waits with its timeout running.
+const OVERLAP: usize = 6;
+
+/// `ask` for each item, `OVERLAP` at once, the answers in the items' order. A thread ends with its first failure, so a
+/// store that never answers costs one timeout and not one per item.
+fn overlapping<T: Sync, R: Send + Sync>(items: &[T], ask: impl Fn(&T) -> anyhow::Result<R> + Sync) -> Vec<anyhow::Result<R>> {
+    let answers: Vec<OnceLock<anyhow::Result<R>>> = items.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let take = || {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        Some((index, items.get(index)?))
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..OVERLAP.min(items.len()) {
+            scope.spawn(|| {
+                while let Some((index, item)) = take() {
+                    if answers[index].get_or_init(|| ask(item)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    answers.into_iter().map(|answer| answer.into_inner().unwrap_or_else(|| Err(anyhow::anyhow!("Not asked: the requests before it failed.")))).collect()
 }
 
 /// A problem of a list that is not the user's, which no settings.json marker can show.
