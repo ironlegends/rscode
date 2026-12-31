@@ -297,6 +297,39 @@ fn cell_edits_of_a_workspace_edit_are_one_undo_step(cx: &mut TestAppContext) {
     assert_eq!(languages(cx), ["rust"]);
 }
 
+/// BulkEdit.perform creates the file last, so undo from the cell list removes the focused cell after the file.
+#[gpui::test]
+fn cell_list_undo_restores_focus_after_a_grouped_file_edit(cx: &mut TestAppContext) {
+    let (workbench, cx) = notebook_workbench(cx);
+    let path = workbench.update(cx, |workbench, cx| {
+        let path = workbench.keybindings.user_file.as_ref().unwrap().with_file_name("created.txt");
+        let cell = json!({ "cellKind": 2, "language": "python", "source": "y", "outputs": [], "metadata": {} });
+        let edit = json!({ "edits": [
+            { "resource": workbench.host.notebooks.models[0].uri, "cellEdit": { "editType": 1, "index": 1, "count": 0, "cells": [cell] } },
+            { "newResource": exthost::scan::file_uri(&path) }
+        ] });
+        cx.spawn(async move |workbench, cx| {
+            crate::workbench::rename::apply_workspace_edit(&workbench, cx, &edit, None).await.unwrap();
+        }).detach();
+        path
+    });
+    focus_cell_list(&workbench, cx);
+    assert!(path.exists());
+    assert_eq!(sources(&workbench, cx), ["x", "y"]);
+    cx.simulate_keystrokes("down");
+    workbench.update_in(cx, |w, window, _| assert!(w.notebook_views.list_focus.is_focused(window) && w.active_notebook_editor().unwrap().focus == 1));
+
+    run(&workbench, "undo", cx);
+    assert!(!path.exists());
+    assert_eq!(sources(&workbench, cx), ["x"]);
+    workbench.read_with(cx, |w, _| {
+        let editor = w.active_notebook_editor().unwrap();
+        assert_eq!((editor.focus, editor.selections.as_slice()), (0, &[(0, 1)][..]));
+    });
+    cx.simulate_keystrokes("enter");
+    workbench.update_in(cx, |w, window, _| assert!(w.editor_focus.is_focused(window)));
+}
+
 /// bulkCellEdits.ts passes the workspace edit's `undoRedoGroup`: its cell edits and its text edit of a cell, on two
 /// stacks, are one undo step.
 #[gpui::test]

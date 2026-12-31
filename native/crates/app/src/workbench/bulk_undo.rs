@@ -48,7 +48,7 @@ impl Workbench {
         self.run_undo_steps_with_focus_repair(service, next, window, cx, None);
     }
 
-    fn run_undo_steps_with_focus_repair(&mut self, service: UndoService, mut next: Next<UndoElement>, window: &mut Window, cx: &mut Context<Self>, notebook: Option<(u32, String, usize)>) {
+    pub(super) fn run_undo_steps_with_focus_repair(&mut self, service: UndoService, mut next: Next<UndoElement>, window: &mut Window, cx: &mut Context<Self>, notebook: Option<(u32, String, usize)>) {
         let mut repair = notebook.map(|(tab, notebook, len)| move |workbench: &mut Self, cx: &mut Context<Self>| {
             if workbench.host.notebooks.model(&notebook).is_some_and(|model| model.cells.len() < len) {
                 workbench.repair_notebook_focus(tab, &notebook, cx);

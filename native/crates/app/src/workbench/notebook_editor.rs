@@ -1805,11 +1805,11 @@ impl Workbench {
             Direction::Undo => service.borrow_mut().undo(&key),
             Direction::Redo => service.borrow_mut().redo(&key),
         };
-        self.run_undo_steps(service, next, window, cx);
         let Some(&(first, _, _)) = cells.first() else {
-            self.repair_notebook_focus(tab, &notebook, cx);
+            self.run_undo_steps_with_focus_repair(service, next, window, cx, Some((tab, notebook, model.cells.len())));
             return Some(crate::commands::Outcome::done());
         };
+        self.run_undo_steps(service, next, window, cx);
         let view = self.notebook_views.views.entry(tab).or_default();
         view.editing.extend(cells.iter().filter(|(_, _, markup)| *markup).map(|(_, handle, _)| *handle));
         if let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab) {
