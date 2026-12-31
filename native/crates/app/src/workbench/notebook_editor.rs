@@ -1794,6 +1794,13 @@ impl Workbench {
                 _ => Vec::new(),
             }
         };
+        let next = match direction {
+            Direction::Undo => service.borrow_mut().undo(&key),
+            Direction::Redo => service.borrow_mut().redo(&key),
+        };
+        self.run_undo_steps_with_focus_repair(service, next, window, cx, Some((tab, notebook, model.cells.len())));
+        // The same group can remove the cell whose text was undone. Only focus cells that remain.
+        let Some(model) = self.host.notebooks.model(&key) else { return Some(crate::commands::Outcome::done()) };
         let cells: Vec<(usize, u64, bool)> = model
             .cells
             .iter()
@@ -1801,15 +1808,7 @@ impl Workbench {
             .filter(|(_, cell)| self.cell_model(&cell.uri).is_some_and(|editor| cell_uris.contains(&editor.document().uri_string())))
             .map(|(index, cell)| (index, cell.handle, cell.kind == MARKUP))
             .collect();
-        let next = match direction {
-            Direction::Undo => service.borrow_mut().undo(&key),
-            Direction::Redo => service.borrow_mut().redo(&key),
-        };
-        let Some(&(first, _, _)) = cells.first() else {
-            self.run_undo_steps_with_focus_repair(service, next, window, cx, Some((tab, notebook, model.cells.len())));
-            return Some(crate::commands::Outcome::done());
-        };
-        self.run_undo_steps(service, next, window, cx);
+        let Some(&(first, _, _)) = cells.first() else { return Some(crate::commands::Outcome::done()) };
         let view = self.notebook_views.views.entry(tab).or_default();
         view.editing.extend(cells.iter().filter(|(_, _, markup)| *markup).map(|(_, handle, _)| *handle));
         if let Some(editor) = self.host.notebooks.editors.iter_mut().find(|editor| editor.tab_model_id == tab) {

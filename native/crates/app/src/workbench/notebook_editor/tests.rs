@@ -352,6 +352,31 @@ fn the_cell_and_text_edits_of_a_workspace_edit_undo_together(cx: &mut TestAppCon
     assert_eq!((sources(&workbench, cx), language(cx)), (vec!["1x".to_owned()], "rust".to_owned()));
 }
 
+/// NotebookViewModel.undo must not focus a text edit's cell when the same undo group removes it.
+#[gpui::test]
+fn cell_list_undo_does_not_focus_a_cell_removed_by_the_same_group(cx: &mut TestAppContext) {
+    let (workbench, cx) = notebook_workbench(cx);
+    workbench.update(cx, |w, cx| {
+        let before = w.model_creation_options();
+        let change = w.settings.lock().unwrap().update_value("notebook.undoRedoPerCell", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
+        w.configuration_changed(&change, before, cx);
+        let group = files::operations::new_undo_group();
+        let cell = json!({ "cellKind": 2, "language": "python", "source": "y", "outputs": [], "metadata": {} });
+        let insert = json!({ "resource": w.host.notebooks.models[0].uri, "cellEdit": { "editType": 1, "index": 1, "count": 0, "cells": [cell] } });
+        w.apply_workspace_cell_edits(&[insert], group, cx).unwrap();
+        let edit = json!([{ "resource": w.host.notebooks.models[0].cells[1].uri, "textEdit": { "text": "edited" } }]);
+        w.apply_workspace_text_edits(&edit, &json!([]), group, None, cx).unwrap();
+    });
+    focus_cell_list(&workbench, cx);
+    assert_eq!(sources(&workbench, cx), ["x", "edited"]);
+    run(&workbench, "undo", cx);
+    assert_eq!(sources(&workbench, cx), ["x"]);
+    workbench.read_with(cx, |w, _| {
+        let editor = w.active_notebook_editor().unwrap();
+        assert_eq!((editor.focus, editor.selections.as_slice()), (0, &[(0, 1)][..]));
+    });
+}
+
 /// `StackOperation.label` of the edits a workspace edit applied: `SpliceCellsEdit` names the cells actually removed
 /// (a count past the end is clipped), and an edit that changes nothing pushes no operation.
 #[gpui::test]
