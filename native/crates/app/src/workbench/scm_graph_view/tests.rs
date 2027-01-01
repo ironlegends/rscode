@@ -381,6 +381,31 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[gpui::test]
+fn scrolling_the_graph_supersedes_a_reveal_waiting_for_changes(cx: &mut gpui::TestAppContext) {
+    let (workbench, receiver, dir, cx) = history_graph(cx);
+    cx.simulate_resize(size(px(1024.), px(480.)));
+    draw(cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.toggle_scm_history_item(0, 0, cx);
+        drop(workbench.execute_command("workbench.scm.action.graph.revealCurrentHistoryItem", Vec::new(), window, cx));
+    });
+    let changes = receiver.try_iter().find(|call| call.method == "$provideHistoryItemChanges").unwrap().reply.unwrap();
+    draw(cx);
+    let scroll = workbench.update(cx, |workbench, cx| {
+        assert!(workbench.scm_graph.reveal_selected.get());
+        workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable("scm-graph-list"), point(0., 80.), cx);
+        assert!(!workbench.scm_graph.reveal_selected.get());
+        workbench.scm_graph.scroll.clone()
+    });
+    assert_eq!(scroll.offset().y, px(-80.));
+    changes.send(Ok(json!([]))).unwrap();
+    draw(cx);
+    draw(cx);
+    assert_eq!(scroll.offset().y, px(-80.));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `revealCurrentHistoryItem` must use the final row count above HEAD, even when the host replies after a draw.
 #[gpui::test]
 fn graph_reveal_waits_only_for_expanded_changes_above_head(cx: &mut gpui::TestAppContext) {

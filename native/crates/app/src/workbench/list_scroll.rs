@@ -324,6 +324,10 @@ impl Workbench {
     }
 
     fn list_scrolled(&mut self, list: ListId, cx: &mut Context<Self>) {
+        // The graph reveals with its own ScrollHandle. A wheel, command or slider supersedes that pending request.
+        if list == ListId::Scrollable("scm-graph-list") {
+            self.scm_graph.reveal_selected.set(false);
+        }
         if let ListId::ContextMenu(level) = list
             && let Some(menu) = self.context_menu.as_mut()
         {
