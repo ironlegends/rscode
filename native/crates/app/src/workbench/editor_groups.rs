@@ -1,7 +1,7 @@
 //! The editor part's groups (editorPart.ts, editorGroupView.ts, editorCommands.ts, editorActions.ts): split,
 //! focus, move and close groups, join them, the editor layouts, the grid's sashes and its state per group.
-//! The active group draws as the editor always did; another group draws through the same code while it is
-//! swapped in as the active one (`with_group`), with its focus, widgets and pointer input left out.
+//! Other groups draw through the active group's code while swapped in (`with_group`). Pointer events reach
+//! the group under the pointer. A press or a native webview taking focus makes that group active.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -1150,15 +1150,22 @@ impl Workbench {
         if outermost {
             self.editor_groups.really_active = None;
         }
+        let tab = self.editors.group_active_tab(group);
         // A macOS NativeView blocks the parent body's hitbox. Observe the press above the
         // panel without consuming it, so AppKit still gives the same press and focus to WebKit.
         // The text editor wheel guard must not consume the panel's scroll either (rscode#414).
         #[cfg(target_os = "macos")]
-        if self.editors.group_active(group).is_some_and(|(editor, _)| editor.document().scheme == WEBVIEW_PANEL_SCHEME) {
+        if tab.is_some_and(|tab| tab.document().scheme == WEBVIEW_PANEL_SCHEME) {
             return body.child(div().absolute().inset_0().capture_any_mouse_down(cx.listener(move |workbench, _: &MouseDownEvent, _, cx| {
                 workbench.activate_group(group);
                 workbench.editors_changed(cx);
             })));
+        }
+        // Capture listeners run in paint order. The body activates the group before a frame editor takes focus.
+        let body = body.capture_any_mouse_down(cx.listener(move |workbench, _: &MouseDownEvent, window, cx| workbench.focus_group(group, window, cx)));
+        // The extension page and its README handle their own wheel, even when another group has focus.
+        if tab.is_some_and(|tab| tab.document().scheme == EXTENSION_EDITOR_SCHEME) {
+            return body;
         }
         let workbench = cx.entity();
         let guard = canvas(
@@ -1180,9 +1187,7 @@ impl Workbench {
                 });
             },
         );
-        // Capture listeners run in paint order: the body's, painted before its editors', activates the group before
-        // a frame editor's press takes the focus in it (a guard painted last ran after and dropped that focus).
-        body.capture_any_mouse_down(cx.listener(move |workbench, _: &MouseDownEvent, window, cx| workbench.focus_group(group, window, cx))).child(guard.absolute().inset_0())
+        body.child(guard.absolute().inset_0())
     }
 
     /// The text area of a group that is not active got its size (see `editor_laid_out`).

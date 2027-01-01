@@ -427,8 +427,8 @@ fn a_key_a_webview_takes_runs_its_keybinding_once_through_the_page(cx: &mut Test
     assert_eq!(shift_shift, [vec![], vec!["shiftCommand".to_string()]]);
 }
 
-/// webview.ts `handleKeyEvent`: the key every webview's host page hands back (`did-keydown`) runs its keybinding, the
-/// editor inset, a notebook's outputs and the welcome page's media, but not an extension README view that is gone.
+/// webviewElement.ts `handleKeyEvent` dispatches keys returned by insets, notebook outputs and welcome media.
+/// A retired README cannot reach this fallback. The extension editor tests cover keys from mounted pages.
 #[gpui::test]
 fn a_key_any_webview_hands_back_runs_its_keybinding(cx: &mut TestAppContext) {
     let (workbench, cx, calls) = workbench_with(vec![kb_item("ctrl+p", "quickOpen", None)], cx);
