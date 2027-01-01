@@ -387,11 +387,16 @@ fn scrolling_the_graph_supersedes_a_reveal_waiting_for_changes(cx: &mut gpui::Te
     cx.simulate_resize(size(px(1024.), px(480.)));
     draw(cx);
     workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_setting("workbench.list.smoothScrolling", json!(true));
+        let wheel = gpui::ScrollEvent { delta: gpui::ScrollDelta::Lines(point(0., -3.)), ..Default::default() };
+        workbench.list_wheel(crate::workbench::list_scroll::ListId::Scrollable("scm-graph-list"), &wheel, window, cx);
         workbench.toggle_scm_history_item(0, 0, cx);
         drop(workbench.execute_command("workbench.scm.action.graph.revealCurrentHistoryItem", Vec::new(), window, cx));
     });
     let changes = receiver.try_iter().find(|call| call.method == "$provideHistoryItemChanges").unwrap().reply.unwrap();
     draw(cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(32));
+    cx.run_until_parked();
     let scroll = workbench.update(cx, |workbench, cx| {
         assert!(workbench.scm_graph.reveal_selected.get());
         workbench.set_list_scroll(crate::workbench::list_scroll::ListId::Scrollable("scm-graph-list"), point(0., 80.), cx);

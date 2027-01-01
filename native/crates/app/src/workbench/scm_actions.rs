@@ -662,6 +662,8 @@ impl Workbench {
             graph.selected = Some(revision);
             // Resolve the logical row in the next draw's active list/tree layout, not the previous frame's geometry.
             graph.reveal_selected.set(true);
+            // No tick from a previous wheel gesture may undo this new request.
+            self.stop_list_animation(super::list_scroll::ListId::Scrollable("scm-graph-list"));
         }
     }
 
