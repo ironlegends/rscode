@@ -182,12 +182,30 @@ fn sorts_history_item_changes_by_path_in_list_mode() {
     assert_eq!(sorted, ["alpha.md", "Zeta.md", "docs/readme.md", "Hausgeist/Program.cs", "Hausgeist.UnitTests/Tests.cs"]);
 }
 
-/// scmHistoryViewPane.ts `SCMHistoryTreeDataSource.getChildren`: changing the mode of an expanded item does not reload it.
-#[gpui::test]
-fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppContext) {
+/// scmHistoryViewPane.test.ts "sorts folders first, then by name in tree mode".
+#[test]
+fn sorts_folders_first_then_by_name_in_tree_mode() {
+    let root = Path::new("/repo");
+    let paths = ["Hausgeist.UnitTests/Tests.cs", "Hausgeist/Program.cs", "Zeta.md", "alpha.md", "docs/readme.md"].map(|path| root.join(path));
+    let (rows, _) = history_tree_rows(root, &paths);
+    let names: Vec<_> = rows.iter().filter_map(|row| match row {
+        TreeRow::Folder { label, depth: 0, .. } => Some(format!("{label}/")),
+        TreeRow::Resource { index, depth: 0 } => Some(paths[*index].file_name().unwrap().to_string_lossy().into_owned()),
+        _ => None,
+    }).collect();
+    assert_eq!(names, ["docs/", "Hausgeist/", "Hausgeist.UnitTests/", "alpha.md", "Zeta.md"]);
+}
+
+fn draw(cx: &mut gpui::VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.run_until_parked();
+}
+
+fn history_graph(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workbench>, std::sync::mpsc::Receiver<crate::host_sync::HostMessage>, PathBuf, &mut gpui::VisualTestContext) {
     let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
     let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
-    let dir = std::env::temp_dir().join(format!("rscode-scm-history-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rscode-{}-{}", crate::test_name(), std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let seti = exthost::scan::scan_extension(&app_root.join("extensions/theme-seti"), true).unwrap();
     std::fs::create_dir(&dir).unwrap();
@@ -198,11 +216,6 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     let (sender, receiver) = std::sync::mpsc::channel();
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
     cx.simulate_resize(size(px(1024.), px(768.)));
-    let draw = |cx: &mut gpui::VisualTestContext| {
-        cx.run_until_parked();
-        cx.update(|window, cx| drop(window.draw(cx)));
-        cx.run_until_parked();
-    };
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.file_icons = Some(crate::file_icons::FileIconTheme::load(&[seti], "vs-seti").unwrap());
         let input = json!({ "scheme": "vscode-scm", "path": "git/scm0/input" });
@@ -218,6 +231,13 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     page.extend((1..=24).map(|i| json!({ "id": format!("c{i}"), "parentIds": [], "subject": "Older" })));
     receiver.try_iter().find(|message| message.method == "$provideHistoryItems").unwrap().reply.unwrap().send(Ok(json!(page))).unwrap();
     draw(cx);
+    (workbench, receiver, dir, cx)
+}
+
+/// scmHistoryViewPane.ts `SCMHistoryTreeDataSource.getChildren`: changing the mode of an expanded item does not reload it.
+#[gpui::test]
+fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppContext) {
+    let (workbench, receiver, dir, cx) = history_graph(cx);
     workbench.update(cx, |workbench, cx| workbench.toggle_scm_history_item(0, 1, cx));
     let old = receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap().reply.unwrap();
     workbench.update(cx, |workbench, cx| {
@@ -275,8 +295,13 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
         let tree: Value = serde_json::from_str(&cx.update(|window, _| window.debug_a11y_tree_json()).unwrap()).unwrap();
         let nodes = tree["nodes"].as_object().unwrap();
         assert!(nodes.values().any(|node| node["aria"]["role"] == "Tree" && node["aria"]["label"] == "Source Control History"));
-        assert!(nodes.values().any(|node| node["aria"]["role"] == "TreeItem" && node["aria"]["label"] == "Commit\nBody, Alice"));
-        assert!(nodes.values().any(|node| node["aria"]["role"] == "TreeItem" && node["aria"]["label"] == "src/deep" && node["aria"]["expanded"] == expanded));
+        let item = |label: &str| nodes.values().map(|node| &node["aria"]).find(|aria| aria["role"] == "TreeItem" && aria["label"] == label).unwrap();
+        assert_eq!(item("Commit\nBody, Alice")["level"], 1);
+        assert_eq!(item("src/deep")["level"], 2);
+        assert_eq!(item("src/deep")["expanded"], expanded);
+        if expanded {
+            assert_eq!(item("a.rs")["level"], 3);
+        }
     };
     folder_is_expanded(cx, false);
     click(src.center(), cx);
@@ -351,6 +376,50 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     let smaller = f32::from(scroll.bounds().size.height);
     assert!(smaller > 0. && smaller < viewport && (scroll_top() - (row_bottom - (ROW_HEIGHT + smaller) / 2.)).abs() <= 2.);
     assert!(!workbench.read_with(cx, |workbench, _| workbench.scm_graph.reveal_selected.get()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `revealCurrentHistoryItem` must use the final row count above HEAD, even when the host replies after a draw.
+#[gpui::test]
+fn graph_reveal_waits_only_for_expanded_changes_above_head(cx: &mut gpui::TestAppContext) {
+    let (workbench, receiver, dir, cx) = history_graph(cx);
+    let scroll = workbench.read_with(cx, |workbench, _| workbench.scm_graph.scroll.clone());
+    let pending = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.scm_graph.reveal_selected.get());
+    let reply = |id: &str| {
+        let call = receiver.try_iter().find(|message| message.method == "$provideHistoryItemChanges").unwrap();
+        assert_eq!(call.args[1], id);
+        call.reply.unwrap()
+    };
+    const COUNT: usize = 40;
+    let files: Vec<_> = (0..COUNT).map(|i| json!({ "uri": { "scheme": "file", "path": format!("/repo/src/{i}.rs") } })).collect();
+    for (mode, rows) in [("workbench.scm.action.graph.setListViewMode", COUNT), ("workbench.scm.action.graph.setTreeViewMode", COUNT + 1)] {
+        workbench.update_in(cx, |workbench, window, cx| {
+            drop(workbench.execute_command(mode, Vec::new(), window, cx));
+            workbench.toggle_scm_history_item(0, 0, cx);
+            workbench.toggle_scm_history_item(0, 2, cx);
+            drop(workbench.execute_command("workbench.scm.action.graph.revealCurrentHistoryItem", Vec::new(), window, cx));
+        });
+        let above = reply("ahead");
+        let below = reply("c1");
+        draw(cx);
+        assert!(pending(cx), "{mode} consumed the reveal before the changes arrived");
+
+        above.send(Ok(json!(files))).unwrap();
+        draw(cx);
+        draw(cx);
+        assert!(!pending(cx), "{mode} waited for changes below HEAD");
+        let expected = (rows as f32 + 1.5) * ROW_HEIGHT - f32::from(scroll.bounds().size.height) / 2.;
+        let actual = -f32::from(scroll.offset().y);
+        assert!((actual - expected).abs() <= 2., "{mode} expected {expected}, got {actual}");
+
+        below.send(Ok(json!([]))).unwrap();
+        draw(cx);
+        workbench.update(cx, |workbench, cx| {
+            workbench.toggle_scm_history_item(0, 0, cx);
+            workbench.toggle_scm_history_item(0, 2, cx);
+        });
+        draw(cx);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -436,11 +505,6 @@ fn scm_graph_auto_loads_more_commits_on_scroll_and_respects_page_on_scroll_setti
                 .map(|i| json!({ "id": format!("c{i}"), "parentIds": [format!("c{}", i + 1)], "subject": format!("Commit {i}"), "message": format!("Commit {i}") }))
                 .collect(),
         )
-    };
-    let draw = |cx: &mut gpui::VisualTestContext| {
-        cx.run_until_parked();
-        cx.update(|window, cx| drop(window.draw(cx)));
-        cx.run_until_parked();
     };
     let take_history_calls = || -> Vec<crate::host_sync::HostMessage> {
         receiver.try_iter().filter(|message| message.method == "$provideHistoryItems").collect()

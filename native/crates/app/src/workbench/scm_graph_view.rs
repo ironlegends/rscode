@@ -39,11 +39,13 @@ pub struct ScmGraph {
     pub(super) filter: RefsFilter,
     /// The refs the filter resolved to (`RepositoryState.historyItemsFilter`), empty while they resolve.
     pub(super) filter_refs: Vec<HistoryItemRef>,
-    /// The provider handle and the `$onDidChangeHistoryProviderCurrentHistoryItemRefs` values the items belong to.
-    pub(super) loaded_for: Option<(u64, [Option<Value>; 3])>,
+    /// The provider handle and current ref ID the items belong to.
+    pub(super) loaded_for: Option<(u64, Option<String>)>,
     /// Bumped on every reload, so answers to an older one are dropped.
     generation: u64,
     loading: bool,
+    /// Resetting the graph drops the task and cancels its pending refs, history or merge-base requests.
+    load_task: Option<gpui::Task<()>>,
     /// Set once a page returns no items so `scm.graph.pageOnScroll` does not keep requesting past the end.
     exhausted: bool,
     pub(super) refs: CurrentRefs,
@@ -130,7 +132,13 @@ pub(super) enum RefsFilter {
 }
 
 impl ScmGraph {
-    fn reset(&mut self, loaded_for: Option<(u64, [Option<Value>; 3])>, refs: CurrentRefs) {
+    pub(super) fn invalidate_provider(&mut self, handle: u64) {
+        if self.loaded_for.as_ref().is_some_and(|(loaded, _)| *loaded == handle) {
+            self.reset(None, CurrentRefs::default());
+        }
+    }
+
+    fn reset(&mut self, loaded_for: Option<(u64, Option<String>)>, refs: CurrentRefs) {
         *self = ScmGraph { generation: self.generation + 1, loaded_for, refs, ..ScmGraph::default() };
     }
 }
@@ -151,9 +159,8 @@ pub(super) struct GraphPath {
 }
 
 impl Workbench {
-    /// Reloads the graph when the active repository or its current history item refs change (the
-    /// `historyItemRef`/`historyItemRemoteRef`/`historyItemBaseRef` autorun of `SCMHistoryViewPane`), only while the
-    /// Graph's body shows (`onDidChangeBodyVisibility`): its `git log --topo-order` walks the whole history.
+    /// SCMHistoryViewPane watches `historyItemRefId` for checkouts while the Graph is visible.
+    /// Revision changes go through `historyItemRefChanges`, which knows whether the fetch was silent.
     pub(super) fn update_scm_graph(&mut self, cx: &mut Context<Self>) {
         let Some(provider) = self.active_scm_provider().filter(|provider| provider.has_history_provider) else {
             if self.scm_graph.loaded_for.is_some() {
@@ -164,15 +171,15 @@ impl Workbench {
         if !self.is_view_visible(SCM_HISTORY_VIEW) {
             return;
         }
-        let loaded_for = (provider.handle, [provider.history_item_ref.clone(), provider.history_item_remote_ref.clone(), provider.history_item_base_ref.clone()]);
-        if self.scm_graph.loaded_for.as_ref() == Some(&loaded_for) {
+        let current_id = provider.history_item_ref.as_ref().and_then(|reference| reference["id"].as_str());
+        if self.scm_graph.loaded_for.as_ref().is_some_and(|(handle, id)| *handle == provider.handle && id.as_deref() == current_id) {
             return;
         }
         let refs = current_refs(provider);
         let (handle, key) = (provider.handle, provider_key(provider));
         let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
         let tree = self.scm_graph_view_mode() == "tree";
-        self.scm_graph.reset(Some(loaded_for), refs);
+        self.scm_graph.reset(Some((handle, current_id.map(str::to_owned))), refs);
         self.scm_graph.root = root;
         self.scm_graph.tree = tree;
         self.scm_graph.filter = self.refs_filter(&key);
@@ -188,7 +195,7 @@ impl Workbench {
         self.scm_graph.loading = true;
         let call = self.host.call_cancellable("ExtHostSCM", "$provideHistoryItemRefs", vec![json!(handle), ids]);
         let generation = self.scm_graph.generation;
-        cx.spawn(async move |workbench, cx| {
+        self.scm_graph.load_task = Some(cx.spawn(async move |workbench, cx| {
             let answer = call.await.ok().and_then(Result::ok).unwrap_or_default();
             let _ = workbench.update(cx, |workbench, cx| {
                 let graph = &mut workbench.scm_graph;
@@ -205,8 +212,7 @@ impl Workbench {
                 workbench.load_scm_graph_page(handle, cx);
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     /// `SCMHistoryViewPane.refresh`: the graph reloads from the top and the Outdated badge goes.
@@ -308,7 +314,7 @@ impl Workbench {
             _ => None,
         };
         let generation = graph.generation;
-        cx.spawn(async move |workbench, cx| {
+        graph.load_task = Some(cx.spawn(async move |workbench, cx| {
             let page = items.await.ok().and_then(Result::ok).unwrap_or_default();
             let merge_base = match merge_base {
                 Some(call) => call.await.ok().and_then(Result::ok).and_then(|base| base.as_str().map(str::to_string)),
@@ -320,8 +326,7 @@ impl Workbench {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     fn add_scm_graph_page(&mut self, page: &Value, merge_base: Option<String>) {
@@ -329,6 +334,7 @@ impl Workbench {
         let show_outgoing = self.setting("scm.graph.showOutgoingChanges") != json!(false);
         let graph = &mut self.scm_graph;
         graph.loading = false;
+        graph.load_task = None;
         let added: Vec<HistoryItem> = page.as_array().into_iter().flatten().filter_map(HistoryItem::from_dto).collect();
         if added.is_empty() {
             graph.exhausted = true;
@@ -466,15 +472,20 @@ impl Workbench {
         let mut top = 0.;
         let mut out_of_view = 0.;
         let mut has_items = false;
-        let reveal = graph.reveal_selected.get();
-        let mut preparing = false;
+        let mut seek_selected = graph.reveal_selected.get();
         let mut selected_top = None;
         for (index, view_model) in graph.view_models.iter().enumerate() {
             has_items = true;
-            if reveal && graph.selected.as_ref() == Some(&view_model.history_item.id) {
-                selected_top = Some(top);
-            }
             let changes = graph.changes.get(&view_model.history_item.id);
+            if seek_selected {
+                if graph.selected.as_ref() == Some(&view_model.history_item.id) {
+                    selected_top = Some(top);
+                    seek_selected = false;
+                } else if let Some((_, changes)) = changes {
+                    // Only earlier expansions can move this row. Retry on the provider reply or tree layout.
+                    seek_selected = changes.as_ref().is_some_and(|changes| !tree || changes.tree.is_some());
+                }
+            }
             if top + ROW_HEIGHT > view.start && top < view.end {
                 if out_of_view > 0. {
                     rows.push(space(std::mem::take(&mut out_of_view)));
@@ -487,7 +498,6 @@ impl Workbench {
             if let Some(changes) = changes.and_then(|(_, changes)| changes.as_ref()) {
                 let layout = if !tree { None } else if compact { changes.compact.as_ref().or(changes.tree.as_ref()) } else { changes.tree.as_ref() };
                 let count = if tree { layout.map_or(0, HistoryRows::len) } else { changes.len() };
-                preparing |= tree && changes.preparing_tree;
                 let first = (((view.start - top) / ROW_HEIGHT).floor() as usize).min(count);
                 let end = (((view.end - top) / ROW_HEIGHT).ceil() as usize).min(count);
                 out_of_view += first as f32 * ROW_HEIGHT;
@@ -495,15 +505,15 @@ impl Workbench {
                     rows.push(space(std::mem::take(&mut out_of_view)));
                 }
                 for position in first..end {
-                    let element = match layout.map(|layout| layout.row(position)) {
+                    let (element, depth) = match layout.map(|layout| layout.row(position)) {
                         Some(TreeRow::Folder { path, label, depth }) => {
                             let collapsed = graph.collapsed.get(&view_model.history_item.id).is_some_and(|folders| is_collapsed(folders, path));
-                            self.scm_history_folder_row(view_model, path, label, *depth as f32 * indent, !collapsed, cx)
+                            (self.scm_history_folder_row(view_model, path, label, *depth as f32 * indent, !collapsed, cx), *depth)
                         }
-                        Some(TreeRow::Resource { index, depth }) => self.scm_history_change_row(view_model, *index, &changes.items[*index], Some(*depth as f32 * indent), cx),
-                        None => self.scm_history_change_row(view_model, position, &changes.items[position], None, cx),
+                        Some(TreeRow::Resource { index, depth }) => (self.scm_history_change_row(view_model, *index, &changes.items[*index], Some(*depth as f32 * indent), cx), *depth),
+                        None => (self.scm_history_change_row(view_model, position, &changes.items[position], None, cx), 0),
                     };
-                    rows.push(element.into_any_element());
+                    rows.push(element.aria_level(depth + 2).into_any_element());
                 }
                 out_of_view += (count - end) as f32 * ROW_HEIGHT;
                 top += count as f32 * ROW_HEIGHT;
@@ -521,15 +531,13 @@ impl Workbench {
         }
         let label = crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/scmHistoryViewPane#scm history"), "Source Control History").into_owned();
         let mut body = self.scrollable("scm-graph-list", Some(&graph.scroll), div().id("scm-graph-list").role(gpui::Role::Tree).aria_label(label).debug_selector(|| "scm-graph-list".into()).children(rows), cx).flex_1();
-        if reveal && !preparing {
+        if let Some(selected_top) = selected_top {
             let pending = graph.reveal_selected.clone();
             let scroll = graph.scroll.clone();
             // The body only prepaints when visible; its current bounds also cover a resize while collapsed.
             body = body.child(canvas(move |bounds, window, cx| {
                 let viewport = f32::from(bounds.size.height);
-                if viewport > 0. && pending.replace(false)
-                    && let Some(selected_top) = selected_top
-                {
+                if viewport > 0. && pending.replace(false) {
                     // scmHistoryViewPane.ts reveal(item, 0.5), listWidget.ts List.reveal.
                     let target = (selected_top + (ROW_HEIGHT - viewport) / 2.).clamp(0., (top - viewport).max(0.));
                     scroll.set_offset(point(scroll.offset().x, px(-target)));
@@ -574,9 +582,11 @@ impl Workbench {
         div()
             .id(("scm-history-item", index))
             .role(gpui::Role::TreeItem)
+            .aria_level(1)
             .when(a11y, |row| {
+                // SCMHistoryTreeAccessibilityProvider reads the full message, including the body.
                 let label = || {
-                    let message = crate::command_palette::strip_icons(if history_item.message.is_empty() { &history_item.subject } else { &history_item.message });
+                    let message = crate::command_palette::strip_icons(&history_item.message);
                     let message = message.trim();
                     gpui::SharedString::from(history_item.author.as_ref().filter(|author| !author.is_empty()).map_or_else(|| message.to_owned(), |author| format!("{message}, {author}")))
                 };
