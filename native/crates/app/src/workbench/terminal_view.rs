@@ -448,7 +448,12 @@ impl TerminalView {
         for group in &mut self.groups {
             if let Some(index) = group.instances.iter().position(|&instance| instance == id) {
                 group.instances.remove(index);
-                group.active = group.active.min(group.instances.len().saturating_sub(1));
+                // terminalGroup.ts _removeInstance: closing a pane before the active one shifts its index.
+                if index < group.active {
+                    group.active -= 1;
+                } else {
+                    group.active = group.active.min(group.instances.len().saturating_sub(1));
+                }
             }
         }
         if let Some(empty) = self.groups.iter().position(|group| group.instances.is_empty()) {
@@ -2382,7 +2387,7 @@ impl Workbench {
             })
     }
 
-    pub(super) fn terminal_pane(&self, id: u32, border_left: bool, border: gpui::Rgba, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn terminal_pane(&self, id: u32, border_left: bool, border: gpui::Rgba, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let entity = cx.entity();
         // terminalInstance.ts `TerminalInstanceDragAndDropController` takes drops in the panel's terminals only: a terminal
         // editor's go to editorDropTarget.ts's overlay, and the Test Results output is a `DetachedTerminal`, which has none.
@@ -2399,8 +2404,17 @@ impl Workbench {
                 .group_drag_over::<ExternalPaths>(drop_group.clone(), |style| style.opacity(1.))
                 .group_drag_over::<DraggedItems>(drop_group.clone(), |style| style.opacity(1.))
         });
+        // xterm.css and terminalLink.ts: an active link takes precedence over mouse reporting.
+        let mouse_cursor = if self.terminal_link_underline(id).is_some() {
+            gpui::CursorStyle::PointingHand
+        } else if self.terminal_view.instance(id).is_some_and(|instance| instance.term.is_mouse_tracking()) {
+            gpui::CursorStyle::Arrow
+        } else {
+            gpui::CursorStyle::IBeam
+        };
         div()
             .id(("terminal-pane", id as usize))
+            .cursor(mouse_cursor)
             .group(drop_group)
             .flex_1()
             .min_w_0()
@@ -3043,6 +3057,14 @@ impl Workbench {
                         }
                         window.focus(&workbench.terminal_view.focus, cx);
                         cx.notify();
+                    }))
+                    // terminalTabsList.ts: AUXCLICK closes this row without focusing the terminal panel.
+                    .on_mouse_down(MouseButton::Middle, |_, window, _| window.prevent_default())
+                    .on_aux_click(cx.listener(move |workbench, event: &gpui::ClickEvent, window, cx| {
+                        if event.is_middle_click() {
+                            cx.stop_propagation();
+                            workbench.kill_terminal(id, window, cx);
+                        }
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.terminal_tab_right_click(id, event.position, window, cx)));
                 // terminalTabsList.ts `TerminalTabsDragAndDrop.onDragStart`: the row drags out as its terminal.
