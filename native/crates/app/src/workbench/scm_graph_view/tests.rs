@@ -248,7 +248,9 @@ fn expanded_history_changes_switch_between_list_and_tree(cx: &mut gpui::TestAppC
     old.send(Ok(json!([]))).unwrap();
     draw(cx);
     assert!(workbench.read_with(cx, |workbench, _| workbench.scm_graph.changes.get("c0").is_some_and(|(_, changes)| changes.is_none())));
-    let changes = ["docs/readme.md", "src/deep/a.rs", "src/deep/b.rs"].map(|path| json!({ "uri": { "scheme": "file", "path": format!("/repo/{path}") } }));
+    // resourceTree.ts uses the URI path. A revision query must not add folders or alter the file label.
+    let mut changes = ["docs/readme.md", "src/deep/a.rs", "src/deep/b.rs"].map(|path| json!({ "uri": { "scheme": "file", "path": format!("/repo/{path}") } }));
+    changes[1]["uri"] = json!({ "scheme": "memfs", "path": "/repo/src/deep/a.rs", "query": "ref=refs/heads/main", "fragment": "selection" });
     current.send(Ok(json!(changes))).unwrap();
     draw(cx);
     let state = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.scm_graph_view_mode(), workbench.scm_graph.changes.get("c0").and_then(|(_, changes)| changes.as_ref()).map(|changes| changes.len())));

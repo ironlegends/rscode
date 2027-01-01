@@ -177,7 +177,7 @@ impl Workbench {
         }
         let refs = current_refs(provider);
         let (handle, key) = (provider.handle, provider_key(provider));
-        let root = super::host_requests::uri_parts(&provider.root_uri).map(|(_, path)| path).unwrap_or_default();
+        let root = PathBuf::from(crate::uri::json_fs_path(&provider.root_uri));
         let tree = self.scm_graph_view_mode() == "tree";
         self.scm_graph.reset(Some((handle, current_id.map(str::to_owned))), refs);
         self.scm_graph.root = root;
@@ -408,7 +408,7 @@ impl Workbench {
         cx.spawn(async move |workbench, cx| {
             let source = items.clone();
             let (tree, compact) = cx.background_executor().spawn(async move {
-                let paths: Vec<_> = source.iter().map(|change| super::host_requests::uri_parts(&change["uri"]).map(|(_, path)| path).unwrap_or_default()).collect();
+                let paths: Vec<_> = source.iter().map(|change| PathBuf::from(crate::uri::json_fs_path(&change["uri"]))).collect();
                 history_tree_rows(&root, &paths)
             }).await;
             let _ = workbench.update(cx, |workbench, cx| {
@@ -639,7 +639,7 @@ impl Workbench {
     /// `HistoryItemChangeRenderer` for a file: list mode shows the folder description, tree mode indents the name.
     fn scm_history_change_row(&self, view_model: &HistoryItemViewModel, change_index: usize, change: &Value, tree_indent: Option<f32>, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let foreground = self.foreground_or("sideBar.foreground");
-        let path = super::host_requests::uri_parts(&change["uri"]).map(|(_, path)| path).unwrap_or_default();
+        let path = PathBuf::from(crate::uri::json_fs_path(&change["uri"]));
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let folder = tree_indent.is_none().then(|| path.parent().and_then(|parent| parent.strip_prefix(&self.scm_graph.root).ok()).map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default());
         let language = self.languages.language_of(&path, "").to_string();
